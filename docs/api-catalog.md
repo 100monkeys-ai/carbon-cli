@@ -61,6 +61,14 @@ no whitespace) of the object holding only `prompts`, `resources` and `tools`.
 It names the surface, not its version: a PATCH release that changes no schema
 or description keeps the hash.
 
+## One file, every version
+
+The tree holds one catalog, `api/catalog.json`, and its `api_version` says
+which version it is. Earlier versions are not kept beside it: each release cut
+`vX.Y.Z` seals the catalog of that version, and carbon-scm.com serves every
+one at `/api/carbon-mcp-api-X.Y.Z.json`, read at its cut, beside the latest at
+`/api/carbon-mcp-api.json`.
+
 ## The lockstep
 
 `carbon` `X.Y.Z` is the client for Carbon MCP API `X.Y.Z` (ADR-0004 D4). The
