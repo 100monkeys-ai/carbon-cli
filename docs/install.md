@@ -25,7 +25,8 @@ release lists SHA-256 checksums in `SHA256SUMS`:
 curl -LO https://github.com/100monkeys-ai/carbon-cli/releases/download/nn/v1.0.0/carbon-1.0.0-x86_64-unknown-linux-musl.tar.gz
 curl -LO https://github.com/100monkeys-ai/carbon-cli/releases/download/nn/v1.0.0/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
-tar xzf carbon-1.0.0-x86_64-unknown-linux-musl.tar.gz && install carbon ~/.local/bin/
+tar xzf carbon-1.0.0-x86_64-unknown-linux-musl.tar.gz
+install carbon-1.0.0-x86_64-unknown-linux-musl/carbon ~/.local/bin/
 ```
 
 ## From source
