@@ -1,0 +1,845 @@
+//! A small MCP client over Streamable HTTP.
+//!
+//! Every request is one JSON-RPC 2.0 message POSTed to the endpoint. The answer
+//! is either `application/json` or a `text/event-stream` carrying the response
+//! among any number of other server messages. The session runs
+//! `initialize` -> `notifications/initialized` -> `tools/list` / `tools/call`,
+//! carrying the `Mcp-Session-Id` the server returns, if any.
+
+use std::fmt::Write as _;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::OnceCell;
+
+use crate::auth::Token;
+
+/// The MCP protocol revision this client asks for.
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+/// Carbon Forge's MCP endpoint, the default server.
+pub const DEFAULT_SERVER: &str = "https://carbonforge.dev/api/mcp";
+/// The Carbon MCP API version this binary is the client for. The CLI's version
+/// moves in lockstep with it: carbon X.Y.Z is the client for Carbon MCP API X.Y.Z.
+pub const MCP_API_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Where releases of this client are published.
+pub const RELEASES_URL: &str = "https://github.com/100monkeys-ai/carbon-cli/releases";
+
+const SESSION_HEADER: &str = "mcp-session-id";
+const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+
+#[derive(Debug, thiserror::Error)]
+pub enum McpError {
+    #[error("HTTP {status} from the server: {body}")]
+    Http { status: u16, body: String },
+    #[error("could not reach the server: {0}")]
+    Transport(String),
+    #[error("the server answered something that is not MCP: {0}")]
+    Protocol(String),
+    #[error("JSON-RPC error {code}: {message}")]
+    Rpc {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
+    #[error("{tool}: {message}")]
+    Tool {
+        tool: String,
+        message: String,
+        result: Value,
+    },
+    #[error(
+        "the server does not offer the tool `{0}` (checked against its tools/list); `carbon tools` lists what it offers"
+    )]
+    UnknownTool(String),
+    #[error(
+        "the server speaks Carbon MCP API {server}, a different major version from this carbon ({client}); install a matching carbon from {releases}, or pass --ignore-version",
+        releases = RELEASES_URL
+    )]
+    Incompatible { server: String, client: String },
+}
+
+impl McpError {
+    /// True when the server refused the credentials.
+    pub fn is_auth(&self) -> bool {
+        matches!(
+            self,
+            McpError::Http {
+                status: 401 | 403,
+                ..
+            }
+        )
+    }
+}
+
+/// A tool as `tools/list` describes it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolInfo {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(rename = "inputSchema", skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+}
+
+/// How this client's Carbon MCP API version relates to the server's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Compat {
+    /// The server advertises exactly this client's version.
+    Equal { server: String },
+    /// Same major version; the server is newer.
+    ServerNewer { server: String },
+    /// Same major version; the server is older.
+    ServerOlder { server: String },
+    /// A different major version.
+    MajorMismatch { server: String },
+    /// `serverInfo.version` is absent or not a semantic version.
+    NotAdvertised { server: Option<String> },
+}
+
+/// Parse `MAJOR.MINOR.PATCH`, with an optional leading `v` and any
+/// pre-release or build suffix ignored.
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let s = raw.trim();
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let core = s.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Compare this client's Carbon MCP API version with what a server advertises.
+pub fn compat(client: &str, server: Option<&str>) -> Compat {
+    let Some(server_raw) = server else {
+        return Compat::NotAdvertised { server: None };
+    };
+    let (Some(c), Some(s)) = (parse_semver(client), parse_semver(server_raw)) else {
+        return Compat::NotAdvertised {
+            server: Some(server_raw.to_string()),
+        };
+    };
+    let server = server_raw.to_string();
+    if c.0 != s.0 {
+        Compat::MajorMismatch { server }
+    } else if s == c {
+        Compat::Equal { server }
+    } else if s > c {
+        Compat::ServerNewer { server }
+    } else {
+        Compat::ServerOlder { server }
+    }
+}
+
+/// The one-line warning a compatibility verdict prints, if any.
+pub fn compat_warning(verdict: &Compat, client: &str) -> Option<String> {
+    match verdict {
+        Compat::Equal { .. } | Compat::MajorMismatch { .. } => None,
+        Compat::ServerNewer { server } => Some(format!(
+            "warning: the server speaks Carbon MCP API {server}; this carbon is {client}. Upgrade from {RELEASES_URL}"
+        )),
+        Compat::ServerOlder { server } => Some(format!(
+            "warning: the server speaks Carbon MCP API {server}, older than this carbon ({client}); typed commands still check the server's tools/list"
+        )),
+        Compat::NotAdvertised { server } => Some(match server {
+            Some(v) => format!(
+                "warning: the server does not advertise a Carbon MCP API version (serverInfo.version is {v:?}); proceeding"
+            ),
+            None => "warning: the server does not advertise a Carbon MCP API version (no serverInfo.version); proceeding".to_string(),
+        }),
+    }
+}
+
+/// How to reach a server.
+#[derive(Debug, Clone)]
+pub struct ClientOptions {
+    pub endpoint: String,
+    pub token: Option<Token>,
+    /// Print each request and response to stderr, with secrets redacted.
+    pub debug: bool,
+    /// Proceed even when the server's Carbon MCP API major version differs.
+    pub ignore_version: bool,
+}
+
+pub struct McpClient {
+    http: reqwest::Client,
+    opts: ClientOptions,
+    session_id: Mutex<Option<String>>,
+    protocol_version: Mutex<Option<String>>,
+    next_id: AtomicU64,
+    init: OnceCell<Value>,
+    tools: OnceCell<Vec<ToolInfo>>,
+}
+
+impl McpClient {
+    pub fn new(opts: ClientOptions) -> Result<Self, McpError> {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("carbon/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|e| McpError::Transport(e.to_string()))?;
+        Ok(Self {
+            http,
+            opts,
+            session_id: Mutex::new(None),
+            protocol_version: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            init: OnceCell::new(),
+            tools: OnceCell::new(),
+        })
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.opts.endpoint
+    }
+
+    pub fn session_id(&self) -> Option<String> {
+        self.session_id.lock().expect("session lock").clone()
+    }
+
+    /// The `initialize` result: protocol version, capabilities, serverInfo.
+    /// Runs once; checks the server's Carbon MCP API version.
+    pub async fn initialize(&self) -> Result<&Value, McpError> {
+        self.init
+            .get_or_try_init(|| async {
+                let params = json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "carbon", "version": env!("CARGO_PKG_VERSION")},
+                });
+                let result = self.request("initialize", params).await?;
+                if let Some(v) = result.get("protocolVersion").and_then(Value::as_str) {
+                    *self.protocol_version.lock().expect("protocol lock") = Some(v.to_string());
+                }
+                let verdict = compat(MCP_API_VERSION, server_version(&result));
+                if let Compat::MajorMismatch { server } = &verdict {
+                    if !self.opts.ignore_version {
+                        return Err(McpError::Incompatible {
+                            server: server.clone(),
+                            client: MCP_API_VERSION.to_string(),
+                        });
+                    }
+                    eprintln!(
+                        "warning: the server speaks Carbon MCP API {server}, a different major version from this carbon ({MCP_API_VERSION}); proceeding because of --ignore-version"
+                    );
+                } else if let Some(w) = compat_warning(&verdict, MCP_API_VERSION) {
+                    eprintln!("{w}");
+                }
+                self.notify("notifications/initialized", None).await?;
+                Ok(result)
+            })
+            .await
+    }
+
+    /// The server's advertised version (`serverInfo.version`) and the verdict.
+    pub async fn version_check(&self) -> Result<(Option<String>, Compat), McpError> {
+        let init = self.initialize().await?;
+        let server = server_version(init).map(str::to_owned);
+        let verdict = compat(MCP_API_VERSION, server.as_deref());
+        Ok((server, verdict))
+    }
+
+    /// Every tool the server lists, following `nextCursor`.
+    pub async fn list_tools(&self) -> Result<&[ToolInfo], McpError> {
+        self.initialize().await?;
+        let tools = self
+            .tools
+            .get_or_try_init(|| async {
+                let mut out = Vec::new();
+                let mut cursor: Option<String> = None;
+                for _ in 0..1000 {
+                    let params = match &cursor {
+                        Some(c) => json!({ "cursor": c }),
+                        None => json!({}),
+                    };
+                    let result = self.request("tools/list", params).await?;
+                    let list = result
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            McpError::Protocol("tools/list answered no `tools` array".into())
+                        })?;
+                    for t in list {
+                        if let Some(name) = t.get("name").and_then(Value::as_str) {
+                            out.push(ToolInfo {
+                                name: name.to_string(),
+                                description: t
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                                input_schema: t.get("inputSchema").cloned(),
+                            });
+                        }
+                    }
+                    cursor = result
+                        .get("nextCursor")
+                        .and_then(Value::as_str)
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_owned);
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                Ok::<_, McpError>(out)
+            })
+            .await?;
+        Ok(tools.as_slice())
+    }
+
+    /// The name the server lists for a tool: the dotted name itself, or its
+    /// underscored form (`trees.get` / `trees_get`), whichever the server offers.
+    pub async fn resolve_tool(&self, name: &str) -> Result<String, McpError> {
+        let tools = self.list_tools().await?;
+        let candidates = [
+            name.to_string(),
+            name.replace('.', "_"),
+            name.replacen('_', ".", 1),
+        ];
+        for c in candidates {
+            if tools.iter().any(|t| t.name == c) {
+                return Ok(c);
+            }
+        }
+        Err(McpError::UnknownTool(name.to_string()))
+    }
+
+    /// Call a tool by name, after checking that the server offers it.
+    /// Answers the tool's result as JSON.
+    pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
+        let wire = self.resolve_tool(name).await?;
+        let result = self
+            .request(
+                "tools/call",
+                json!({ "name": wire, "arguments": arguments }),
+            )
+            .await?;
+        parse_tool_result(name, result)
+    }
+
+    /// One JSON-RPC request; answers its `result`.
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let msg = self
+            .post(&body, Some(id))
+            .await?
+            .ok_or_else(|| McpError::Protocol(format!("no response to request {id} ({method})")))?;
+        rpc_result(msg)
+    }
+
+    /// One JSON-RPC notification.
+    pub async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
+        let mut body = json!({"jsonrpc": "2.0", "method": method});
+        if let Some(p) = params {
+            body["params"] = p;
+        }
+        self.post(&body, None).await.map(|_| ())
+    }
+
+    fn headers(&self) -> Result<HeaderMap, McpError> {
+        let mut h = HeaderMap::new();
+        h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        h.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        if let Some(t) = &self.opts.token {
+            let mut v = HeaderValue::from_str(&format!("Bearer {}", t.expose())).map_err(|_| {
+                McpError::Transport("the token holds characters an HTTP header cannot carry".into())
+            })?;
+            v.set_sensitive(true);
+            h.insert(AUTHORIZATION, v);
+        }
+        if let Some(s) = self.session_id() {
+            let v = HeaderValue::from_str(&s)
+                .map_err(|_| McpError::Protocol("the session id is not a header value".into()))?;
+            h.insert(HeaderName::from_static(SESSION_HEADER), v);
+        }
+        if let Some(p) = self.protocol_version.lock().expect("protocol lock").clone() {
+            if let Ok(v) = HeaderValue::from_str(&p) {
+                h.insert(HeaderName::from_static(PROTOCOL_HEADER), v);
+            }
+        }
+        Ok(h)
+    }
+
+    async fn post(&self, body: &Value, expect: Option<u64>) -> Result<Option<Value>, McpError> {
+        let headers = self.headers()?;
+        if self.opts.debug {
+            eprint!(
+                "> POST {}\n{}> {}\n",
+                self.opts.endpoint,
+                describe_headers(&headers, "> "),
+                body
+            );
+        }
+        let mut resp = self
+            .http
+            .post(&self.opts.endpoint)
+            .headers(headers)
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|e| McpError::Transport(e.to_string()))?;
+        let status = resp.status();
+        if let Some(sid) = resp
+            .headers()
+            .get(SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+        {
+            *self.session_id.lock().expect("session lock") = Some(sid.to_string());
+        }
+        if self.opts.debug {
+            eprint!("< {}\n{}", status, describe_headers(resp.headers(), "< "));
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(McpError::Http {
+                status: status.as_u16(),
+                body: truncate(text.trim(), 2000),
+            });
+        }
+        let Some(id) = expect else {
+            return Ok(None);
+        };
+        let ctype = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ctype.starts_with("text/event-stream") {
+            let mut parser = SseParser::default();
+            loop {
+                let chunk = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| McpError::Transport(e.to_string()))?;
+                let done = chunk.is_none();
+                let events = match chunk {
+                    Some(c) => parser.feed(&c),
+                    None => parser.finish(),
+                };
+                for ev in events {
+                    if self.opts.debug {
+                        eprintln!("< data: {}", ev.data);
+                    }
+                    if let Some(msg) = match_response(&ev.data, id)? {
+                        return Ok(Some(msg));
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            Err(McpError::Protocol(format!(
+                "the event stream ended without a response to request {id}"
+            )))
+        } else {
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| McpError::Transport(e.to_string()))?;
+            if self.opts.debug {
+                eprintln!("< {text}");
+            }
+            match match_response(&text, id)? {
+                Some(m) => Ok(Some(m)),
+                None => Err(McpError::Protocol(format!(
+                    "the answer holds no response to request {id}"
+                ))),
+            }
+        }
+    }
+}
+
+/// `serverInfo.version` of an `initialize` result.
+pub fn server_version(init: &Value) -> Option<&str> {
+    init.get("serverInfo")
+        .and_then(|s| s.get("version"))
+        .and_then(Value::as_str)
+}
+
+/// Find the response to request `id` in one JSON-RPC message or batch.
+/// Server requests and notifications in the same stream are skipped.
+pub fn match_response(data: &str, id: u64) -> Result<Option<Value>, McpError> {
+    if data.trim().is_empty() {
+        return Ok(None);
+    }
+    let v: Value = serde_json::from_str(data)
+        .map_err(|e| McpError::Protocol(format!("a message is not JSON ({e})")))?;
+    let items = match v {
+        Value::Array(a) => a,
+        other => vec![other],
+    };
+    for item in items {
+        let is_response = item.get("result").is_some() || item.get("error").is_some();
+        let same_id = item.get("id").is_some_and(|i| {
+            i.as_u64() == Some(id) || i.as_str().is_some_and(|s| s == id.to_string())
+        });
+        if is_response && same_id {
+            return Ok(Some(item));
+        }
+    }
+    Ok(None)
+}
+
+/// The `result` of a JSON-RPC response, or its error.
+pub fn rpc_result(msg: Value) -> Result<Value, McpError> {
+    if let Some(err) = msg.get("error") {
+        return Err(McpError::Rpc {
+            code: err.get("code").and_then(Value::as_i64).unwrap_or(0),
+            message: err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            data: err.get("data").cloned(),
+        });
+    }
+    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// A `tools/call` result as JSON: `structuredContent` when given, else the
+/// text content parsed as JSON, else the text itself. `isError` becomes an error.
+pub fn parse_tool_result(tool: &str, result: Value) -> Result<Value, McpError> {
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|i| i.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let payload = match result.get("structuredContent") {
+        Some(v) if !v.is_null() => v.clone(),
+        _ => serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text.clone())),
+    };
+    if is_error {
+        let message = error_message(&payload).unwrap_or_else(|| {
+            if text.is_empty() {
+                "the tool reported an error".to_string()
+            } else {
+                text.clone()
+            }
+        });
+        return Err(McpError::Tool {
+            tool: tool.to_string(),
+            message,
+            result: payload,
+        });
+    }
+    Ok(payload)
+}
+
+fn error_message(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Object(m) => m
+            .get("message")
+            .or_else(|| m.get("error"))
+            .and_then(|e| match e {
+                Value::String(s) => Some(s.clone()),
+                Value::Object(o) => o.get("message").and_then(Value::as_str).map(str::to_owned),
+                _ => None,
+            }),
+        _ => None,
+    }
+}
+
+/// True for a header whose value is a credential and must never be shown.
+pub fn is_secret_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "authorization"
+        || n == "proxy-authorization"
+        || n == "cookie"
+        || n == "set-cookie"
+        || n.contains("token")
+        || n.contains("secret")
+        || n.contains("api-key")
+}
+
+/// Headers as `name: value` lines, credentials redacted.
+pub fn describe_headers(h: &HeaderMap, prefix: &str) -> String {
+    let mut out = String::new();
+    for (name, value) in h {
+        let shown = if is_secret_header(name.as_str()) {
+            match value.to_str() {
+                Ok(s) if s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer ") => {
+                    "Bearer <redacted>".to_string()
+                }
+                _ => "<redacted>".to_string(),
+            }
+        } else {
+            value.to_str().unwrap_or("<binary>").to_string()
+        };
+        let _ = writeln!(out, "{prefix}{name}: {shown}");
+    }
+    out
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+/// One server-sent event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseEvent {
+    pub event: Option<String>,
+    pub data: String,
+}
+
+/// An incremental `text/event-stream` parser.
+#[derive(Debug, Default)]
+pub struct SseParser {
+    buf: Vec<u8>,
+    data: Vec<String>,
+    event: Option<String>,
+}
+
+impl SseParser {
+    /// Feed bytes; answers every event they complete.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            let line = String::from_utf8_lossy(&line).into_owned();
+            self.line(&line, &mut out);
+        }
+        out
+    }
+
+    /// End of stream: answers the event still pending, if any.
+    pub fn finish(&mut self) -> Vec<SseEvent> {
+        let mut out = Vec::new();
+        if !self.buf.is_empty() {
+            let rest = std::mem::take(&mut self.buf);
+            let line = String::from_utf8_lossy(&rest)
+                .trim_end_matches('\r')
+                .to_string();
+            self.line(&line, &mut out);
+        }
+        self.dispatch(&mut out);
+        out
+    }
+
+    fn line(&mut self, line: &str, out: &mut Vec<SseEvent>) {
+        if line.is_empty() {
+            self.dispatch(out);
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        let (field, value) = match line.find(':') {
+            Some(i) => {
+                let v = &line[i + 1..];
+                (&line[..i], v.strip_prefix(' ').unwrap_or(v))
+            }
+            None => (line, ""),
+        };
+        match field {
+            "data" => self.data.push(value.to_string()),
+            "event" => self.event = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    fn dispatch(&mut self, out: &mut Vec<SseEvent>) {
+        if self.data.is_empty() {
+            self.event = None;
+            return;
+        }
+        out.push(SseEvent {
+            event: self.event.take(),
+            data: self.data.join("\n"),
+        });
+        self.data.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_joins_data_lines_and_skips_comments() {
+        let mut p = SseParser::default();
+        let mut events = p.feed(b": keep-alive\n\nevent: message\ndata: {\"a\":\ndata: 1}\n\n");
+        events.extend(p.feed(b"data: {\"b\":2}\r\n"));
+        events.extend(p.finish());
+        assert_eq!(
+            events,
+            vec![
+                SseEvent {
+                    event: Some("message".into()),
+                    data: "{\"a\":\n1}".into()
+                },
+                SseEvent {
+                    event: None,
+                    data: "{\"b\":2}".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sse_handles_split_chunks() {
+        let mut p = SseParser::default();
+        assert!(p.feed(b"da").is_empty());
+        assert!(p.feed(b"ta: x\n").is_empty());
+        assert_eq!(p.feed(b"\n").len(), 1);
+    }
+
+    #[test]
+    fn match_response_skips_other_messages() {
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/message","params":{}}"#;
+        assert!(match_response(note, 3).unwrap().is_none());
+        let other = r#"{"jsonrpc":"2.0","id":2,"result":{}}"#;
+        assert!(match_response(other, 3).unwrap().is_none());
+        let batch =
+            r#"[{"jsonrpc":"2.0","method":"x"},{"jsonrpc":"2.0","id":3,"result":{"ok":true}}]"#;
+        assert_eq!(
+            match_response(batch, 3).unwrap().unwrap()["result"]["ok"],
+            true
+        );
+    }
+
+    #[test]
+    fn tool_result_prefers_structured_then_text_json() {
+        let r = json!({"content":[{"type":"text","text":"{\"x\":1}"}]});
+        assert_eq!(parse_tool_result("t", r).unwrap(), json!({"x": 1}));
+        let r = json!({"content":[{"type":"text","text":"plain"}],"structuredContent":{"y":2}});
+        assert_eq!(parse_tool_result("t", r).unwrap(), json!({"y": 2}));
+        let r = json!({"content":[{"type":"text","text":"not json"}]});
+        assert_eq!(parse_tool_result("t", r).unwrap(), json!("not json"));
+    }
+
+    #[test]
+    fn tool_error_carries_the_message() {
+        let r = json!({"isError": true, "content":[{"type":"text","text":"No tree at repos/x."}]});
+        let e = parse_tool_result("trees.get", r).unwrap_err();
+        assert_eq!(e.to_string(), "trees.get: No tree at repos/x.");
+    }
+
+    #[test]
+    fn authorization_is_redacted() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer s3cr3t-value"),
+        );
+        h.insert("x-api-token", HeaderValue::from_static("abc"));
+        h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let shown = describe_headers(&h, "> ");
+        assert!(shown.contains("authorization: Bearer <redacted>"));
+        assert!(shown.contains("x-api-token: <redacted>"));
+        assert!(shown.contains("content-type: application/json"));
+        assert!(!shown.contains("s3cr3t"));
+        assert!(!shown.contains("abc"));
+    }
+
+    #[test]
+    fn semver_parsing() {
+        assert_eq!(parse_semver("1.0.0"), Some((1, 0, 0)));
+        assert_eq!(parse_semver("v2.3.4-rc.1+b5"), Some((2, 3, 4)));
+        assert_eq!(parse_semver("3f2a9c1"), None);
+        assert_eq!(parse_semver("1.0"), None);
+        assert_eq!(parse_semver("1.0.0.0"), None);
+    }
+
+    #[test]
+    fn compat_branches() {
+        assert_eq!(
+            compat("1.2.3", Some("1.2.3")),
+            Compat::Equal {
+                server: "1.2.3".into()
+            }
+        );
+        assert_eq!(
+            compat("1.2.3", Some("1.3.0")),
+            Compat::ServerNewer {
+                server: "1.3.0".into()
+            }
+        );
+        assert_eq!(
+            compat("1.2.3", Some("1.2.4")),
+            Compat::ServerNewer {
+                server: "1.2.4".into()
+            }
+        );
+        assert_eq!(
+            compat("1.2.3", Some("1.1.9")),
+            Compat::ServerOlder {
+                server: "1.1.9".into()
+            }
+        );
+        assert_eq!(
+            compat("1.2.3", Some("2.0.0")),
+            Compat::MajorMismatch {
+                server: "2.0.0".into()
+            }
+        );
+        assert_eq!(
+            compat("1.2.3", Some("9b1c2d3")),
+            Compat::NotAdvertised {
+                server: Some("9b1c2d3".into())
+            }
+        );
+        assert_eq!(
+            compat("1.2.3", None),
+            Compat::NotAdvertised { server: None }
+        );
+    }
+
+    #[test]
+    fn compat_warnings_name_the_releases_page() {
+        let w = compat_warning(
+            &Compat::ServerNewer {
+                server: "1.1.0".into(),
+            },
+            "1.0.0",
+        )
+        .unwrap();
+        assert!(w.contains("Carbon MCP API 1.1.0"));
+        assert!(w.contains(RELEASES_URL));
+        assert!(
+            compat_warning(
+                &Compat::Equal {
+                    server: "1.0.0".into()
+                },
+                "1.0.0"
+            )
+            .is_none()
+        );
+    }
+}

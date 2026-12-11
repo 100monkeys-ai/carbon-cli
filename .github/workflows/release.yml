@@ -1,0 +1,147 @@
+name: release
+
+# A release is a Carbon cut named vX.Y.Z (ADR-0003 D5). The cut pushes the tag
+# nn/vX.Y.Z to this mirror; this workflow builds the binaries of ADR-0002 D6,
+# and publishes them with SHA-256 checksums as a GitHub Release named after the
+# cut, with the cut's notes (the annotated tag's message) as its notes.
+# carbon X.Y.Z is the client for Carbon MCP API X.Y.Z: the tag's version must
+# be the version in Cargo.toml.
+
+on:
+  push:
+    tags: ["nn/v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: check the tag against Cargo.toml
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          tag_version="${tag#nn/v}"
+          crate_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$crate_version" ] || [ "$tag_version" != "$crate_version" ]; then
+            echo "::error::the tag $tag names version $tag_version, but Cargo.toml says ${crate_version:-nothing}"
+            exit 1
+          fi
+          echo "version=$crate_version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, cross: true, exe: carbon }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, cross: true, exe: carbon }
+          - { target: x86_64-apple-darwin, os: macos-latest, cross: false, exe: carbon }
+          - { target: aarch64-apple-darwin, os: macos-latest, cross: false, exe: carbon }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, cross: false, exe: carbon.exe }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: taiki-e/install-action@v2
+        if: matrix.cross
+        with:
+          tool: cross
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --locked --release --target "${{ matrix.target }}"
+          else
+            cargo build --locked --release --target "${{ matrix.target }}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/${{ matrix.exe }}
+          if-no-files-found: error
+
+  universal:
+    name: macOS universal binary
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*-apple-darwin
+          path: artifacts
+      - run: |
+          set -euo pipefail
+          lipo -create -output carbon \
+            artifacts/bin-x86_64-apple-darwin/carbon \
+            artifacts/bin-aarch64-apple-darwin/carbon
+          lipo -info carbon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-universal-apple-darwin
+          path: carbon
+          if-no-files-found: error
+
+  publish:
+    name: publish the GitHub Release
+    needs: [version, build, universal]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Package with checksums
+        run: |
+          set -euo pipefail
+          v="${{ needs.version.outputs.version }}"
+          mkdir dist
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl universal-apple-darwin; do
+            d="carbon-$v-$t"
+            mkdir "$d"
+            cp "artifacts/bin-$t/carbon" "$d/carbon"
+            chmod 755 "$d/carbon"
+            cp LICENSE NOTICE README.md "$d/"
+            tar czf "dist/$d.tar.gz" "$d"
+          done
+          t=x86_64-pc-windows-msvc
+          d="carbon-$v-$t"
+          mkdir "$d"
+          cp "artifacts/bin-$t/carbon.exe" "$d/"
+          cp LICENSE NOTICE README.md "$d/"
+          zip -qr "dist/$d.zip" "$d"
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Notes from the cut
+        run: |
+          set -euo pipefail
+          git fetch --force --depth=1 origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          {
+            git for-each-ref "refs/tags/${GITHUB_REF_NAME}" --format='%(contents)'
+            echo
+            echo "carbon ${{ needs.version.outputs.version }} is the client for Carbon MCP API ${{ needs.version.outputs.version }}."
+            echo "Verify a download with \`sha256sum --ignore-missing -c SHA256SUMS\`."
+          } > notes.md
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --verify-tag \
+            --title "${GITHUB_REF_NAME#nn/}" \
+            --notes-file notes.md

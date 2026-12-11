@@ -1,0 +1,9 @@
+carbon — the Carbon SCM command-line client
+Copyright 2026 100monkeys.ai
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+It is part of the Apache 2.0 tier of Carbon SCM: client SDKs, the CLI and MCP
+adapters.
+
+Its source of record is the Carbon SCM code tree repos/carbon-cli; the GitHub
+repository 100monkeys-ai/carbon-cli is a rendered, read-only mirror of it.

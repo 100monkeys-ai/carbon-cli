@@ -1,0 +1,315 @@
+//! An in-process mock MCP server (Streamable HTTP) for the integration tests.
+//! No test reaches the network: every server here listens on 127.0.0.1.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde_json::{Value, json};
+
+pub const SESSION: &str = "mock-session-7";
+pub const TOKEN: &str = "tok_SECRET_value_123";
+
+/// What a tool handler answers.
+pub enum Reply {
+    Json(Value),
+    Error(String),
+}
+
+pub type Handler = Arc<dyn Fn(&str, &Value) -> Reply + Send + Sync>;
+
+/// One request the server received.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    pub method: String,
+    pub body: Value,
+    pub headers: HashMap<String, String>,
+}
+
+#[derive(Clone)]
+struct St {
+    seen: Arc<Mutex<Vec<Seen>>>,
+    tools: Arc<Vec<String>>,
+    handler: Handler,
+    sse: bool,
+    server_version: Option<String>,
+    blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+}
+
+pub struct Mock {
+    pub url: String,
+    pub base: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+}
+
+pub struct Builder {
+    tools: Vec<String>,
+    sse: bool,
+    server_version: Option<String>,
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self {
+            tools: Vec::new(),
+            sse: false,
+            server_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        }
+    }
+}
+
+impl Builder {
+    pub fn tools(mut self, tools: &[&str]) -> Self {
+        self.tools = tools.iter().map(|t| t.to_string()).collect();
+        self
+    }
+
+    pub fn sse(mut self, sse: bool) -> Self {
+        self.sse = sse;
+        self
+    }
+
+    pub fn server_version(mut self, v: Option<&str>) -> Self {
+        self.server_version = v.map(str::to_owned);
+        self
+    }
+
+    /// Start the server; `make` builds the tool handler from the server's base URL.
+    pub async fn start<F>(self, make: F) -> Mock
+    where
+        F: FnOnce(String, Arc<Mutex<HashMap<String, Vec<u8>>>>) -> Handler,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let blobs = Arc::new(Mutex::new(HashMap::new()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let st = St {
+            seen: seen.clone(),
+            tools: Arc::new(self.tools),
+            handler: make(base.clone(), blobs.clone()),
+            sse: self.sse,
+            server_version: self.server_version,
+            blobs: blobs.clone(),
+        };
+        let app = Router::new()
+            .route("/api/mcp", post(mcp))
+            .route("/blob/{sha}", get(blob))
+            .with_state(st);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Mock {
+            url: format!("{base}/api/mcp"),
+            base,
+            seen,
+            blobs,
+        }
+    }
+}
+
+impl Mock {
+    pub fn builder() -> Builder {
+        Builder::default()
+    }
+
+    /// Serve these bytes at `<base>/blob/<key>`; answers the URL.
+    pub fn serve_blob(&self, key: &str, bytes: &[u8]) -> String {
+        self.blobs
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), bytes.to_vec());
+        format!("{}/blob/{key}", self.base)
+    }
+
+    pub fn requests(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    /// Every tools/call as (tool name, arguments).
+    pub fn tool_calls(&self) -> Vec<(String, Value)> {
+        self.requests()
+            .into_iter()
+            .filter(|s| s.method == "tools/call")
+            .map(|s| {
+                (
+                    s.body["params"]["name"].as_str().unwrap_or("").to_string(),
+                    s.body["params"]["arguments"].clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+pub fn serve_blob_into(
+    blobs: &Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    base: &str,
+    key: &str,
+    bytes: &[u8],
+) -> String {
+    blobs
+        .lock()
+        .unwrap()
+        .insert(key.to_string(), bytes.to_vec());
+    format!("{base}/blob/{key}")
+}
+
+async fn blob(State(st): State<St>, Path(sha): Path<String>) -> Response {
+    match st.blobs.lock().unwrap().get(&sha) {
+        Some(b) => (StatusCode::OK, b.clone()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn reply(st: &St, msg: Value, extra: Option<(&str, &str)>) -> Response {
+    let mut b = Response::builder().status(StatusCode::OK);
+    if let Some((k, v)) = extra {
+        b = b.header(k, v);
+    }
+    if st.sse {
+        // A comment, an unrelated notification, then the response split over
+        // several data lines, as a server may stream it.
+        let pretty = serde_json::to_string_pretty(&msg).unwrap();
+        let mut body = String::from(
+            ": stream open\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"hi\"}}\n\nevent: message\n",
+        );
+        for line in pretty.lines() {
+            body.push_str("data: ");
+            body.push_str(line);
+            body.push('\n');
+        }
+        body.push('\n');
+        b.header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    } else {
+        b.header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(msg.to_string()))
+            .unwrap()
+    }
+}
+
+async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response {
+    let msg: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let method = msg["method"].as_str().unwrap_or("").to_string();
+    let hdrs: HashMap<String, String> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    st.seen.lock().unwrap().push(Seen {
+        method: method.clone(),
+        body: msg.clone(),
+        headers: hdrs.clone(),
+    });
+    if hdrs.get("authorization").map(String::as_str) != Some(&format!("Bearer {TOKEN}")) {
+        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+    }
+    let id = msg.get("id").cloned();
+    if method == "initialize" {
+        let mut server_info = json!({"name": "mock-carbon"});
+        if let Some(v) = &st.server_version {
+            server_info["version"] = json!(v);
+        }
+        let res = json!({"jsonrpc": "2.0", "id": id, "result": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}},
+            "serverInfo": server_info,
+        }});
+        return reply(&st, res, Some(("mcp-session-id", SESSION)));
+    }
+    if hdrs.get("mcp-session-id").map(String::as_str) != Some(SESSION) {
+        return (StatusCode::BAD_REQUEST, "missing session").into_response();
+    }
+    match method.as_str() {
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => {
+            let half = st.tools.len() / 2;
+            let page2 = msg["params"]["cursor"].as_str() == Some("page-2");
+            let (slice, next) = if page2 {
+                (&st.tools[half..], Value::Null)
+            } else {
+                (&st.tools[..half], json!("page-2"))
+            };
+            let tools: Vec<Value> = slice
+                .iter()
+                .map(|t| json!({"name": t, "description": format!("{t} tool"), "inputSchema": {"type": "object"}}))
+                .collect();
+            let mut result = json!({ "tools": tools });
+            if !next.is_null() {
+                result["nextCursor"] = next;
+            }
+            reply(
+                &st,
+                json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                None,
+            )
+        }
+        "tools/call" => {
+            let name = msg["params"]["name"].as_str().unwrap_or("");
+            let args = &msg["params"]["arguments"];
+            let result = match (st.handler)(name, args) {
+                Reply::Json(v) => json!({"content": [{"type": "text", "text": v.to_string()}]}),
+                Reply::Error(m) => {
+                    json!({"content": [{"type": "text", "text": m}], "isError": true})
+                }
+            };
+            reply(
+                &st,
+                json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                None,
+            )
+        }
+        _ => reply(
+            &st,
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not found"}}),
+            None,
+        ),
+    }
+}
+
+/// The Carbon tool names the typed commands use.
+pub const CARBON_TOOLS: &[&str] = &[
+    "cortex.ground",
+    "trees.get",
+    "trees.grep",
+    "trees.materialize",
+    "trees.apply_patch",
+    "blobs.get",
+    "blobs.put",
+    "lanes.create",
+    "lanes.get",
+    "lanes.diff",
+    "lanes.conflicts",
+    "lanes.approve",
+    "lanes.land",
+    "lanes.abandon",
+    "snapshots.cut",
+    "snapshots.get",
+    "cuts.notes",
+    "cuts.list",
+    "archives.render",
+    "archives.push",
+    "archives.verify",
+    "archives.deploy_status",
+];
+
+/// A tool handler from a closure.
+pub fn handler(f: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static) -> Handler {
+    Arc::new(f)
+}
+
+/// A handler that echoes its arguments for every tool.
+pub fn echo() -> Handler {
+    handler(|name, args| Reply::Json(json!({"tool": name, "arguments": args})))
+}

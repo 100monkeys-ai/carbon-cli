@@ -1,0 +1,56 @@
+name: ci
+
+# The mirror's checks (ADR-0003 D4): the same build and tests the lane check
+# ran, repeated on the pushed phenotype, and the Carbon-* trailers of HEAD
+# verified against the checked-out tree.
+
+on:
+  push:
+    branches: [main]
+    tags: ["nn/**"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+        env:
+          CARBON_KEYRING: "off"
+
+  verify-phenotype:
+    name: verify the Carbon-* trailers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build carbon outside the checkout
+        run: cargo build --locked --release
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+      - name: Verify HEAD against the checked-out tree
+        run: |
+          set -euo pipefail
+          git cat-file commit HEAD > "$RUNNER_TEMP/commit"
+          if ! grep -q '^Carbon-Manifest: ' "$RUNNER_TEMP/commit"; then
+            echo "::error::HEAD carries no Carbon-* trailers: it was not pushed by Carbon SCM."
+            exit 1
+          fi
+          "$RUNNER_TEMP/target/release/carbon" seal verify . --commit "$RUNNER_TEMP/commit"

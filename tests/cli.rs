@@ -1,0 +1,555 @@
+//! The `carbon` binary end to end against the in-process mock server.
+
+mod common;
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use common::{CARBON_TOOLS, Mock, Reply, TOKEN, echo, handler};
+use serde_json::{Value, json};
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// Run the binary off the async runtime, with a clean environment: the token
+/// in CARBON_TOKEN, no keychain, a config path that does not exist.
+async fn carbon(server: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Run {
+    let server = server.to_string();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let extra: Vec<(String, String)> = extra_env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        let cfg =
+            std::env::temp_dir().join(format!("carbon-test-no-config-{}", std::process::id()));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_carbon"));
+        cmd.args(&args)
+            .env_remove("CARBON_WORKSPACE")
+            .env_remove("CARBON_TREE")
+            .env_remove("CARBON_INSTANCE")
+            .env("CARBON_SERVER", &server)
+            .env("CARBON_TOKEN", TOKEN)
+            .env("CARBON_KEYRING", "off")
+            .env("CARBON_CONFIG", cfg.join("config.toml"));
+        for (k, v) in &extra {
+            cmd.env(k, v);
+        }
+        let Output {
+            status,
+            stdout,
+            stderr,
+        } = cmd.output().unwrap();
+        Run {
+            code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn echo_server() -> Mock {
+    Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| echo())
+        .await
+}
+
+#[tokio::test]
+async fn every_command_passes_the_workspace() {
+    let mock = echo_server().await;
+    let runs: Vec<Vec<&str>> = vec![
+        vec!["-w", "ws-9", "ground"],
+        vec!["-w", "ws-9", "--tree", "repos/x", "tree", "get", "--json"],
+        vec!["-w", "ws-9", "--tree", "repos/x", "tree", "grep", "fn main"],
+        vec!["-w", "ws-9", "lane", "get", "cli/initial"],
+        vec![
+            "-w",
+            "ws-9",
+            "lane",
+            "land",
+            "cli/initial",
+            "--intent",
+            "ship",
+        ],
+        vec!["-w", "ws-9", "cut", "v1"],
+        vec!["-w", "ws-9", "cut", "notes", "--to", "v1"],
+        vec![
+            "-w", "ws-9", "--tree", "repos/x", "archive", "verify", "--cut", "v1",
+        ],
+        vec![
+            "-w",
+            "ws-9",
+            "call",
+            "trees.get",
+            "--json",
+            "{\"path_or_id\":\"x\"}",
+        ],
+    ];
+    for args in &runs {
+        let r = carbon(&mock.url, args, &[]).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), runs.len());
+    for (tool, args) in &calls {
+        assert_eq!(args["workspace"], "ws-9", "{tool} {args}");
+    }
+    let names: Vec<&str> = calls.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "cortex.ground",
+            "trees.get",
+            "trees.grep",
+            "lanes.get",
+            "lanes.land",
+            "snapshots.cut",
+            "cuts.notes",
+            "archives.verify",
+            "trees.get"
+        ]
+    );
+    assert_eq!(calls[5].1["name"], "v1");
+    assert_eq!(calls[7].1["cut"], "v1");
+}
+
+#[tokio::test]
+async fn the_workspace_can_come_from_the_environment() {
+    let mock = echo_server().await;
+    let r = carbon(
+        &mock.url,
+        &["lane", "get", "x"],
+        &[("CARBON_WORKSPACE", "env-ws")],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(mock.tool_calls()[0].1["workspace"], "env-ws");
+}
+
+#[tokio::test]
+async fn no_workspace_is_refused_before_any_request() {
+    let mock = echo_server().await;
+    let r = carbon(&mock.url, &["lane", "get", "x"], &[]).await;
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("no workspace"), "{}", r.stderr);
+    assert!(mock.requests().is_empty());
+}
+
+#[tokio::test]
+async fn call_refuses_a_conflicting_workspace() {
+    let mock = echo_server().await;
+    let r = carbon(
+        &mock.url,
+        &["-w", "a", "call", "trees.get", "{\"workspace\":\"b\"}"],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("pass --workspace b"), "{}", r.stderr);
+    assert!(mock.requests().is_empty());
+}
+
+#[tokio::test]
+async fn debug_output_redacts_the_token() {
+    let mock = echo_server().await;
+    let r = carbon(&mock.url, &["-w", "ws", "--debug", "lane", "get", "x"], &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("authorization: Bearer <redacted>"),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stderr.contains(TOKEN));
+    assert!(!r.stdout.contains(TOKEN));
+}
+
+#[tokio::test]
+async fn a_refused_token_never_echoes_it_and_hints_at_login() {
+    let mock = echo_server().await;
+    let r = carbon(
+        &mock.url,
+        &["-w", "ws", "lane", "get", "x"],
+        &[("CARBON_TOKEN", "bad_token_xyz")],
+    )
+    .await;
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("HTTP 401"), "{}", r.stderr);
+    assert!(r.stderr.contains("carbon auth login"));
+    assert!(!r.stderr.contains("bad_token_xyz"));
+}
+
+#[tokio::test]
+async fn token_stdin_is_read_and_never_printed() {
+    let mock = echo_server().await;
+    let url = mock.url.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_carbon"))
+            .args(["-w", "ws", "--token-stdin", "--debug", "lane", "get", "x"])
+            .env("CARBON_SERVER", &url)
+            .env_remove("CARBON_TOKEN")
+            .env("CARBON_KEYRING", "off")
+            .env("CARBON_CONFIG", "/nonexistent/carbon/config.toml")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{TOKEN}\n").as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&r.stderr);
+    assert!(r.status.success(), "{stderr}");
+    assert!(!stderr.contains(TOKEN));
+    assert!(!String::from_utf8_lossy(&r.stdout).contains(TOKEN));
+}
+
+#[tokio::test]
+async fn patch_builds_operations_in_order() {
+    let mock = echo_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let text = tmp.path().join("b.txt");
+    std::fs::write(&text, "new contents\n").unwrap();
+    let upsert = format!("docs/b.txt=@{}", text.display());
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws",
+            "--tree",
+            "repos/x",
+            "patch",
+            "--lane",
+            "cli/initial",
+            "--intent",
+            "feat: why",
+            "--remove",
+            "old.txt",
+            "--upsert",
+            &upsert,
+            "--mode",
+            "docs/b.txt=100755",
+            "--move",
+            "a.rs=src/a.rs",
+            "--replace",
+            "src/lib.rs",
+            "--old",
+            "fn x",
+            "--new",
+            "fn y",
+            "--dry-run",
+            "--expected-revision",
+            "7",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), 1);
+    let (tool, args) = &calls[0];
+    assert_eq!(tool, "trees.apply_patch");
+    assert_eq!(args["path"], "repos/x");
+    assert_eq!(args["lane"], "cli/initial");
+    assert_eq!(args["intent"], "feat: why");
+    assert_eq!(args["dry_run"], true);
+    assert_eq!(args["expected_revision_id"], 7);
+    assert_eq!(args["workspace"], "ws");
+    assert_eq!(
+        args["operations"],
+        json!([
+            {"op": "remove", "entry_path": "old.txt"},
+            {"op": "upsert", "entry_path": "docs/b.txt", "content_text": "new contents\n", "mode": "100755"},
+            {"op": "move", "entry_path": "a.rs", "to_path": "src/a.rs"},
+            {"op": "patch", "entry_path": "src/lib.rs", "old_string": "fn x", "new_string": "fn y"}
+        ])
+    );
+    let out: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(out["tool"], "trees.apply_patch");
+}
+
+#[tokio::test]
+async fn patch_stores_binary_content_as_a_blob_first() {
+    let mock = echo_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("logo.png");
+    std::fs::write(&bin, [0x89u8, 0x50, 0x4e, 0x47, 0xff, 0x00]).unwrap();
+    let upsert = format!("logo.png=@{}", bin.display());
+    let mock_url = mock.url.clone();
+    let r = carbon(
+        &mock_url,
+        &[
+            "-w", "ws", "-t", "repos/x", "patch", "--lane", "l", "--intent", "i", "--upsert",
+            &upsert,
+        ],
+        &[],
+    )
+    .await;
+    // The echo server answers blobs.put without a sha256, which the CLI refuses.
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr.contains("blobs.put answered no sha256"),
+        "{}",
+        r.stderr
+    );
+    let calls = mock.tool_calls();
+    assert_eq!(calls[0].0, "blobs.put");
+    assert!(calls[0].1["content_base64"].is_string());
+}
+
+#[tokio::test]
+async fn patch_without_lane_or_intent_is_a_usage_error() {
+    let mock = echo_server().await;
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w", "ws", "-t", "x", "patch", "--intent", "i", "--remove", "a",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 2);
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w", "ws", "-t", "x", "patch", "--lane", "l", "--remove", "a",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 2);
+    assert!(mock.requests().is_empty());
+}
+
+#[tokio::test]
+async fn tool_errors_exit_nonzero_with_json() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| handler(|_, _| Reply::Error("Lane not found.".into())))
+        .await;
+    let r = carbon(&mock.url, &["-w", "ws", "--json", "lane", "get", "x"], &[]).await;
+    assert_eq!(r.code, 1);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["error"], "lanes.get: Lane not found.");
+}
+
+#[tokio::test]
+async fn version_prints_the_mcp_api() {
+    let r = carbon("http://127.0.0.1:9/never", &["--version"], &[]).await;
+    assert_eq!(r.code, 0);
+    let v = env!("CARGO_PKG_VERSION");
+    assert_eq!(r.stdout.trim(), format!("carbon {v} (Carbon MCP API {v})"));
+}
+
+#[tokio::test]
+async fn version_against_a_server() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .server_version(Some("1.999.0"))
+        .start(|_, _| echo())
+        .await;
+    let r = carbon("unused", &["version", "--server", &mock.url, "--json"], &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["carbon"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["server"]["mcp_api"], "1.999.0");
+    assert_eq!(v["server"]["compat"]["status"], "server_newer");
+    assert!(
+        r.stderr
+            .contains("Upgrade from https://github.com/100monkeys-ai/carbon-cli/releases")
+    );
+}
+
+#[tokio::test]
+async fn a_major_mismatch_refuses_unless_ignored() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .server_version(Some("99.0.0"))
+        .start(|_, _| echo())
+        .await;
+    let r = carbon(&mock.url, &["-w", "ws", "lane", "get", "x"], &[]).await;
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("different major version"), "{}", r.stderr);
+    assert!(mock.tool_calls().is_empty());
+    let r = carbon(
+        &mock.url,
+        &["-w", "ws", "--ignore-version", "lane", "get", "x"],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+}
+
+#[tokio::test]
+async fn a_server_without_a_semver_warns_once_and_proceeds() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .server_version(Some("4be1c0de"))
+        .start(|_, _| echo())
+        .await;
+    let r = carbon(&mock.url, &["-w", "ws", "lane", "get", "x"], &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        r.stderr
+            .matches("does not advertise a Carbon MCP API version")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn materialize_then_verify_offline() {
+    let readme = b"# demo\n".to_vec();
+    let sha = carbon_cli::seal::blob_hash(&readme);
+    let entry =
+        carbon_cli::seal::ManifestEntry::file("README.md", "100644", &sha, readme.len() as u64);
+    let manifest = carbon_cli::seal::manifest_hash(std::slice::from_ref(&entry)).unwrap();
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(move |base, blobs| {
+            let url = common::serve_blob_into(&blobs, &base, &sha, &readme);
+            handler(move |_, _| {
+                let mut e = serde_json::to_value(&entry).unwrap();
+                e["url"] = json!(url);
+                Reply::Json(json!({"tree_id": "t", "path": "repos/x", "manifest_sha256": manifest, "entries": [e], "next_offset": null}))
+            })
+        })
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("out");
+    let dir_s = dir.display().to_string();
+    let r = carbon(
+        &mock.url,
+        &["-w", "ws", "-t", "repos/x", "materialize", &dir_s, "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let receipt = tmp.path().join("receipt.json");
+    std::fs::write(&receipt, &r.stdout).unwrap();
+    let receipt_s = receipt.display().to_string();
+
+    let ok = carbon(
+        "unused",
+        &["seal", "verify", &dir_s, "--manifest-file", &receipt_s],
+        &[],
+    )
+    .await;
+    assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
+    assert!(ok.stdout.contains("valid"));
+
+    std::fs::write(Path::new(&dir).join("README.md"), b"# tampered\n").unwrap();
+    let bad = carbon(
+        "unused",
+        &[
+            "seal",
+            "verify",
+            &dir_s,
+            "--manifest-file",
+            &receipt_s,
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(bad.code, 3, "{}", bad.stdout);
+    let v: Value = serde_json::from_str(&bad.stdout).unwrap();
+    assert_eq!(v["valid"], false);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn seal_verify_checks_a_commit_against_a_directory() {
+    // The tree of git-archive's nested-tree vector, materialized by hand.
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("tree");
+    for p in ["a.b", "a0", "a-b", "a/x"] {
+        let f = d.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b"hello\n").unwrap();
+    }
+    std::fs::write(d.join("B"), b"hello\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(d.join("B"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let scanned = carbon_cli::verify::scan_dir(&d).unwrap();
+    let entries: Vec<_> = scanned.iter().map(|s| s.manifest_entry()).collect();
+    let manifest = carbon_cli::seal::manifest_hash(&entries).unwrap();
+    let commit = format!(
+        "tree 4a98e4db8cbf031beb4efa03f2a1bf3daa7a0f99\nauthor u <u@x> 1 +0000\ncommitter Carbon Forge <archive@x> 1 +0000\n\nfeat: x\n\nCarbon-Changeset: c\nCarbon-Tree-Revision: 1\nCarbon-Seal: unsealed\nCarbon-Manifest: {manifest}\n"
+    );
+    let cfile = tmp.path().join("commit");
+    std::fs::write(&cfile, &commit).unwrap();
+    let d_s = d.display().to_string();
+    let c_s = cfile.display().to_string();
+    let r = carbon(
+        "unused",
+        &["seal", "verify", &d_s, "--commit", &c_s, "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["valid"], true, "{v}");
+    assert_eq!(
+        v["computed"]["git_tree"],
+        "4a98e4db8cbf031beb4efa03f2a1bf3daa7a0f99"
+    );
+
+    let bad = commit.replace(&manifest, &"0".repeat(64));
+    std::fs::write(&cfile, bad).unwrap();
+    let r = carbon("unused", &["seal", "verify", &d_s, "--commit", &c_s], &[]).await;
+    assert_eq!(r.code, 3);
+}
+
+#[tokio::test]
+async fn a_token_is_never_accepted_as_an_argument() {
+    let r = carbon("unused", &["--token", "abc", "ground"], &[]).await;
+    assert_eq!(r.code, 2);
+}
+
+#[tokio::test]
+async fn the_config_refuses_a_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("config.toml");
+    let cfg_s = cfg.display().to_string();
+    let r = carbon(
+        "unused",
+        &["config", "set", "token", "abc"],
+        &[("CARBON_CONFIG", &cfg_s)],
+    )
+    .await;
+    assert_eq!(r.code, 1);
+    assert!(!cfg.exists());
+    let r = carbon(
+        "unused",
+        &["config", "set", "workspace", "w-1"],
+        &[("CARBON_CONFIG", &cfg_s)],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let mock = echo_server().await;
+    let r = carbon(
+        &mock.url,
+        &["lane", "get", "x"],
+        &[("CARBON_CONFIG", &cfg_s)],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(mock.tool_calls()[0].1["workspace"], "w-1");
+}

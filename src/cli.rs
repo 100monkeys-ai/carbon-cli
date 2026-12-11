@@ -1,0 +1,1577 @@
+//! The command line: clap definitions and dispatch. Every command that reaches
+//! the server goes through a [`Session`], which puts `workspace` on every call.
+
+use std::io::{Read as _, Write as _};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use clap::parser::ValueSource;
+use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use serde_json::{Map, Value, json};
+
+use crate::auth::{self, TokenSource};
+use crate::config::{self, Config};
+use crate::materialize::{self, MaterializeError, Selector};
+use crate::mcp::{self, ClientOptions, McpClient, McpError};
+use crate::output::{self, emit, field};
+use crate::patch::{self, Content};
+use crate::session::Session;
+use crate::verify;
+
+/// `carbon --version`: the client's version and the Carbon MCP API version it
+/// is the client for (the two move in lockstep).
+pub const VERSION_LINE: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (Carbon MCP API ",
+    env!("CARGO_PKG_VERSION"),
+    ")"
+);
+
+pub const EXIT_ERROR: u8 = 1;
+pub const EXIT_USAGE: u8 = 2;
+/// A verification failed: a digest, a manifest, a seal or a signature.
+pub const EXIT_VERIFY: u8 = 3;
+
+const ABOUT: &str = "The Carbon SCM command-line client. The commit is a call; the record is the store; Git is a phenotype.";
+const LONG_ABOUT: &str = "The Carbon SCM command-line client.\n\nEvery command is one call, or a short fixed sequence of calls, against a Carbon SCM server (a self-hosted core or Carbon Forge). There is no clone, checkout, status, commit, pull or push of a local tree: reads go to the record, writes are explicit operations with an intent on a lane, and `materialize` writes a verified, disposable build input that no command ever reads back.";
+
+#[derive(Debug, Parser)]
+#[command(name = "carbon", version = VERSION_LINE, about = ABOUT, long_about = LONG_ABOUT, propagate_version = true)]
+pub struct Cli {
+    /// MCP endpoint of the Carbon SCM server [default: https://carbonforge.dev/api/mcp].
+    /// `carbon version --server` (no value) checks the configured server.
+    #[arg(long, global = true, env = "CARBON_SERVER", value_name = "URL", num_args = 0..=1, default_missing_value = "")]
+    pub server: Option<String>,
+    /// Workspace (UUID or slug) every call acts in.
+    #[arg(
+        long,
+        short = 'w',
+        global = true,
+        env = "CARBON_WORKSPACE",
+        value_name = "UUID|SLUG"
+    )]
+    pub workspace: Option<String>,
+    /// Instance (slug or UUID) to resolve a workspace slug within (apex tokens).
+    #[arg(long, global = true, env = "CARBON_INSTANCE", value_name = "SLUG|UUID")]
+    pub instance: Option<String>,
+    /// The code tree (path or UUID) for tree, materialize, patch and archive commands.
+    #[arg(
+        long,
+        short = 't',
+        global = true,
+        env = "CARBON_TREE",
+        value_name = "PATH|UUID"
+    )]
+    pub tree: Option<String>,
+    /// Read the token from the first line of stdin.
+    #[arg(long, global = true)]
+    pub token_stdin: bool,
+    /// Print JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Print each request and response to stderr, credentials redacted.
+    #[arg(long, global = true)]
+    pub debug: bool,
+    /// Proceed even when the server speaks another major Carbon MCP API version.
+    #[arg(long, global = true)]
+    pub ignore_version: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Store, remove or inspect the token for a server.
+    Auth {
+        #[command(subcommand)]
+        cmd: AuthCmd,
+    },
+    /// Show or change the per-user defaults: server, workspace, instance.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+    /// Print this client's version; with --server, the server's too.
+    Version,
+    /// Orientation for the workspace (cortex.ground).
+    Ground,
+    /// List the tools the server offers (tools/list).
+    Tools,
+    /// Read a code tree.
+    Tree {
+        #[command(subcommand)]
+        cmd: TreeCmd,
+    },
+    /// Write a verified, disposable build input from a code tree.
+    Materialize(MaterializeArgs),
+    /// Read a blob.
+    Blob {
+        #[command(subcommand)]
+        cmd: BlobCmd,
+    },
+    /// Change a code tree on a lane: explicit operations with an intent.
+    Patch(PatchArgs),
+    /// Lanes: create, get, diff, conflicts, approve, land, abandon.
+    Lane {
+        #[command(subcommand)]
+        cmd: LaneCmd,
+    },
+    /// Cut a sealed snapshot of the workspace (snapshots.cut), or read cut notes.
+    Cut(CutArgs),
+    /// The git archive, Carbon's phenotype: render, push, verify, deploy status.
+    Archive {
+        #[command(subcommand)]
+        cmd: ArchiveCmd,
+    },
+    /// Offline verification of digests, trailers and seals.
+    Seal {
+        #[command(subcommand)]
+        cmd: SealCmd,
+    },
+    /// Call any tool the server offers: `carbon call <tool> '<json arguments>'`.
+    Call(CallArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthCmd {
+    /// Store a pasted API token in the OS keychain (input hidden). OAuth: not yet.
+    Login {
+        /// Store the token without checking it against the server.
+        #[arg(long)]
+        no_verify: bool,
+    },
+    /// Remove the server's token from the OS keychain.
+    Logout,
+    /// Where the token comes from (never the token itself).
+    Status {
+        /// Also connect, and show the server's Carbon MCP API version.
+        #[arg(long)]
+        check: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    /// Print the config.
+    Show,
+    /// Print the config file's path.
+    Path,
+    /// Set server, workspace or instance.
+    Set { key: String, value: String },
+    /// Clear server, workspace or instance.
+    Unset { key: String },
+}
+
+/// Which state of a tree: the trunk by default.
+#[derive(Debug, Clone, Default, Args)]
+#[group(id = "at", multiple = false)]
+pub struct At {
+    /// Through this lane (trunk with the lane's patches, composed now).
+    #[arg(long)]
+    pub lane: Option<String>,
+    /// This revision of the tree.
+    #[arg(long)]
+    pub revision: Option<u64>,
+    /// The revision this cut's snapshot holds.
+    #[arg(long)]
+    pub cut: Option<String>,
+    /// The revision this snapshot holds.
+    #[arg(long)]
+    pub snapshot: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TreeCmd {
+    /// A tree's revision, metadata and entries (trees.get).
+    Get(TreeGetArgs),
+    /// Search a tree's text files (trees.grep).
+    Grep(TreeGrepArgs),
+    /// Same as `carbon materialize`.
+    Materialize(MaterializeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TreeGetArgs {
+    /// The tree (path or UUID); defaults to --tree.
+    pub tree: Option<String>,
+    #[command(flatten)]
+    pub at: At,
+    /// Only entries under this prefix.
+    #[arg(long)]
+    pub prefix: Option<String>,
+    #[arg(long)]
+    pub limit: Option<u32>,
+    #[arg(long)]
+    pub offset: Option<u64>,
+    /// Follow next_offset and answer every entry.
+    #[arg(long, conflicts_with = "offset")]
+    pub all: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TreeGrepArgs {
+    /// A literal to find.
+    #[arg(required_unless_present = "regex")]
+    pub pattern: Option<String>,
+    /// A JavaScript regular expression instead of a literal.
+    #[arg(long, conflicts_with = "pattern")]
+    pub regex: Option<String>,
+    #[command(flatten)]
+    pub at: At,
+    /// Only paths a glob matches (repeatable).
+    #[arg(long = "glob", value_name = "GLOB")]
+    pub globs: Vec<String>,
+    /// Lines of context, 0 to 5.
+    #[arg(long, short = 'C')]
+    pub context: Option<u8>,
+    #[arg(long)]
+    pub case_sensitive: bool,
+    #[arg(long)]
+    pub limit: Option<u32>,
+    /// Continue a previous scan.
+    #[arg(long)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MaterializeArgs {
+    /// The directory to write; refused when not empty unless --replace.
+    pub dir: PathBuf,
+    #[command(flatten)]
+    pub at: At,
+    /// Replace a non-empty directory.
+    #[arg(long)]
+    pub replace: bool,
+    /// Leave files read-only.
+    #[arg(long)]
+    pub read_only: bool,
+    /// Also fetch the entries of each submodule link's referenced cut.
+    #[arg(long)]
+    pub recurse: bool,
+    /// How many references deep --recurse follows (1 to 8).
+    #[arg(long, requires = "recurse")]
+    pub depth: Option<u8>,
+    /// Only entries under this prefix (the manifest digest is then not recomputed).
+    #[arg(long)]
+    pub path_prefix: Option<String>,
+    /// Answer only if the tree's surface is this one (code, adr, public-docs, internal).
+    #[arg(long)]
+    pub surface: Option<String>,
+    /// Parallel downloads.
+    #[arg(long, default_value_t = 8)]
+    pub jobs: usize,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BlobCmd {
+    /// A blob's bytes, verified against its SHA-256 (blobs.get).
+    Get {
+        sha256: String,
+        /// Write to this file instead of stdout.
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PatchArgs {
+    /// The lane the patch is stored on.
+    #[arg(long)]
+    pub lane: String,
+    /// What the change is for: the changeset's message.
+    #[arg(long)]
+    pub intent: String,
+    /// Write an entry from a file's bytes: <entry_path>=@<file> (repeatable).
+    #[arg(long = "upsert", id = "upsert", value_name = "PATH=@FILE")]
+    pub upsert: Vec<String>,
+    /// Drop an entry (repeatable).
+    #[arg(long = "remove", id = "remove", value_name = "PATH")]
+    pub remove: Vec<String>,
+    /// Rename an entry: <from>=<to> (repeatable).
+    #[arg(long = "move", id = "move", value_name = "FROM=TO")]
+    pub moves: Vec<String>,
+    /// Substitute text in an entry; pairs with the next --old and --new.
+    #[arg(long = "replace", id = "replace", value_name = "PATH", requires_all = ["old", "new"])]
+    pub replace: Vec<String>,
+    /// The text --replace finds; it must occur once.
+    #[arg(long = "old", id = "old", allow_hyphen_values = true)]
+    pub old: Vec<String>,
+    /// The text --replace writes.
+    #[arg(long = "new", id = "new", allow_hyphen_values = true)]
+    pub new: Vec<String>,
+    /// The mode of an upserted entry: <entry_path>=<100644|100755|120000>.
+    #[arg(long = "mode", id = "mode", value_name = "PATH=MODE")]
+    pub mode: Vec<String>,
+    /// Operations in trees.apply_patch's own JSON shape, from a file.
+    #[arg(long, conflicts_with_all = ["upsert", "remove", "move", "replace", "mode"])]
+    pub ops: Option<PathBuf>,
+    /// Predict each operation; write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Refuse unless the tree's current revision is this one.
+    #[arg(long)]
+    pub expected_revision: Option<u64>,
+    /// Retry key: a repeat with the same arguments answers the first result.
+    #[arg(long)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LaneCmd {
+    /// Open a lane (lanes.create).
+    Create {
+        label: String,
+        /// The one user whose writes and landing the lane takes.
+        #[arg(long)]
+        owner: Option<String>,
+    },
+    /// A lane's status, patches and conflicts (lanes.get).
+    Get {
+        #[arg(required_unless_present = "id")]
+        label: Option<String>,
+        /// The lane's id instead of its label.
+        #[arg(long)]
+        id: Option<String>,
+        /// Among lanes sharing a label: open, landed, merged or abandoned.
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// What a lane changes against the trunk (lanes.diff).
+    Diff {
+        label: String,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        offset: Option<u64>,
+    },
+    /// A lane's conflicts, each whole (lanes.conflicts).
+    Conflicts {
+        label: String,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        offset: Option<u64>,
+    },
+    /// Approve a lane as yourself (lanes.approve).
+    Approve {
+        label: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Replay a lane onto the trunk as one changeset (lanes.land).
+    Land {
+        label: String,
+        #[arg(long)]
+        intent: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Abandon a lane (lanes.abandon).
+    Abandon {
+        label: String,
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct CutArgs {
+    /// Name the snapshot with this cut (a cut never moves).
+    pub name: Option<String>,
+    #[command(subcommand)]
+    pub cmd: Option<CutCmd>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CutCmd {
+    /// Notes between two cuts, from changeset intents (cuts.notes).
+    Notes {
+        /// Where the notes end, inclusive (cut name or snapshot id).
+        #[arg(long)]
+        to: String,
+        /// Where they start, exclusive; default the workspace's first changeset.
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long = "glob", value_name = "GLOB")]
+        globs: Vec<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        offset: Option<u64>,
+    },
+    /// The workspace's cuts, newest first (cuts.list).
+    List {
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        offset: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ArchiveCmd {
+    /// Render a revision or cut into the git archive (archives.render).
+    Render {
+        #[arg(long, conflicts_with = "revision")]
+        cut: Option<String>,
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Queue a push of the archive to its remote (archives.push).
+    Push {
+        /// Force-push a re-render of the whole history (admin; see the tool's notes).
+        #[arg(long, requires = "expect_remote_main")]
+        rewrite_history: bool,
+        /// With --rewrite-history: the remote's current main (40 hex).
+        #[arg(long)]
+        expect_remote_main: Option<String>,
+    },
+    /// Re-render from empty and compare with the caches (archives.verify).
+    Verify {
+        #[arg(long, conflicts_with = "revision")]
+        cut: Option<String>,
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// The GitHub Actions runs of a pushed cut (archives.deploy_status).
+    DeployStatus {
+        #[arg(long)]
+        cut: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SealCmd {
+    /// Verify offline: a directory's manifest digest, a commit's Carbon-*
+    /// trailers, a seal's hash and Ed25519 signature.
+    Verify(SealVerifyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SealVerifyArgs {
+    /// A materialized directory, or a git mirror's checkout (.git is skipped).
+    pub dir: Option<PathBuf>,
+    /// The manifest digest the directory must have.
+    #[arg(long, value_name = "SHA256")]
+    pub manifest: Option<String>,
+    /// A saved `carbon materialize --json` report, or trees.get / trees.materialize answer.
+    #[arg(long, value_name = "FILE")]
+    pub manifest_file: Option<PathBuf>,
+    /// A raw commit object (`git cat-file commit HEAD > c`); `-` reads stdin.
+    #[arg(long, value_name = "FILE")]
+    pub commit: Option<PathBuf>,
+    /// The commit's expected object id.
+    #[arg(long, requires = "commit")]
+    pub commit_id: Option<String>,
+    /// Seal fields as JSON, bare or as {"fields", "seal_hash", "signature", "public_key", "key_id"}.
+    #[arg(long, value_name = "FILE")]
+    pub seal_file: Option<PathBuf>,
+    /// The seal hash the fields must hash to.
+    #[arg(long, requires = "seal_file")]
+    pub seal_hash: Option<String>,
+    /// Ed25519 signature over the seal bytes (hex or base64).
+    #[arg(long, requires = "seal_file")]
+    pub signature: Option<String>,
+    /// The signing key's 32-byte public key (hex or base64), obtained out of band.
+    #[arg(long, requires = "seal_file")]
+    pub public_key: Option<String>,
+    /// The key id the seal names (first 16 hex of SHA-256 of the public key).
+    #[arg(long, requires = "seal_file")]
+    pub key_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct CallArgs {
+    /// The tool, as tools/list names it (e.g. trees.get).
+    pub tool: String,
+    /// Arguments as a JSON object; `workspace` is added when absent.
+    pub arguments: Option<String>,
+    /// Read the arguments from a file (`-` for stdin).
+    #[arg(long, conflicts_with = "arguments", value_name = "FILE")]
+    pub args_file: Option<PathBuf>,
+}
+
+/// The resolved flags and config for one invocation.
+pub struct Ctx {
+    server_flag: Option<String>,
+    server_from_cli: bool,
+    workspace: Option<String>,
+    instance: Option<String>,
+    tree: Option<String>,
+    token_stdin: bool,
+    json: bool,
+    debug: bool,
+    ignore_version: bool,
+    config: Config,
+    config_path: Option<PathBuf>,
+}
+
+impl Ctx {
+    fn server(&self) -> String {
+        self.server_flag
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.config.server.clone())
+            .unwrap_or_else(|| mcp::DEFAULT_SERVER.to_string())
+    }
+
+    fn workspace(&self) -> Result<String> {
+        self.workspace
+            .clone()
+            .filter(|w| !w.trim().is_empty())
+            .or_else(|| self.config.workspace.clone())
+            .ok_or_else(|| {
+                anyhow!(
+                    "no workspace: pass --workspace <uuid|slug>, set CARBON_WORKSPACE, or run `carbon config set workspace <uuid>`; carbon never uses the token's shared current-workspace pointer"
+                )
+            })
+    }
+
+    fn instance(&self) -> Option<String> {
+        self.instance
+            .clone()
+            .or_else(|| self.config.instance.clone())
+    }
+
+    fn tree(&self, positional: Option<&str>) -> Result<String> {
+        positional
+            .map(str::to_owned)
+            .or_else(|| self.tree.clone())
+            .ok_or_else(|| anyhow!("no tree: pass --tree <path|uuid> or set CARBON_TREE"))
+    }
+
+    async fn client(&self) -> Result<McpClient> {
+        let server = self.server();
+        let resolved = auth::resolve(&server, self.token_stdin).await?;
+        if self.debug {
+            eprintln!("# server {server}; token from {}", resolved.source);
+            if let Some(e) = &resolved.keychain_error {
+                eprintln!("# keychain: {e}");
+            }
+        }
+        Ok(McpClient::new(ClientOptions {
+            endpoint: server,
+            token: resolved.token,
+            debug: self.debug,
+            ignore_version: self.ignore_version,
+        })?)
+    }
+
+    async fn session_in(&self, workspace: String) -> Result<Session> {
+        let client = self.client().await?;
+        Ok(Session::new(client, workspace, self.instance()))
+    }
+
+    /// A session in the resolved workspace; refused before any network call
+    /// when no workspace is known.
+    async fn session(&self) -> Result<Session> {
+        let ws = self.workspace()?;
+        self.session_in(ws).await
+    }
+}
+
+/// The binary's entry point.
+pub fn main() -> ExitCode {
+    let matches = match Cli::command().try_get_matches() {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = e.print();
+            return match e.kind() {
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
+                    ExitCode::SUCCESS
+                }
+                _ => ExitCode::from(EXIT_USAGE),
+            };
+        }
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = e.print();
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let json_errors = cli.json;
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: cannot start the runtime: {e}");
+            return ExitCode::from(EXIT_ERROR);
+        }
+    };
+    match runtime.block_on(run(cli, &matches)) {
+        Ok(code) => code,
+        Err(e) => {
+            report_error(&e, json_errors);
+            if is_verification_failure(&e) {
+                ExitCode::from(EXIT_VERIFY)
+            } else {
+                ExitCode::from(EXIT_ERROR)
+            }
+        }
+    }
+}
+
+fn is_verification_failure(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.downcast_ref::<MaterializeError>().is_some())
+}
+
+fn report_error(e: &anyhow::Error, as_json: bool) {
+    let message = format!("{e:#}");
+    if as_json {
+        let mut v = json!({ "error": message });
+        if let Some(McpError::Tool { result, .. }) = e.downcast_ref::<McpError>() {
+            v["result"] = result.clone();
+        }
+        println!("{}", output::json(&v));
+    }
+    eprintln!("error: {message}");
+    if e.chain()
+        .any(|c| c.downcast_ref::<McpError>().is_some_and(McpError::is_auth))
+    {
+        eprintln!(
+            "hint: the server refused the credentials; run `carbon auth login`, set CARBON_TOKEN, or pass --token-stdin"
+        );
+    }
+}
+
+/// Run a parsed command line.
+pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
+    let config_path = config::default_path();
+    let config = config::load(config_path.as_deref())?;
+    let ctx = Ctx {
+        server_flag: cli.server.clone(),
+        server_from_cli: matches.value_source("server") == Some(ValueSource::CommandLine),
+        workspace: cli.workspace.clone(),
+        instance: cli.instance.clone(),
+        tree: cli.tree.clone(),
+        token_stdin: cli.token_stdin,
+        json: cli.json,
+        debug: cli.debug,
+        ignore_version: cli.ignore_version,
+        config,
+        config_path,
+    };
+    match cli.command {
+        Command::Auth { cmd } => auth_cmd(&ctx, cmd).await,
+        Command::Config { cmd } => config_cmd(&ctx, cmd),
+        Command::Version => version_cmd(&ctx).await,
+        Command::Ground => {
+            let s = ctx.session().await?;
+            let v = s.call("cortex.ground", json!({})).await?;
+            emit(ctx.json, &v, output::summary);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Tools => tools_cmd(&ctx).await,
+        Command::Tree { cmd } => match cmd {
+            TreeCmd::Get(a) => tree_get(&ctx, a).await,
+            TreeCmd::Grep(a) => tree_grep(&ctx, a).await,
+            TreeCmd::Materialize(a) => materialize_cmd(&ctx, a).await,
+        },
+        Command::Materialize(a) => materialize_cmd(&ctx, a).await,
+        Command::Blob { cmd } => blob_cmd(&ctx, cmd).await,
+        Command::Patch(a) => {
+            let m = matches
+                .subcommand_matches("patch")
+                .ok_or_else(|| anyhow!("internal: no patch arguments"))?;
+            patch_cmd(&ctx, a, m).await
+        }
+        Command::Lane { cmd } => lane_cmd(&ctx, cmd).await,
+        Command::Cut(a) => cut_cmd(&ctx, a).await,
+        Command::Archive { cmd } => archive_cmd(&ctx, cmd).await,
+        Command::Seal { cmd } => match cmd {
+            SealCmd::Verify(a) => seal_verify_cmd(&ctx, a),
+        },
+        Command::Call(a) => call_cmd(&ctx, a).await,
+    }
+}
+
+fn ok() -> Result<ExitCode> {
+    Ok(ExitCode::SUCCESS)
+}
+
+fn put(map: &mut Map<String, Value>, key: &str, v: Option<Value>) {
+    if let Some(v) = v {
+        map.insert(key.to_string(), v);
+    }
+}
+
+fn read_input(path: &PathBuf) -> Result<Vec<u8>> {
+    if path.as_os_str() == "-" {
+        let mut buf = Vec::new();
+        std::io::stdin().read_to_end(&mut buf)?;
+        Ok(buf)
+    } else {
+        std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))
+    }
+}
+
+// ------------------------------------------------------------------ auth
+
+async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
+    let server = ctx.server();
+    match cmd {
+        AuthCmd::Login { no_verify } => {
+            let token = auth::prompt_token(&server)?;
+            let mut verified = false;
+            if !no_verify {
+                let client = McpClient::new(ClientOptions {
+                    endpoint: server.clone(),
+                    token: Some(token.clone()),
+                    debug: ctx.debug,
+                    ignore_version: ctx.ignore_version,
+                })?;
+                client.list_tools().await.map_err(|e| {
+                    if e.is_auth() {
+                        anyhow!("the server refused the token; nothing was stored")
+                    } else {
+                        anyhow!(e).context("could not check the token; nothing was stored (pass --no-verify to store it unchecked)")
+                    }
+                })?;
+                verified = true;
+            }
+            auth::keychain_set(&server, &token).await?;
+            let v = json!({"server": server, "stored": true, "verified": verified, "store": "os-keychain"});
+            emit(ctx.json, &v, |_| {
+                format!(
+                    "Stored a token for {server} in the OS keychain{}.",
+                    if verified {
+                        " (checked against the server)"
+                    } else {
+                        ""
+                    }
+                )
+            });
+            ok()
+        }
+        AuthCmd::Logout => {
+            let removed = auth::keychain_delete(&server).await?;
+            let v = json!({"server": server, "removed": removed});
+            emit(ctx.json, &v, |_| {
+                if removed {
+                    format!("Removed the token for {server} from the OS keychain.")
+                } else {
+                    format!("The OS keychain held no token for {server}.")
+                }
+            });
+            ok()
+        }
+        AuthCmd::Status { check } => {
+            let resolved = auth::resolve(&server, ctx.token_stdin).await?;
+            let mut v = json!({
+                "server": server,
+                "workspace": ctx.workspace().ok(),
+                "token_source": resolved.source,
+                "keychain_error": resolved.keychain_error,
+                "carbon": env!("CARGO_PKG_VERSION"),
+                "mcp_api": mcp::MCP_API_VERSION,
+            });
+            if check {
+                let client = McpClient::new(ClientOptions {
+                    endpoint: server.clone(),
+                    token: resolved.token.clone(),
+                    debug: ctx.debug,
+                    ignore_version: ctx.ignore_version,
+                })?;
+                let (server_version, verdict) = client.version_check().await?;
+                let tools = client.list_tools().await?.len();
+                v["server_mcp_api"] = json!(server_version);
+                v["compat"] = serde_json::to_value(&verdict)?;
+                v["tools"] = json!(tools);
+                v["authenticated"] = json!(true);
+            }
+            emit(ctx.json, &v, |v| {
+                let mut s = format!(
+                    "server: {}\nworkspace: {}\ntoken: {}\n",
+                    field(v, "server"),
+                    v.get("workspace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("(none)"),
+                    resolved.source
+                );
+                if let Some(e) = &resolved.keychain_error {
+                    s.push_str(&format!("keychain: {e}\n"));
+                }
+                s.push_str(&format!("carbon {VERSION_LINE}\n"));
+                if check {
+                    s.push_str(&format!(
+                        "server Carbon MCP API: {} ({})\ntools: {}\n",
+                        v.get("server_mcp_api")
+                            .and_then(Value::as_str)
+                            .unwrap_or("not advertised"),
+                        v["compat"]["status"].as_str().unwrap_or("?"),
+                        field(v, "tools")
+                    ));
+                }
+                s
+            });
+            if resolved.source == TokenSource::None && !ctx.json {
+                eprintln!(
+                    "No token: run `carbon auth login`, set CARBON_TOKEN, or pass --token-stdin."
+                );
+            }
+            ok()
+        }
+    }
+}
+
+fn config_cmd(ctx: &Ctx, cmd: ConfigCmd) -> Result<ExitCode> {
+    let path = ctx
+        .config_path
+        .clone()
+        .ok_or_else(|| anyhow!("no config directory on this platform; set CARBON_CONFIG"))?;
+    match cmd {
+        ConfigCmd::Show => {
+            let v = serde_json::to_value(&ctx.config)?;
+            emit(ctx.json, &v, |v| {
+                let s = output::summary(v);
+                if s.trim().is_empty() {
+                    format!("(empty) {}", path.display())
+                } else {
+                    s
+                }
+            });
+        }
+        ConfigCmd::Path => {
+            let v = json!({"path": path.display().to_string()});
+            emit(ctx.json, &v, |_| path.display().to_string());
+        }
+        ConfigCmd::Set { key, value } => {
+            let mut c = ctx.config.clone();
+            config::set_key(&mut c, &key, Some(value))?;
+            config::save(&path, &c)?;
+            emit(ctx.json, &serde_json::to_value(&c)?, |_| {
+                format!("{key} set in {}", path.display())
+            });
+        }
+        ConfigCmd::Unset { key } => {
+            let mut c = ctx.config.clone();
+            config::set_key(&mut c, &key, None)?;
+            config::save(&path, &c)?;
+            emit(ctx.json, &serde_json::to_value(&c)?, |_| {
+                format!("{key} cleared in {}", path.display())
+            });
+        }
+    }
+    ok()
+}
+
+async fn version_cmd(ctx: &Ctx) -> Result<ExitCode> {
+    let mut v = json!({"carbon": env!("CARGO_PKG_VERSION"), "mcp_api": mcp::MCP_API_VERSION});
+    if ctx.server_from_cli {
+        let client = ctx.client().await?;
+        let (server_version, verdict) = client.version_check().await?;
+        v["server"] = json!({
+            "url": ctx.server(),
+            "mcp_api": server_version,
+            "compat": verdict,
+        });
+    }
+    emit(ctx.json, &v, |v| {
+        let mut s = format!("carbon {VERSION_LINE}\n");
+        if let Some(srv) = v.get("server") {
+            s.push_str(&format!(
+                "server {}: Carbon MCP API {} ({})\n",
+                field(srv, "url"),
+                srv.get("mcp_api")
+                    .and_then(Value::as_str)
+                    .unwrap_or("not advertised"),
+                srv["compat"]["status"].as_str().unwrap_or("?")
+            ));
+        }
+        s
+    });
+    ok()
+}
+
+async fn tools_cmd(ctx: &Ctx) -> Result<ExitCode> {
+    let client = ctx.client().await?;
+    let tools = client.list_tools().await?;
+    let v = serde_json::to_value(tools)?;
+    emit(ctx.json, &v, |_| {
+        tools
+            .iter()
+            .map(|t| {
+                let d = t
+                    .description
+                    .as_deref()
+                    .and_then(|d| d.lines().next())
+                    .unwrap_or("");
+                let d: String = d.chars().take(100).collect();
+                format!("{:<32} {d}", t.name)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    ok()
+}
+
+// ------------------------------------------------------------------ trees
+
+async fn snapshot_of_cut(s: &Session, cut: &str) -> Result<String> {
+    let snap = s.call("snapshots.get", json!({"cut": cut})).await?;
+    snap.get("snapshot_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("snapshots.get answered no snapshot_id for cut {cut}"))
+}
+
+async fn selector(s: &Session, at: &At) -> Result<Selector> {
+    Ok(if let Some(l) = &at.lane {
+        Selector::Lane(l.clone())
+    } else if let Some(r) = at.revision {
+        Selector::Revision(r)
+    } else if let Some(c) = &at.cut {
+        Selector::Snapshot(snapshot_of_cut(s, c).await?)
+    } else if let Some(id) = &at.snapshot {
+        Selector::Snapshot(id.clone())
+    } else {
+        Selector::Trunk
+    })
+}
+
+async fn tree_get(ctx: &Ctx, a: TreeGetArgs) -> Result<ExitCode> {
+    let tree = ctx.tree(a.tree.as_deref())?;
+    let s = ctx.session().await?;
+    let sel = selector(&s, &a.at).await?;
+    let mut offset = a.offset.unwrap_or(0);
+    let mut first: Option<Value> = None;
+    loop {
+        let mut args = Map::new();
+        args.insert("path_or_id".into(), json!(tree));
+        match &sel {
+            Selector::Trunk => {}
+            Selector::Lane(l) => {
+                args.insert("lane".into(), json!(l));
+            }
+            Selector::Revision(r) => {
+                args.insert("revision_id".into(), json!(r));
+            }
+            Selector::Snapshot(id) => {
+                args.insert("snapshot_id".into(), json!(id));
+            }
+        }
+        put(
+            &mut args,
+            "path_prefix",
+            a.prefix.as_ref().map(|p| json!(p)),
+        );
+        put(&mut args, "limit", a.limit.map(|l| json!(l)));
+        if offset > 0 {
+            args.insert("offset".into(), json!(offset));
+        }
+        let page = s.call("trees.get", Value::Object(args)).await?;
+        let next = page.get("next_offset").and_then(Value::as_u64);
+        match &mut first {
+            None => first = Some(page),
+            Some(f) => {
+                let more = page
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(Value::Array(list)) = f.get_mut("entries") {
+                    list.extend(more);
+                }
+                f["next_offset"] = json!(next);
+            }
+        }
+        match next {
+            Some(n) if a.all && n > offset => offset = n,
+            _ => break,
+        }
+    }
+    let v = first.unwrap_or(Value::Null);
+    emit(ctx.json, &v, |v| {
+        let mut out = format!(
+            "{} revision {} manifest {}\n",
+            field(v, "path"),
+            field(v, "revision_id"),
+            field(v, "manifest_sha256")
+        );
+        if v.get("conflict").is_some_and(|c| !c.is_null()) {
+            out.push_str(&format!("conflict:\n{}\n", output::json(&v["conflict"])));
+        }
+        out.push_str(&output::entries(v));
+        if let Some(n) = v.get("next_offset").and_then(Value::as_u64) {
+            out.push_str(&format!("(more entries: --offset {n}, or --all)\n"));
+        }
+        out
+    });
+    ok()
+}
+
+async fn tree_grep(ctx: &Ctx, a: TreeGrepArgs) -> Result<ExitCode> {
+    let tree = ctx.tree(None)?;
+    let s = ctx.session().await?;
+    let mut args = Map::new();
+    args.insert("tree".into(), json!(tree));
+    put(&mut args, "q", a.pattern.as_ref().map(|q| json!(q)));
+    put(&mut args, "regex", a.regex.as_ref().map(|r| json!(r)));
+    match selector(&s, &a.at).await? {
+        Selector::Trunk => {}
+        Selector::Lane(l) => {
+            args.insert("lane".into(), json!(l));
+        }
+        Selector::Revision(r) => {
+            args.insert("revision".into(), json!(r));
+        }
+        Selector::Snapshot(id) => {
+            args.insert("snapshot".into(), json!(id));
+        }
+    }
+    if !a.globs.is_empty() {
+        args.insert("path_glob".into(), json!(a.globs));
+    }
+    put(&mut args, "context_lines", a.context.map(|c| json!(c)));
+    if a.case_sensitive {
+        args.insert("case_sensitive".into(), json!(true));
+    }
+    put(&mut args, "limit", a.limit.map(|l| json!(l)));
+    put(&mut args, "cursor", a.cursor.as_ref().map(|c| json!(c)));
+    let v = s.call("trees.grep", Value::Object(args)).await?;
+    emit(ctx.json, &v, |v| {
+        let mut out = String::new();
+        for h in v
+            .get("hits")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let snip = &h["snippet"];
+            for b in snip
+                .get("before")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                out.push_str(&format!(
+                    "{}-  {}\n",
+                    field(h, "path"),
+                    b.as_str().unwrap_or("")
+                ));
+            }
+            out.push_str(&format!(
+                "{}:{}:{}: {}\n",
+                field(h, "path"),
+                field(h, "line"),
+                field(h, "col"),
+                snip.get("line").and_then(Value::as_str).unwrap_or("")
+            ));
+            for b in snip
+                .get("after")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                out.push_str(&format!(
+                    "{}-  {}\n",
+                    field(h, "path"),
+                    b.as_str().unwrap_or("")
+                ));
+            }
+        }
+        if let Some(c) = v.get("cursor").and_then(Value::as_str) {
+            out.push_str(&format!("(more: --cursor {c})\n"));
+        }
+        out
+    });
+    ok()
+}
+
+async fn materialize_cmd(ctx: &Ctx, a: MaterializeArgs) -> Result<ExitCode> {
+    let tree = ctx.tree(None)?;
+    let s = ctx.session().await?;
+    let sel = selector(&s, &a.at).await?;
+    let mut req = materialize::Request::new(tree, sel);
+    req.path_prefix = a.path_prefix;
+    req.surface = a.surface;
+    req.recurse = a.recurse;
+    req.depth = a.depth;
+    let opts = materialize::Options {
+        replace: a.replace,
+        read_only: a.read_only,
+        concurrency: a.jobs,
+    };
+    let report = materialize::materialize(&s, &req, &a.dir, &opts).await?;
+    let v = serde_json::to_value(&report)?;
+    emit(ctx.json, &v, |_| {
+        let mut out = format!(
+            "materialized {} files ({} executable, {} symlinks, {} bytes) into {}\nmanifest {} {}\n",
+            report.files,
+            report.executables,
+            report.symlinks,
+            report.bytes,
+            report.dir,
+            report.manifest_sha256,
+            if report.manifest_verified {
+                "verified"
+            } else {
+                "not recomputed (partial)"
+            }
+        );
+        for s in &report.skipped {
+            out.push_str(&format!("skipped: {s}\n"));
+        }
+        for n in &report.notes {
+            out.push_str(&format!("note: {n}\n"));
+        }
+        out
+    });
+    ok()
+}
+
+async fn blob_cmd(ctx: &Ctx, cmd: BlobCmd) -> Result<ExitCode> {
+    let BlobCmd::Get {
+        sha256,
+        output: out,
+    } = cmd;
+    let s = ctx.session().await?;
+    let bytes = materialize::read_blob(&s, &sha256).await?;
+    match out {
+        Some(path) => {
+            std::fs::write(&path, &bytes)
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            let v = json!({"sha256": sha256.to_ascii_lowercase(), "size": bytes.len(), "written_to": path.display().to_string()});
+            emit(ctx.json, &v, |_| {
+                format!(
+                    "{} bytes verified and written to {}",
+                    bytes.len(),
+                    path.display()
+                )
+            });
+        }
+        None if ctx.json => {
+            let v = json!({
+                "sha256": sha256.to_ascii_lowercase(),
+                "size": bytes.len(),
+                "content_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            });
+            println!("{}", output::json(&v));
+        }
+        None => {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(&bytes)?;
+            stdout.flush()?;
+        }
+    }
+    ok()
+}
+
+// ------------------------------------------------------------------ patch
+
+async fn put_blob(s: &Session, bytes: &[u8]) -> Result<String> {
+    let sha = crate::seal::sha256_hex(bytes);
+    let v = s
+        .call(
+            "blobs.put",
+            json!({
+                "content_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+                "sha256": sha,
+            }),
+        )
+        .await?;
+    v.get("sha256")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("blobs.put answered no sha256"))
+}
+
+/// The `trees.apply_patch` arguments for a patch command line, before
+/// `workspace` is added. Binary upserts are stored with `blobs.put` first.
+pub async fn patch_arguments(
+    s: &Session,
+    tree: &str,
+    a: &PatchArgs,
+    m: &ArgMatches,
+) -> Result<Map<String, Value>> {
+    let operations: Vec<Value> = if let Some(file) = &a.ops {
+        let text =
+            String::from_utf8(read_input(file)?).context("the operations file is not UTF-8")?;
+        patch::ops_from_json(&text)?
+    } else {
+        let planned = patch::ops_from_matches(m)?;
+        if planned.is_empty() {
+            bail!("no operation: pass --upsert, --remove, --move, --replace or --ops");
+        }
+        let mut out = Vec::with_capacity(planned.len());
+        for op in &planned {
+            if let patch::PlannedOp::Upsert { file, .. } = op {
+                let content = patch::read_content(file)?;
+                let blob = match &content {
+                    Content::Binary(bytes) => Some(put_blob(s, bytes).await?),
+                    Content::Text(_) => None,
+                };
+                out.push(patch::op_json(op, Some(&content), blob.as_deref()));
+            } else {
+                out.push(patch::op_json(op, None, None));
+            }
+        }
+        out
+    };
+    if operations.len() > 200 {
+        bail!(
+            "{} operations; one patch carries at most 200",
+            operations.len()
+        );
+    }
+    let mut args = Map::new();
+    args.insert("path".into(), json!(tree));
+    args.insert("lane".into(), json!(a.lane));
+    args.insert("intent".into(), json!(a.intent));
+    args.insert("operations".into(), Value::Array(operations));
+    if a.dry_run {
+        args.insert("dry_run".into(), json!(true));
+    }
+    put(
+        &mut args,
+        "expected_revision_id",
+        a.expected_revision.map(|r| json!(r)),
+    );
+    put(
+        &mut args,
+        "idempotency_key",
+        a.idempotency_key.as_ref().map(|k| json!(k)),
+    );
+    Ok(args)
+}
+
+async fn patch_cmd(ctx: &Ctx, a: PatchArgs, m: &ArgMatches) -> Result<ExitCode> {
+    let tree = ctx.tree(None)?;
+    let s = ctx.session().await?;
+    let args = patch_arguments(&s, &tree, &a, m).await?;
+    let v = s.call("trees.apply_patch", Value::Object(args)).await?;
+    emit(ctx.json, &v, output::summary);
+    ok()
+}
+
+// ------------------------------------------------------------------ lanes
+
+async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
+    let s = ctx.session().await?;
+    let (tool, args) = match cmd {
+        LaneCmd::Create { label, owner } => {
+            let mut a = Map::new();
+            a.insert("label".into(), json!(label));
+            put(&mut a, "owner", owner.map(|o| json!(o)));
+            ("lanes.create", a)
+        }
+        LaneCmd::Get { label, id, status } => {
+            let mut a = Map::new();
+            put(&mut a, "label", label.map(|l| json!(l)));
+            put(&mut a, "lane_id", id.map(|i| json!(i)));
+            put(&mut a, "status", status.map(|st| json!(st)));
+            ("lanes.get", a)
+        }
+        LaneCmd::Diff {
+            label,
+            limit,
+            offset,
+        } => {
+            let mut a = Map::new();
+            a.insert("label".into(), json!(label));
+            put(&mut a, "limit", limit.map(|l| json!(l)));
+            put(&mut a, "offset", offset.map(|o| json!(o)));
+            ("lanes.diff", a)
+        }
+        LaneCmd::Conflicts {
+            label,
+            limit,
+            offset,
+        } => {
+            let mut a = Map::new();
+            a.insert("label".into(), json!(label));
+            put(&mut a, "limit", limit.map(|l| json!(l)));
+            put(&mut a, "offset", offset.map(|o| json!(o)));
+            ("lanes.conflicts", a)
+        }
+        LaneCmd::Approve { label, note } => {
+            let mut a = Map::new();
+            a.insert("lane".into(), json!(label));
+            put(&mut a, "note", note.map(|n| json!(n)));
+            ("lanes.approve", a)
+        }
+        LaneCmd::Land {
+            label,
+            intent,
+            dry_run,
+            idempotency_key,
+        } => {
+            let mut a = Map::new();
+            a.insert("label".into(), json!(label));
+            a.insert("intent".into(), json!(intent));
+            if dry_run {
+                a.insert("dry_run".into(), json!(true));
+            }
+            put(&mut a, "idempotency_key", idempotency_key.map(|k| json!(k)));
+            ("lanes.land", a)
+        }
+        LaneCmd::Abandon { label, reason } => {
+            let mut a = Map::new();
+            a.insert("label".into(), json!(label));
+            a.insert("reason".into(), json!(reason));
+            ("lanes.abandon", a)
+        }
+    };
+    let v = s.call(tool, Value::Object(args)).await?;
+    emit(ctx.json, &v, output::summary);
+    ok()
+}
+
+// ------------------------------------------------------------------ cuts
+
+async fn cut_cmd(ctx: &Ctx, a: CutArgs) -> Result<ExitCode> {
+    let s = ctx.session().await?;
+    let (tool, args) = match a.cmd {
+        Some(CutCmd::Notes {
+            to,
+            from,
+            globs,
+            limit,
+            offset,
+        }) => {
+            let mut m = Map::new();
+            m.insert("to".into(), json!(to));
+            put(&mut m, "from", from.map(|f| json!(f)));
+            if !globs.is_empty() {
+                m.insert("path_glob".into(), json!(globs));
+            }
+            put(&mut m, "limit", limit.map(|l| json!(l)));
+            put(&mut m, "offset", offset.map(|o| json!(o)));
+            ("cuts.notes", m)
+        }
+        Some(CutCmd::List { limit, offset }) => {
+            let mut m = Map::new();
+            put(&mut m, "limit", limit.map(|l| json!(l)));
+            put(&mut m, "offset", offset.map(|o| json!(o)));
+            ("cuts.list", m)
+        }
+        None => {
+            let mut m = Map::new();
+            put(&mut m, "name", a.name.map(|n| json!(n)));
+            ("snapshots.cut", m)
+        }
+    };
+    let v = s.call(tool, Value::Object(args)).await?;
+    emit(ctx.json, &v, output::summary);
+    ok()
+}
+
+// ------------------------------------------------------------------ archive
+
+async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
+    let tree = ctx.tree(None)?;
+    let s = ctx.session().await?;
+    let mut args = Map::new();
+    args.insert("tree".into(), json!(tree));
+    let tool = match cmd {
+        ArchiveCmd::Render { cut, revision } => {
+            put(&mut args, "cut", cut.map(|c| json!(c)));
+            put(&mut args, "revision_id", revision.map(|r| json!(r)));
+            "archives.render"
+        }
+        ArchiveCmd::Push {
+            rewrite_history,
+            expect_remote_main,
+        } => {
+            if rewrite_history {
+                args.insert("rewrite_history".into(), json!(true));
+            }
+            put(
+                &mut args,
+                "expect_remote_main",
+                expect_remote_main.map(|e| json!(e)),
+            );
+            "archives.push"
+        }
+        ArchiveCmd::Verify { cut, revision } => {
+            put(&mut args, "cut", cut.map(|c| json!(c)));
+            put(&mut args, "revision_id", revision.map(|r| json!(r)));
+            "archives.verify"
+        }
+        ArchiveCmd::DeployStatus { cut } => {
+            args.insert("cut".into(), json!(cut));
+            "archives.deploy_status"
+        }
+    };
+    let v = s.call(tool, Value::Object(args)).await?;
+    emit(ctx.json, &v, output::summary);
+    if tool == "archives.verify" && v.get("status").and_then(Value::as_str) == Some("conflict") {
+        return Ok(ExitCode::from(EXIT_VERIFY));
+    }
+    ok()
+}
+
+// ------------------------------------------------------------------ seal
+
+fn seal_verify_cmd(ctx: &Ctx, a: SealVerifyArgs) -> Result<ExitCode> {
+    let parse_json = |p: &PathBuf, what: &str| -> Result<Value> {
+        serde_json::from_slice(&read_input(p)?).with_context(|| format!("{what} is not JSON"))
+    };
+    let inputs = verify::Inputs {
+        dir: a.dir.as_deref(),
+        manifest: a.manifest,
+        manifest_file: a
+            .manifest_file
+            .as_ref()
+            .map(|p| parse_json(p, "the manifest file"))
+            .transpose()?,
+        commit: a.commit.as_ref().map(read_input).transpose()?,
+        commit_id: a.commit_id,
+        seal: a
+            .seal_file
+            .as_ref()
+            .map(|p| parse_json(p, "the seal file"))
+            .transpose()?,
+        seal_hash: a.seal_hash,
+        signature: a.signature,
+        public_key: a.public_key,
+        key_id: a.key_id,
+    };
+    let report = verify::run(inputs)?;
+    let v = serde_json::to_value(&report)?;
+    emit(ctx.json, &v, |_| verify::render(&report));
+    Ok(match report.valid {
+        Some(false) => ExitCode::from(EXIT_VERIFY),
+        _ => ExitCode::SUCCESS,
+    })
+}
+
+// ------------------------------------------------------------------ call
+
+async fn call_cmd(ctx: &Ctx, a: CallArgs) -> Result<ExitCode> {
+    let raw = match (&a.arguments, &a.args_file) {
+        (Some(text), _) => text.clone().into_bytes(),
+        (None, Some(file)) => read_input(file)?,
+        (None, None) => b"{}".to_vec(),
+    };
+    let args: Value = serde_json::from_slice(&raw).context("the arguments are not JSON")?;
+    let Value::Object(map) = args else {
+        bail!("the arguments must be a JSON object");
+    };
+    let given = map
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let workspace = match (ctx.workspace().ok(), given) {
+        (Some(w), Some(g)) if w != g => bail!(
+            "the arguments name workspace {g}, but this call is in {w}; pass --workspace {g} to call there"
+        ),
+        (Some(w), _) => w,
+        (None, Some(g)) => g,
+        (None, None) => ctx.workspace()?,
+    };
+    let s = ctx.session_in(workspace).await?;
+    let v = s.call(&a.tool, Value::Object(map)).await?;
+    println!("{}", output::json(&v));
+    ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> (Cli, ArgMatches) {
+        let m = Cli::command().try_get_matches_from(args).unwrap();
+        (Cli::from_arg_matches(&m).unwrap(), m)
+    }
+
+    #[test]
+    fn clap_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn version_line_names_the_mcp_api() {
+        assert_eq!(
+            VERSION_LINE,
+            format!("{v} (Carbon MCP API {v})", v = env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(mcp::MCP_API_VERSION, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn patch_ops_keep_command_line_order() {
+        let (_, m) = parse(&[
+            "carbon",
+            "patch",
+            "--lane",
+            "l",
+            "--intent",
+            "i",
+            "--remove",
+            "a",
+            "--move",
+            "c=d",
+            "--replace",
+            "e",
+            "--old",
+            "x",
+            "--new",
+            "-y",
+            "--remove",
+            "z",
+        ]);
+        let pm = m.subcommand_matches("patch").unwrap();
+        let ops = patch::ops_from_matches(pm).unwrap();
+        assert_eq!(
+            ops,
+            vec![
+                patch::PlannedOp::Remove { path: "a".into() },
+                patch::PlannedOp::Move {
+                    from: "c".into(),
+                    to: "d".into()
+                },
+                patch::PlannedOp::Replace {
+                    path: "e".into(),
+                    old: "x".into(),
+                    new: "-y".into()
+                },
+                patch::PlannedOp::Remove { path: "z".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn call_accepts_the_adr_form() {
+        let (cli, _) = parse(&[
+            "carbon",
+            "call",
+            "trees.get",
+            "--json",
+            "{\"path_or_id\":\"x\"}",
+        ]);
+        assert!(cli.json);
+        match cli.command {
+            Command::Call(a) => assert_eq!(a.arguments.as_deref(), Some("{\"path_or_id\":\"x\"}")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn at_is_one_of() {
+        assert!(
+            Cli::command()
+                .try_get_matches_from(["carbon", "materialize", "d", "--lane", "a", "--cut", "b"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_token_is_never_an_argument() {
+        assert!(
+            Cli::command()
+                .try_get_matches_from(["carbon", "--token", "x", "ground"])
+                .is_err()
+        );
+    }
+}

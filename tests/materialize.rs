@@ -1,0 +1,343 @@
+mod common;
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use carbon_cli::auth::Token;
+use carbon_cli::materialize::{self, MaterializeError, Options, Request, Selector};
+use carbon_cli::mcp::{ClientOptions, McpClient};
+use carbon_cli::seal::{self, ManifestEntry};
+use carbon_cli::session::Session;
+use common::{CARBON_TOOLS, Mock, Reply, TOKEN, serve_blob_into};
+use serde_json::{Value, json};
+
+/// A tree the mock serves through trees.materialize, paged two entries at a time.
+struct Fixture {
+    files: Vec<(&'static str, &'static str, Vec<u8>)>,
+    symlinks: Vec<(&'static str, &'static str)>,
+    submodules: Vec<(&'static str, &'static str)>,
+    /// Serve these bytes instead of the named ones for a path.
+    corrupt: Option<(&'static str, Vec<u8>)>,
+    /// Claim this manifest digest instead of the true one.
+    wrong_manifest: bool,
+}
+
+impl Fixture {
+    fn standard() -> Self {
+        Self {
+            files: vec![
+                ("README.md", "100644", b"# hello\n".to_vec()),
+                ("bin/run", "100755", b"#!/bin/sh\necho run\n".to_vec()),
+                ("src/lib.rs", "100644", b"pub fn x() {}\n".to_vec()),
+            ],
+            symlinks: vec![("current", "README.md")],
+            submodules: vec![("vendor/lib", "0123456789abcdef0123456789abcdef01234567")],
+            corrupt: None,
+            wrong_manifest: false,
+        }
+    }
+
+    fn entries(&self) -> Vec<ManifestEntry> {
+        let mut out = Vec::new();
+        for (p, m, b) in &self.files {
+            out.push(ManifestEntry::file(
+                p,
+                m,
+                &seal::blob_hash(b),
+                b.len() as u64,
+            ));
+        }
+        for (p, t) in &self.symlinks {
+            out.push(ManifestEntry::file(
+                p,
+                "120000",
+                &seal::blob_hash(t.as_bytes()),
+                t.len() as u64,
+            ));
+        }
+        for (p, c) in &self.submodules {
+            out.push(ManifestEntry::submodule(p, c, None));
+        }
+        out.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        out
+    }
+
+    async fn serve(self) -> (Mock, String) {
+        let entries = self.entries();
+        let manifest = if self.wrong_manifest {
+            "f".repeat(64)
+        } else {
+            seal::manifest_hash(&entries).unwrap()
+        };
+        let fixture = Arc::new(self);
+        let m2 = manifest.clone();
+        let mock = Mock::builder()
+            .tools(CARBON_TOOLS)
+            .start(move |base, blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>| {
+                let mut wire = Vec::new();
+                for e in &entries {
+                    let mut v = serde_json::to_value(e).unwrap();
+                    if e.mode == "100644" || e.mode == "100755" {
+                        let (_, _, bytes) = fixture.files.iter().find(|f| f.0 == e.path).unwrap();
+                        let served = match &fixture.corrupt {
+                            Some((p, b)) if *p == e.path => b.clone(),
+                            _ => bytes.clone(),
+                        };
+                        v["url"] = json!(serve_blob_into(
+                            &blobs,
+                            &base,
+                            e.sha256.as_ref().unwrap(),
+                            &served
+                        ));
+                    } else if e.mode == "120000" {
+                        let (_, t) = fixture.symlinks.iter().find(|s| s.0 == e.path).unwrap();
+                        v["target"] = json!(t);
+                        v["url"] = Value::Null;
+                    }
+                    wire.push(v);
+                }
+                common::handler(move |name: &str, args: &Value| {
+                    assert_eq!(name, "trees.materialize");
+                    assert_eq!(args["workspace"], "ws");
+                    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+                    let limit = 2usize;
+                    let page: Vec<Value> = wire.iter().skip(offset).take(limit).cloned().collect();
+                    let next = if offset + limit < wire.len() {
+                        json!(offset + limit)
+                    } else {
+                        Value::Null
+                    };
+                    Reply::Json(json!({
+                        "tree_id": "t-1", "path": "repos/x", "manifest_sha256": m2,
+                        "entry_count": wire.len(), "entries": page, "next_offset": next,
+                        "lane": args.get("lane").cloned(),
+                    }))
+                })
+            })
+            .await;
+        (mock, manifest)
+    }
+}
+
+fn session(mock: &Mock) -> Session {
+    let client = McpClient::new(ClientOptions {
+        endpoint: mock.url.clone(),
+        token: Some(Token::new(TOKEN).unwrap()),
+        debug: false,
+        ignore_version: false,
+    })
+    .unwrap();
+    Session::new(client, "ws", None)
+}
+
+fn request() -> Request {
+    let mut r = Request::new("repos/x", Selector::Lane("cli/initial".into()));
+    r.page_size = 2;
+    r
+}
+
+fn listing(root: &Path) -> BTreeSet<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let rel = e
+                .path()
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let ft = std::fs::symlink_metadata(e.path()).unwrap().file_type();
+            if ft.is_dir() {
+                out.insert(format!("{rel}/"));
+                walk(root, &e.path(), out);
+            } else {
+                out.insert(rel);
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[tokio::test]
+async fn writes_a_verified_tree_and_nothing_else() {
+    let (mock, manifest) = Fixture::standard().serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    let report = materialize::materialize(&session(&mock), &request(), &dir, &Options::default())
+        .await
+        .unwrap();
+    assert!(report.manifest_verified);
+    assert_eq!(report.manifest_sha256, manifest);
+    assert_eq!(report.files, 3);
+    assert_eq!(report.executables, 1);
+    assert_eq!(
+        report.skipped.len(),
+        1,
+        "the submodule is skipped with a note"
+    );
+    assert!(report.skipped[0].starts_with("vendor/lib"));
+
+    assert_eq!(std::fs::read(dir.join("README.md")).unwrap(), b"# hello\n");
+    assert_eq!(
+        std::fs::read(dir.join("src/lib.rs")).unwrap(),
+        b"pub fn x() {}\n"
+    );
+    // No marker, no metadata: exactly the tree's entries.
+    let expected: BTreeSet<String> = [
+        "README.md",
+        "bin/",
+        "bin/run",
+        "current",
+        "src/",
+        "src/lib.rs",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(listing(&dir), expected);
+    // Nothing left beside it either.
+    assert_eq!(
+        listing(tmp.path())
+            .iter()
+            .filter(|p| !p.starts_with("build"))
+            .count(),
+        0
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("bin/run"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+        let mode = std::fs::metadata(dir.join("README.md"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+        assert_eq!(
+            std::fs::read_link(dir.join("current")).unwrap(),
+            Path::new("README.md")
+        );
+    }
+
+    // Every page was asked for, with the lane.
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), 3);
+    for (_, args) in &calls {
+        assert_eq!(args["lane"], "cli/initial");
+    }
+
+    // The report verifies the directory offline.
+    let saved = serde_json::to_value(&report).unwrap();
+    let verdict = carbon_cli::verify::run(carbon_cli::verify::Inputs {
+        dir: Some(&dir),
+        manifest_file: Some(saved),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(verdict.valid, Some(true), "{verdict:?}");
+}
+
+#[tokio::test]
+async fn a_sha_mismatch_fails_and_writes_nothing() {
+    let mut f = Fixture::standard();
+    f.corrupt = Some(("src/lib.rs", b"pub fn y() {}\n".to_vec()));
+    let (mock, _) = f.serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    let err = materialize::materialize(&session(&mock), &request(), &dir, &Options::default())
+        .await
+        .unwrap_err();
+    let m = err
+        .downcast_ref::<MaterializeError>()
+        .expect("a verification failure");
+    assert!(
+        matches!(m, MaterializeError::Digest { path, .. } if path == "src/lib.rs"),
+        "{m}"
+    );
+    assert!(!dir.exists(), "nothing is placed when a digest fails");
+    assert!(
+        listing(tmp.path()).is_empty(),
+        "the staging directory is removed"
+    );
+}
+
+#[tokio::test]
+async fn a_wrong_manifest_digest_fails_before_any_download() {
+    let mut f = Fixture::standard();
+    f.wrong_manifest = true;
+    let (mock, _) = f.serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    let err = materialize::materialize(&session(&mock), &request(), &dir, &Options::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<MaterializeError>(),
+        Some(MaterializeError::Manifest { .. })
+    ));
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn a_non_empty_directory_is_refused_unless_replace() {
+    let (mock, _) = Fixture::standard().serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("stale.txt"), b"old").unwrap();
+    let err = materialize::materialize(&session(&mock), &request(), &dir, &Options::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not empty"), "{err}");
+    assert!(mock.tool_calls().is_empty(), "refused before any call");
+
+    let opts = Options {
+        replace: true,
+        ..Options::default()
+    };
+    materialize::materialize(&session(&mock), &request(), &dir, &opts)
+        .await
+        .unwrap();
+    assert!(!dir.join("stale.txt").exists());
+    assert!(dir.join("README.md").exists());
+}
+
+#[tokio::test]
+async fn an_empty_existing_directory_is_used() {
+    let (mock, _) = Fixture::standard().serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    std::fs::create_dir_all(&dir).unwrap();
+    materialize::materialize(&session(&mock), &request(), &dir, &Options::default())
+        .await
+        .unwrap();
+    assert!(dir.join("bin/run").exists());
+}
+
+#[tokio::test]
+async fn a_path_that_escapes_is_refused() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| {
+            common::handler(|_, _| {
+                let e = ManifestEntry::file("../evil", "100644", &seal::blob_hash(b"x"), 1);
+                let m = seal::manifest_hash(std::slice::from_ref(&e)).unwrap();
+                Reply::Json(json!({"tree_id": "t", "manifest_sha256": m, "entries": [e], "next_offset": null}))
+            })
+        })
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    let err = materialize::materialize(&session(&mock), &request(), &dir, &Options::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("will not write"), "{err}");
+    assert!(!tmp.path().join("evil").exists());
+}
