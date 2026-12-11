@@ -1,35 +1,56 @@
 ---
 title: Authentication and configuration
-description: Where carbon finds its token, how it stores it, and the server, workspace and instance defaults.
+description: Sign in through the browser with OAuth, or use a token; where carbon keeps either; and the server, workspace and instance defaults.
 ---
 
-## Authenticate
+## Sign in
 
-A token is never accepted as a command-line argument, never printed, and never
-written to a plain file by `carbon` (ADR-0002 D4). It comes from, in order:
+```sh
+carbon config set server <instance>.carbonforge.dev   # first, if not the default server
+carbon auth login                                     # opens your browser; approve, and you are signed in
+carbon auth status --check                            # how you are signed in (never a token), and both versions
+carbon auth logout                                    # revokes the sign-in and forgets it
+```
+
+`carbon auth login` signs in through your browser with OAuth (carbon-scm
+ADR-0008): no token to create or copy. It finds the server's authorization
+server from its OAuth metadata, registers itself, opens the consent page, and
+takes the answer on a one-time `http://127.0.0.1:<port>/callback` listener,
+with PKCE. The sign-in is kept in the OS keychain (Secret Service on Linux,
+Keychain on macOS, Credential Manager on Windows), one entry per server URL,
+and renews itself: an access token lasts an hour and is refreshed before it
+runs out; the refresh lasts 30 days. `--no-browser` prints the URL instead of
+opening it. The browser must run on the same machine, because the redirect
+comes back to `127.0.0.1`; over SSH, use a token.
+
+### Tokens
+
+Tokens still work, and CI should use them: a browser sign-in is for people.
+
+```sh
+carbon auth login --with-token   # paste an API token; input is hidden; checked against the server
+```
+
+With stdin not a terminal, `carbon auth login` reads a token from stdin, so
+scripts keep working. A token is never accepted as a command-line argument,
+never printed, and never written to a plain file by `carbon` (ADR-0002 D4).
+`carbon` uses, in order:
 
 1. `--token-stdin`: the first line of stdin (`printf '%s\n' "$TOKEN" | carbon --token-stdin ...`);
 2. `CARBON_TOKEN`;
-3. the OS keychain, after `carbon auth login` (Secret Service on Linux, Keychain
-   on macOS, Credential Manager on Windows), one entry per server URL.
+3. the OS keychain: the sign-in, or a token stored by `auth login --with-token`.
 
-```sh
-carbon auth login          # paste an API token; input is hidden; checked against the server
-carbon auth status --check # where the token comes from (never the token), and both versions
-carbon auth logout
-```
-
-`auth login` stores a pasted API token. The server's OAuth flow is **not yet
-implemented** (planned). In CI use `CARBON_TOKEN` with narrowly scoped tokens: a
-read-only token for `materialize`, a lane-scoped token for writes.
+In CI use `CARBON_TOKEN` with narrowly scoped tokens: a read-only token for
+`materialize`, a lane-scoped token for writes.
 
 A token works only at the server that issued it. On Carbon Forge, a token
 scoped to an instance needs that instance's endpoint
 (`carbon config set server <instance>.carbonforge.dev`); an apex token works at
 the default `https://carbonforge.dev/api/mcp`.
 
-To give the token to another program, for example a build script that reads
-the record, run it under `carbon exec`. The child gets `CARBON_TOKEN`,
+To give the credential to another program, for example a build script that reads
+the record, run it under `carbon exec`. The child gets `CARBON_TOKEN` (with a
+sign-in, a fresh access token, good for an hour),
 `CARBON_SERVER`, `CARBON_WORKSPACE` and `CARBON_INSTANCE`, and carbon prints
 none of them:
 

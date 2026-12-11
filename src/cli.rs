@@ -1,6 +1,7 @@
 //! The command line: clap definitions and dispatch. Every command that reaches
 //! the server goes through a [`Session`], which puts `workspace` on every call.
 
+use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,10 +16,12 @@ use crate::auth::{self, TokenSource};
 use crate::catalog;
 use crate::config::{self, Config};
 use crate::deploy::{self, Phase};
+use crate::marker;
 use crate::materialize::{self, MaterializeError, Selector};
 use crate::mcp::{self, ClientOptions, McpClient, McpError};
 use crate::output::{self, emit, field};
 use crate::patch::{self, Content};
+use crate::review;
 use crate::session::Session;
 use crate::verify;
 
@@ -190,13 +193,20 @@ pub struct ExecArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum AuthCmd {
-    /// Store a pasted API token in the OS keychain (input hidden). OAuth: not yet.
+    /// Sign in through the browser (OAuth), or store a pasted API token with
+    /// --with-token. With stdin not a terminal, reads a token from stdin.
     Login {
-        /// Store the token without checking it against the server.
+        /// Paste an API token instead of signing in through the browser.
+        #[arg(long)]
+        with_token: bool,
+        /// Print the sign-in URL instead of opening a browser.
+        #[arg(long, conflicts_with = "with_token")]
+        no_browser: bool,
+        /// Store the credential without checking it against the server.
         #[arg(long)]
         no_verify: bool,
     },
-    /// Remove the server's token from the OS keychain.
+    /// Remove the server's token or sign-in from the OS keychain (revoking a sign-in).
     Logout,
     /// Where the token comes from (never the token itself).
     Status {
@@ -328,6 +338,9 @@ pub struct MaterializeArgs {
     /// Parallel downloads.
     #[arg(long, default_value_t = 8)]
     pub jobs: usize,
+    /// Write no .carbon/materialized.json (which lets `carbon patch` refuse a stale upload).
+    #[arg(long)]
+    pub no_marker: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -380,6 +393,19 @@ pub struct PatchArgs {
     /// Refuse unless the tree's current revision is this one.
     #[arg(long)]
     pub expected_revision: Option<u64>,
+    /// What an entry held when you read it: <path>=<sha256|absent> (repeatable).
+    /// Overrides the materialize marker; the server refuses the patch if the
+    /// lane now holds something else.
+    #[arg(
+        long = "expect",
+        value_name = "PATH=SHA256|absent",
+        conflicts_with = "overwrite"
+    )]
+    pub expect: Vec<String>,
+    /// Send no expected hashes: replace whatever the lane holds now, even if
+    /// your copy is stale.
+    #[arg(long)]
+    pub overwrite: bool,
     /// Retry key: a repeat with the same arguments answers the first result.
     #[arg(long)]
     pub idempotency_key: Option<String>,
@@ -438,6 +464,22 @@ pub enum LaneCmd {
         #[arg(long)]
         limit: Option<u32>,
         /// Start at this conflict (from a previous answer's next_offset).
+        #[arg(long)]
+        offset: Option<u64>,
+    },
+    /// What moved under a lane since its patches were taken, and its
+    /// conflicts: each with the trunk changesets since (their intents) and the
+    /// trunk's diff (lanes.conflicts with include_moved).
+    Review {
+        /// The lane's label.
+        label: String,
+        /// Leave out the diffs.
+        #[arg(long)]
+        no_diff: bool,
+        /// At most this many items in one answer.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Start at this item (from a previous answer's next_offset).
         #[arg(long)]
         offset: Option<u64>,
     },
@@ -873,7 +915,44 @@ fn read_input(path: &PathBuf) -> Result<Vec<u8>> {
 async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
     let server = ctx.server();
     match cmd {
-        AuthCmd::Login { no_verify } => {
+        AuthCmd::Login {
+            with_token,
+            no_browser,
+            no_verify,
+        } => {
+            use std::io::IsTerminal as _;
+            if !with_token && std::io::stdin().is_terminal() {
+                let http = crate::oauth::http()?;
+                let grant = crate::oauth::login(&http, &server, !no_browser, |url, opened| {
+                    if opened {
+                        eprintln!("Opened your browser to sign in to {server}. If it did not open, visit:\n\n  {url}\n");
+                    } else {
+                        eprintln!("Open this URL in a browser on this machine to sign in to {server}:\n\n  {url}\n");
+                    }
+                    eprintln!("Waiting for the sign-in (five minutes at most)...");
+                })
+                .await?;
+                if !no_verify {
+                    let client = McpClient::new(ClientOptions {
+                        endpoint: server.clone(),
+                        token: Some(auth::Token::new(&grant.access_token)?),
+                        debug: ctx.debug,
+                        ignore_version: ctx.ignore_version,
+                    })?;
+                    client.list_tools().await.map_err(|e| {
+                        anyhow!(e)
+                            .context("the server did not accept the sign-in; nothing was stored")
+                    })?;
+                }
+                auth::keychain_set_grant(&server, &grant).await?;
+                let v = json!({"server": server, "stored": true, "verified": !no_verify, "store": "os-keychain", "kind": "oauth", "expires_at": grant.expires_at});
+                emit(ctx.json, &v, |_| {
+                    format!(
+                        "Signed in to {server}; the sign-in is in the OS keychain and renews itself."
+                    )
+                });
+                return ok();
+            }
             let token = auth::prompt_token(&server)?;
             let mut verified = false;
             if !no_verify {
@@ -907,6 +986,11 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             ok()
         }
         AuthCmd::Logout => {
+            if let Ok(Some(auth::Stored::Oauth(g))) = auth::keychain_get(&server).await {
+                if let Ok(http) = crate::oauth::http() {
+                    crate::oauth::revoke(&http, &g).await;
+                }
+            }
             let removed = auth::keychain_delete(&server).await?;
             let v = json!({"server": server, "removed": removed});
             emit(ctx.json, &v, |_| {
@@ -925,6 +1009,7 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                 "workspace": ctx.workspace().ok(),
                 "token_source": resolved.source,
                 "keychain_error": resolved.keychain_error,
+                "oauth_expires_at": resolved.oauth_expires_at,
                 "carbon": env!("CARGO_PKG_VERSION"),
                 "mcp_api": mcp::MCP_API_VERSION,
             });
@@ -953,6 +1038,13 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                 );
                 if let Some(e) = &resolved.keychain_error {
                     s.push_str(&format!("keychain: {e}\n"));
+                }
+                if let Some(t) = resolved.oauth_expires_at {
+                    let left = t - crate::oauth::now();
+                    s.push_str(&format!(
+                        "access token: renews itself; this one expires in {} min\n",
+                        (left.max(0) + 59) / 60
+                    ));
                 }
                 s.push_str(&format!("carbon {VERSION_LINE}\n"));
                 if check {
@@ -1356,6 +1448,7 @@ async fn materialize_cmd(ctx: &Ctx, a: MaterializeArgs) -> Result<ExitCode> {
         replace: a.replace,
         read_only: a.read_only,
         concurrency: a.jobs,
+        marker: !a.no_marker,
     };
     let report = materialize::materialize(&s, &req, &a.dir, &opts).await?;
     let v = serde_json::to_value(&report)?;
@@ -1379,6 +1472,9 @@ async fn materialize_cmd(ctx: &Ctx, a: MaterializeArgs) -> Result<ExitCode> {
         }
         for n in &report.notes {
             out.push_str(&format!("note: {n}\n"));
+        }
+        if let Some(m) = &report.marker {
+            out.push_str(&format!("marker {m}\n"));
         }
         out
     });
@@ -1441,6 +1537,43 @@ async fn put_blob(s: &Session, bytes: &[u8]) -> Result<String> {
         .ok_or_else(|| anyhow!("blobs.put answered no sha256"))
 }
 
+/// A patch prepared for `trees.apply_patch`: the arguments, and what to
+/// record in the materialize markers once the server accepts it.
+pub struct PreparedPatch {
+    pub args: Map<String, Value>,
+    /// Each marker an operation's expected hash came from, by its root.
+    pub markers: BTreeMap<PathBuf, marker::Marker>,
+    /// Per operation (by index), the marker root it records into.
+    pub records: Vec<Option<PathBuf>>,
+    /// Whole-entry paths sent with no expected hash.
+    pub unchecked: Vec<String>,
+}
+
+/// `<path>=<sha256|absent>`.
+pub fn parse_expect(spec: &str) -> Result<(String, Option<String>)> {
+    let (path, v) = spec
+        .split_once('=')
+        .ok_or_else(|| anyhow!("--expect takes <path>=<sha256|absent>, not `{spec}`"))?;
+    if path.is_empty() {
+        bail!("--expect takes <path>=<sha256|absent>, not `{spec}`");
+    }
+    if v == "absent" {
+        return Ok((path.to_string(), None));
+    }
+    if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("--expect {path}: `{v}` is not a SHA-256 (64 hex characters) or `absent`");
+    }
+    Ok((path.to_string(), Some(v.to_ascii_lowercase())))
+}
+
+/// The whole-entry path an operation replaces, removes or moves (ADR-0006 D1).
+fn whole_entry_path(op: &Value) -> Option<&str> {
+    match op.get("op").and_then(Value::as_str) {
+        Some("upsert" | "remove" | "move") => op.get("entry_path").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
 /// The `trees.apply_patch` arguments for a patch command line, before
 /// `workspace` is added. Binary upserts are stored with `blobs.put` first.
 pub async fn patch_arguments(
@@ -1449,10 +1582,38 @@ pub async fn patch_arguments(
     a: &PatchArgs,
     m: &ArgMatches,
 ) -> Result<Map<String, Value>> {
+    Ok(prepare_patch(s, tree, a, m).await?.args)
+}
+
+/// [`patch_arguments`], with the stale-copy guard (ADR-0006 D3): each
+/// whole-entry operation names, in `expected_entries`, what the materialize
+/// marker (or `--expect`) says the entry held when it was read.
+pub async fn prepare_patch(
+    s: &Session,
+    tree: &str,
+    a: &PatchArgs,
+    m: &ArgMatches,
+) -> Result<PreparedPatch> {
+    let cwd = std::env::current_dir().ok();
+    let cwd_marker = cwd
+        .as_deref()
+        .and_then(marker::find)
+        .filter(|(_, mk)| mk.describes(s.workspace(), tree));
+    let mut markers: BTreeMap<PathBuf, marker::Marker> = BTreeMap::new();
+    let mut records: Vec<Option<PathBuf>> = Vec::new();
+    let mut use_marker = |found: Option<(PathBuf, marker::Marker)>| -> Option<PathBuf> {
+        let (root, mk) = found?;
+        markers.entry(root.clone()).or_insert(mk);
+        Some(root)
+    };
     let operations: Vec<Value> = if let Some(file) = &a.ops {
         let text =
             String::from_utf8(read_input(file)?).context("the operations file is not UTF-8")?;
-        patch::ops_from_json(&text)?
+        let ops = patch::ops_from_json(&text)?;
+        for _ in &ops {
+            records.push(use_marker(cwd_marker.clone()));
+        }
+        ops
     } else {
         let planned = patch::ops_from_matches(m)?;
         if planned.is_empty() {
@@ -1467,8 +1628,11 @@ pub async fn patch_arguments(
                     Content::Text(_) => None,
                 };
                 out.push(patch::op_json(op, Some(&content), blob.as_deref()));
+                let near = marker::find(file).filter(|(_, mk)| mk.describes(s.workspace(), tree));
+                records.push(use_marker(near.or_else(|| cwd_marker.clone())));
             } else {
                 out.push(patch::op_json(op, None, None));
+                records.push(use_marker(cwd_marker.clone()));
             }
         }
         out
@@ -1479,6 +1643,53 @@ pub async fn patch_arguments(
             operations.len()
         );
     }
+    for op in &operations {
+        for key in ["entry_path", "to_path"] {
+            if let Some(p) = op.get(key).and_then(Value::as_str) {
+                if marker::is_marker_path(p) {
+                    bail!(
+                        "{p} is inside .carbon/, the materialize marker's folder; it is never uploaded"
+                    );
+                }
+            }
+        }
+    }
+
+    // What each whole entry held when it was read (ADR-0006 D3).
+    let mut explicit = BTreeMap::new();
+    for spec in &a.expect {
+        let (p, h) = parse_expect(spec)?;
+        explicit.insert(p, h);
+    }
+    let mut expected: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut unchecked = Vec::new();
+    if !a.overwrite {
+        for (i, op) in operations.iter().enumerate() {
+            let Some(p) = whole_entry_path(op) else {
+                continue;
+            };
+            if explicit.contains_key(p) {
+                continue;
+            }
+            let said = records[i]
+                .as_ref()
+                .and_then(|root| markers.get(root))
+                .map(|mk| mk.expected(p));
+            match said {
+                Some(marker::Expected::Hash(h)) => {
+                    expected.entry(p.to_string()).or_insert(Some(h));
+                }
+                Some(marker::Expected::Absent) => {
+                    expected.entry(p.to_string()).or_insert(None);
+                }
+                _ => unchecked.push(p.to_string()),
+            }
+        }
+        expected.extend(explicit);
+    }
+    unchecked.retain(|p| !expected.contains_key(p));
+    unchecked.dedup();
+
     let mut args = Map::new();
     args.insert("path".into(), json!(tree));
     args.insert("lane".into(), json!(a.lane));
@@ -1492,19 +1703,133 @@ pub async fn patch_arguments(
         "expected_revision_id",
         a.expected_revision.map(|r| json!(r)),
     );
+    if !expected.is_empty() {
+        let map: Map<String, Value> = expected
+            .into_iter()
+            .map(|(p, h)| (p, h.map_or(Value::Null, Value::String)))
+            .collect();
+        args.insert("expected_entries".into(), Value::Object(map));
+    }
     put(
         &mut args,
         "idempotency_key",
         a.idempotency_key.as_ref().map(|k| json!(k)),
     );
-    Ok(args)
+    Ok(PreparedPatch {
+        args,
+        markers,
+        records,
+        unchecked,
+    })
+}
+
+/// True when the server's `tools/list` schema for `tool` names `arg`.
+async fn server_takes(s: &Session, tool: &str, arg: &str) -> bool {
+    let Ok(tools) = s.client.list_tools().await else {
+        return false;
+    };
+    let alt = tool.replace('.', "_");
+    tools
+        .iter()
+        .find(|t| t.name == tool || t.name == alt)
+        .and_then(|t| t.input_schema.as_ref())
+        .and_then(|sch| sch.get("properties"))
+        .is_some_and(|props| props.get(arg).is_some())
+}
+
+/// Record in the markers what an accepted patch wrote, so the next upload
+/// from the same copy names it (ADR-0006 D3).
+fn record_patch(p: &mut PreparedPatch, reply: &Value) -> Result<()> {
+    let ops = p
+        .args
+        .get("operations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let results = reply
+        .get("results")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut touched = std::collections::BTreeSet::new();
+    for (i, op) in ops.iter().enumerate() {
+        let Some(root) = p.records.get(i).cloned().flatten() else {
+            continue;
+        };
+        let Some(mk) = p.markers.get_mut(&root) else {
+            continue;
+        };
+        let entry = op.get("entry_path").and_then(Value::as_str).unwrap_or("");
+        let sha = results
+            .iter()
+            .find(|r| r.get("index").and_then(Value::as_u64) == Some(i as u64))
+            .and_then(|r| r.get("sha256"))
+            .and_then(Value::as_str);
+        match op.get("op").and_then(Value::as_str) {
+            Some("upsert" | "patch") => match sha {
+                Some(h) => mk.record(entry, Some(h)),
+                None => continue,
+            },
+            Some("remove") => mk.record(entry, None),
+            Some("move") => {
+                let to = op.get("to_path").and_then(Value::as_str).unwrap_or("");
+                mk.record_move(entry, to);
+            }
+            _ => continue,
+        }
+        touched.insert(root);
+    }
+    for root in touched {
+        marker::write(&root, &p.markers[&root])?;
+    }
+    Ok(())
 }
 
 async fn patch_cmd(ctx: &Ctx, a: PatchArgs, m: &ArgMatches) -> Result<ExitCode> {
     let tree = ctx.tree(None)?;
     let s = ctx.session().await?;
-    let args = patch_arguments(&s, &tree, &a, m).await?;
-    let v = s.call("trees.apply_patch", Value::Object(args)).await?;
+    let mut prepared = prepare_patch(&s, &tree, &a, m).await?;
+    if a.overwrite {
+        eprintln!(
+            "carbon: --overwrite: no stale-copy check; the upload replaces whatever lane {} holds now.",
+            a.lane
+        );
+    }
+    if prepared.args.contains_key("expected_entries")
+        && !server_takes(&s, "trees.apply_patch", "expected_entries").await
+    {
+        prepared.args.remove("expected_entries");
+        eprintln!(
+            "carbon: this server's trees.apply_patch takes no expected_entries; the upload is not checked for a stale copy."
+        );
+    } else if !prepared.unchecked.is_empty() {
+        eprintln!(
+            "carbon: no materialize marker covers {}; the upload is not checked for a stale copy (run `carbon materialize` and edit that copy, or pass --expect PATH=SHA256|absent).",
+            prepared.unchecked.join(", ")
+        );
+    }
+    let v = match s
+        .call("trees.apply_patch", Value::Object(prepared.args.clone()))
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            if e.to_string().contains("since you read") {
+                eprintln!(
+                    "carbon: `carbon lane review {}` shows what changed under the lane; materialize again and redo the change, or pass --overwrite to replace it.",
+                    a.lane
+                );
+            }
+            return Err(e.into());
+        }
+    };
+    if !a.dry_run {
+        if let Err(e) = record_patch(&mut prepared, &v) {
+            eprintln!(
+                "carbon: the patch was stored, but the materialize marker was not updated: {e:#}"
+            );
+        }
+    }
     emit(ctx.json, &v, output::summary);
     ok()
 }
@@ -1562,6 +1887,30 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
             put(&mut a, "offset", offset.map(|o| json!(o)));
             ("lanes.conflicts", a)
         }
+        LaneCmd::Review {
+            label,
+            no_diff,
+            limit,
+            offset,
+        } => {
+            if !server_takes(&s, "lanes.conflicts", "include_moved").await {
+                bail!(
+                    "this server does not present what moved under a lane (lanes.conflicts takes no include_moved); `carbon lane conflicts {label}` shows its conflicts"
+                );
+            }
+            let mut a = Map::new();
+            a.insert("label".into(), json!(label));
+            a.insert("include_moved".into(), json!(true));
+            put(&mut a, "limit", limit.map(|l| json!(l)));
+            put(&mut a, "offset", offset.map(|o| json!(o)));
+            let v = s.call("lanes.conflicts", Value::Object(a)).await?;
+            emit(ctx.json, &v, |v| review::render(v, !no_diff));
+            return Ok(if review::has_conflict(&v) {
+                ExitCode::from(EXIT_ERROR)
+            } else {
+                ExitCode::SUCCESS
+            });
+        }
         LaneCmd::Approve { label, note } => {
             let mut a = Map::new();
             a.insert("lane".into(), json!(label));
@@ -1574,6 +1923,16 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
             dry_run,
             idempotency_key,
         } => {
+            if let Ok(lane) = s.call("lanes.get", json!({"label": label})).await {
+                let moved = lane.get("moved_count").and_then(Value::as_u64).unwrap_or(0);
+                if moved > 0 {
+                    eprintln!(
+                        "carbon: the trunk moved under {moved} patch{} of lane {label} since {} taken; `carbon lane review {label}` shows what changed.",
+                        if moved == 1 { "" } else { "es" },
+                        if moved == 1 { "it was" } else { "they were" }
+                    );
+                }
+            }
             let mut a = Map::new();
             a.insert("label".into(), json!(label));
             a.insert("intent".into(), json!(intent));

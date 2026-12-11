@@ -32,7 +32,8 @@ impl ScannedEntry {
 
 /// Every file and symlink under `root`, in manifest order. Empty directories
 /// are not entries (as in git); a top-level `.git` directory is skipped so a
-/// git mirror's checkout can be verified in place.
+/// git mirror's checkout can be verified in place, and a top-level `.carbon`
+/// directory holding a materialize marker (ADR-0006 D2) is skipped too.
 pub fn scan_dir(root: &Path) -> Result<Vec<ScannedEntry>> {
     let meta =
         std::fs::metadata(root).with_context(|| format!("cannot read {}", root.display()))?;
@@ -73,6 +74,10 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<ScannedEntry>) -> Result<()> {
             });
         } else if ft.is_dir() {
             if dir == root && rel == ".git" {
+                continue;
+            }
+            if dir == root && rel == crate::marker::DIR && path.join(crate::marker::FILE).is_file()
+            {
                 continue;
             }
             walk(root, &path, out)?;

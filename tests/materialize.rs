@@ -185,8 +185,12 @@ async fn writes_a_verified_tree_and_nothing_else() {
         std::fs::read(dir.join("src/lib.rs")).unwrap(),
         b"pub fn x() {}\n"
     );
-    // No marker, no metadata: exactly the tree's entries.
+    // The tree's entries, and the materialize marker (ADR-0006 D2): what was
+    // read, entry by entry, never anything that makes it a checkout.
     let expected: BTreeSet<String> = [
+        ".carbon/",
+        ".carbon/.gitignore",
+        ".carbon/materialized.json",
         "README.md",
         "bin/",
         "bin/run",
@@ -198,6 +202,35 @@ async fn writes_a_verified_tree_and_nothing_else() {
     .map(|s| s.to_string())
     .collect();
     assert_eq!(listing(&dir), expected);
+    let marker: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(".carbon/materialized.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(marker["format"], "carbon-materialized/1");
+    assert_eq!(marker["lane"], "cli/initial");
+    assert_eq!(marker["entries"].as_object().unwrap().len(), 4);
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".carbon/.gitignore")).unwrap(),
+        "*\n"
+    );
+    assert_eq!(
+        report
+            .marker
+            .as_deref()
+            .map(|m| m.ends_with("materialized.json")),
+        Some(true)
+    );
+    // Without one, exactly the tree's entries.
+    let bare = tmp.path().join("bare");
+    let opts = Options {
+        marker: false,
+        ..Options::default()
+    };
+    materialize::materialize(&session(&mock), &request(), &bare, &opts)
+        .await
+        .unwrap();
+    assert!(!bare.join(".carbon").exists());
+    std::fs::remove_dir_all(&bare).unwrap();
     // Nothing left beside it either.
     assert_eq!(
         listing(tmp.path())
@@ -226,9 +259,9 @@ async fn writes_a_verified_tree_and_nothing_else() {
         );
     }
 
-    // Every page was asked for, with the lane.
+    // Every page was asked for, with the lane (twice: with and without the marker).
     let calls = mock.tool_calls();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 6);
     for (_, args) in &calls {
         assert_eq!(args["lane"], "cli/initial");
     }

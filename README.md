@@ -55,8 +55,8 @@ With Rust 1.85 or later:
 
 ```sh
 cargo install --locked carbon-scm-cli
-carbon auth login
 carbon config set server <instance>.carbonforge.dev
+carbon auth login                  # opens your browser; or --with-token
 carbon config set workspace <workspace-uuid>
 carbon tree get -t repos/app
 ```

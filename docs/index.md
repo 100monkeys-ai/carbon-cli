@@ -29,8 +29,8 @@ read-only, to [github.com/100monkeys-ai/carbon-cli](https://github.com/100monkey
 ## A first session
 
 ```sh
-carbon auth login                                   # paste a token; it goes to the OS keychain
 carbon config set server acme.carbonforge.dev       # or any conforming server's MCP endpoint
+carbon auth login                                   # sign in through your browser
 carbon config set workspace <workspace-uuid>
 carbon version --server                             # both Carbon MCP API versions
 carbon tree get -t repos/app                        # read the record
@@ -38,6 +38,7 @@ carbon lane create fix/typo
 carbon patch -t repos/app --lane fix/typo --intent "fix: a typo" \
   --replace README.md --old "teh" --new "the"
 carbon lane diff fix/typo
+carbon lane review fix/typo                         # what moved under the lane, and why
 carbon lane land fix/typo --intent "fix: a typo"
 ```
 

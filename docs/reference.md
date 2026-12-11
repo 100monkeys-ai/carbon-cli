@@ -30,7 +30,7 @@ carbon auth [OPTIONS] <COMMAND>
 
 ### `carbon auth login`
 
-Store a pasted API token in the OS keychain (input hidden). OAuth: not yet
+Sign in through the browser (OAuth), or store a pasted API token with --with-token. With stdin not a terminal, reads a token from stdin
 
 ```text
 carbon auth login [OPTIONS]
@@ -38,11 +38,13 @@ carbon auth login [OPTIONS]
 
 Options:
 
-- `--no-verify`: Store the token without checking it against the server
+- `--with-token`: Paste an API token instead of signing in through the browser
+- `--no-browser`: Print the sign-in URL instead of opening a browser
+- `--no-verify`: Store the credential without checking it against the server
 
 ### `carbon auth logout`
 
-Remove the server's token from the OS keychain
+Remove the server's token or sign-in from the OS keychain (revoking a sign-in)
 
 ```text
 carbon auth logout [OPTIONS]
@@ -258,6 +260,7 @@ Options:
 - `--path-prefix <PATH_PREFIX>`: Only entries under this prefix (the manifest digest is then not recomputed)
 - `--surface <SURFACE>`: Answer only if the tree's surface is this one (code, adr, public-docs, internal)
 - `--jobs <JOBS>` (default `8`): Parallel downloads
+- `--no-marker`: Write no .carbon/materialized.json (which lets `carbon patch` refuse a stale upload)
 
 ## `carbon materialize`
 
@@ -284,6 +287,7 @@ Options:
 - `--path-prefix <PATH_PREFIX>`: Only entries under this prefix (the manifest digest is then not recomputed)
 - `--surface <SURFACE>`: Answer only if the tree's surface is this one (code, adr, public-docs, internal)
 - `--jobs <JOBS>` (default `8`): Parallel downloads
+- `--no-marker`: Write no .carbon/materialized.json (which lets `carbon patch` refuse a stale upload)
 
 ## `carbon blob`
 
@@ -331,6 +335,8 @@ Options:
 - `--ops <OPS>`: Operations in trees.apply_patch's own JSON shape, from a file
 - `--dry-run`: Predict each operation; write nothing
 - `--expected-revision <EXPECTED_REVISION>`: Refuse unless the tree's current revision is this one
+- `--expect <PATH=SHA256|absent>`: What an entry held when you read it: <path>=<sha256|absent> (repeatable). Overrides the materialize marker; the server refuses the patch if the lane now holds something else
+- `--overwrite`: Send no expected hashes: replace whatever the lane holds now, even if your copy is stale
 - `--idempotency-key <IDEMPOTENCY_KEY>`: Retry key: a repeat with the same arguments answers the first result
 
 ## `carbon lane`
@@ -421,6 +427,24 @@ Options:
 
 - `--limit <LIMIT>`: At most this many conflicts in one answer
 - `--offset <OFFSET>`: Start at this conflict (from a previous answer's next_offset)
+
+### `carbon lane review`
+
+What moved under a lane since its patches were taken, and its conflicts: each with the trunk changesets since (their intents) and the trunk's diff (lanes.conflicts with include_moved)
+
+```text
+carbon lane review [OPTIONS] <LABEL>
+```
+
+Arguments:
+
+- `<LABEL>` (required): The lane's label
+
+Options:
+
+- `--no-diff`: Leave out the diffs
+- `--limit <LIMIT>`: At most this many items in one answer
+- `--offset <OFFSET>`: Start at this item (from a previous answer's next_offset)
 
 ### `carbon lane approve`
 

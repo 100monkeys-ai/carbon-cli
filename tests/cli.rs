@@ -109,7 +109,8 @@ async fn every_command_passes_the_workspace() {
         assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
     }
     let calls = mock.tool_calls();
-    assert_eq!(calls.len(), runs.len());
+    // `lane land` reads the lane first, for the moved-under notice (ADR-0007 D3).
+    assert_eq!(calls.len(), runs.len() + 1);
     for (tool, args) in &calls {
         assert_eq!(args["workspace"], "ws-9", "{tool} {args}");
     }
@@ -122,6 +123,7 @@ async fn every_command_passes_the_workspace() {
             "trees.grep",
             "lanes.get",
             "lanes.list",
+            "lanes.get",
             "lanes.land",
             "snapshots.cut",
             "cuts.notes",
@@ -130,8 +132,8 @@ async fn every_command_passes_the_workspace() {
         ]
     );
     assert_eq!(calls[4].1["status"], "all");
-    assert_eq!(calls[6].1["name"], "v1");
-    assert_eq!(calls[8].1["cut"], "v1");
+    assert_eq!(calls[7].1["name"], "v1");
+    assert_eq!(calls[9].1["cut"], "v1");
 }
 
 #[tokio::test]
@@ -295,6 +297,150 @@ async fn patch_builds_operations_in_order() {
     );
     let out: Value = serde_json::from_str(&r.stdout).unwrap();
     assert_eq!(out["tool"], "trees.apply_patch");
+}
+
+/// A materialized copy names what it read (ADR-0006 D2, D3): the upload
+/// carries `expected_entries`, and the marker records what was written.
+#[tokio::test]
+async fn patch_sends_expected_hashes_from_the_materialize_marker() {
+    let old = "aa".repeat(32);
+    let new = "cc".repeat(32);
+    let reply_sha = new.clone();
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .schema(
+            "trees.apply_patch",
+            json!({"type": "object", "properties": {"expected_entries": {"type": "object"}}}),
+        )
+        .start(move |_, _| {
+            handler(move |name, args| {
+                Reply::Json(json!({"tool": name, "arguments": args,
+                    "results": [{"index": 0, "op": "upsert", "sha256": reply_sha}]}))
+            })
+        })
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = carbon_scm_cli_marker(&old);
+    std::fs::create_dir_all(tmp.path().join(".carbon")).unwrap();
+    std::fs::write(tmp.path().join(".carbon/materialized.json"), marker).unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    let file = tmp.path().join("src/a.rs");
+    std::fs::write(&file, "fn a() {}\n").unwrap();
+    let up_a = format!("src/a.rs=@{}", file.display());
+    let up_new = format!("src/new.rs=@{}", file.display());
+    let run = |extra: Vec<String>| {
+        let mut args: Vec<String> = [
+            "-w", "ws", "-t", "repos/x", "patch", "--lane", "l", "--intent", "i", "--upsert",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        args.push(up_a.clone());
+        args.extend(extra);
+        args
+    };
+
+    let args = run(vec!["--upsert".into(), up_new.clone()]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = carbon(&mock.url, &argv, &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let (_, sent) = &mock.tool_calls()[0];
+    assert_eq!(
+        sent["expected_entries"],
+        json!({"src/a.rs": old, "src/new.rs": null})
+    );
+    let after: Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join(".carbon/materialized.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        after["entries"]["src/a.rs"], new,
+        "the marker records the write"
+    );
+
+    // --overwrite sends none, and says so.
+    let args = run(vec!["--overwrite".into()]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = carbon(&mock.url, &argv, &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("--overwrite: no stale-copy check"),
+        "{}",
+        r.stderr
+    );
+    assert!(mock.tool_calls()[1].1.get("expected_entries").is_none());
+
+    // --expect overrides the marker.
+    let explicit = format!("src/a.rs={}", "bb".repeat(32));
+    let args = run(vec!["--expect".into(), explicit]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = carbon(&mock.url, &argv, &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        mock.tool_calls()[2].1["expected_entries"]["src/a.rs"],
+        "bb".repeat(32)
+    );
+
+    // The marker's folder is never uploaded.
+    let bad = format!(".carbon/materialized.json=@{}", file.display());
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w", "ws", "-t", "repos/x", "patch", "--lane", "l", "--intent", "i", "--upsert", &bad,
+        ],
+        &[],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+    assert!(r.stderr.contains("never uploaded"), "{}", r.stderr);
+}
+
+/// A server whose trees.apply_patch takes no expected_entries: none is sent.
+#[tokio::test]
+async fn patch_sends_no_expected_hashes_to_an_older_server() {
+    let mock = echo_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".carbon")).unwrap();
+    std::fs::write(
+        tmp.path().join(".carbon/materialized.json"),
+        carbon_scm_cli_marker(&"aa".repeat(32)),
+    )
+    .unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    let file = tmp.path().join("src/a.rs");
+    std::fs::write(&file, "x\n").unwrap();
+    let up = format!("src/a.rs=@{}", file.display());
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w", "ws", "-t", "repos/x", "patch", "--lane", "l", "--intent", "i", "--upsert", &up,
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("takes no expected_entries"),
+        "{}",
+        r.stderr
+    );
+    assert!(mock.tool_calls()[0].1.get("expected_entries").is_none());
+}
+
+fn carbon_scm_cli_marker(sha: &str) -> String {
+    json!({
+        "format": "carbon-materialized/1",
+        "workspace": "ws",
+        "tree": "repos/x",
+        "tree_id": null,
+        "lane": null,
+        "revision_id": 3,
+        "snapshot": null,
+        "partial": false,
+        "path_prefix": null,
+        "entries": {"src/a.rs": sha}
+    })
+    .to_string()
 }
 
 #[tokio::test]

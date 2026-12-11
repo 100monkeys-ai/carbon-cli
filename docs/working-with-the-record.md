@@ -30,6 +30,7 @@ changeset.
 ```sh
 carbon lane create feat/x
 carbon lane get feat/x
+carbon lane review feat/x
 carbon lane approve feat/x --note "reviewed"
 carbon lane land feat/x --intent "feat: the thing, and why"
 carbon lane abandon feat/x
@@ -37,6 +38,30 @@ carbon lane abandon feat/x
 
 A protected trunk takes no direct writes: every change is a patch on a lane,
 and `.landing-rules` can require approvals before a lane lands.
+
+### A lane has no fork point
+
+A git branch is tied to the commit it forked from. A lane is not: each patch
+records the trunk's hash of what it touches when it is stored, and composes
+against the trunk as it stands now. A `--replace` carries its own anchor, so
+another lane landing a change to the anchored text makes it a conflict. A patch
+written after the trunk moved was written against the new code, because a
+lane's view is live.
+
+When the trunk moves under a patch that still applies, that is a note, not a
+conflict. `carbon lane review` shows each one with the changesets that moved
+it, their intents, and the trunk's diff, so a reviewer sees what another lane
+changed under this one, and why (carbon-scm ADR-0007):
+
+```sh
+carbon lane review feat/x           # conflicts, and what moved under each patch
+carbon lane review feat/x --no-diff
+```
+
+`carbon lane get` counts them (`moved_count`), and `carbon lane land` says so
+before it lands. A workspace that wants them seen before landing uses
+landing rules: an approval binds to the lane's composition hash, which any
+trunk move under the lane changes, so it must be given again.
 
 ## Patch operations
 
@@ -56,6 +81,31 @@ position. Text is sent inline; binary content is first stored with
 `trees.apply_patch`'s own operation objects instead. `--lane` and `--intent`
 are required: every change is a call on a lane.
 
+### Uploading a stale copy is refused
+
+`--replace` is anchored and safe whenever you send it. A whole-file `--upsert`,
+`--remove` or `--move` is not anchored: uploaded from a copy read before
+another lane landed, it would replace that lane's change. So `carbon patch`
+sends, with each whole-file operation, the SHA-256 the entry had when you read
+it (`expected_entries`, carbon-scm ADR-0006), taken from the marker
+`carbon materialize` writes. If the lane now holds something else, the server
+refuses the patch and names the path; `carbon lane review` shows what changed.
+Materialize again and redo the change, or overwrite on purpose:
+
+```sh
+carbon materialize -t repos/app --lane feat/x ./app      # writes ./app/.carbon/materialized.json
+$EDITOR ./app/src/auth.ts
+carbon patch -t repos/app --lane feat/x --intent "auth: longer sessions" \
+  --upsert src/auth.ts=@./app/src/auth.ts                 # refused if src/auth.ts moved since
+carbon patch ... --expect src/auth.ts=<sha256>|absent     # name the hash yourself
+carbon patch ... --overwrite                              # no check: replace whatever is there
+```
+
+After a patch is accepted, the marker records what was written, so editing and
+uploading again from the same copy keeps working. A file with no marker is sent
+unchecked, with a note. A workspace can require the check
+(`require_expected_entries`).
+
 ## Materialize
 
 ```sh
@@ -70,6 +120,10 @@ their mode (`100755` executable); a `120000` entry becomes a symlink to its
 target (written last); a `160000` submodule link is skipped with a note unless
 `--recurse`. It stages next to `<dir>` and places the result only when all of
 it verified; on any mismatch nothing is placed and the exit status is `3`. A
-non-empty `<dir>` is refused unless `--replace`. It writes no marker file:
-`--json` prints a receipt (the record's entries, without URLs) you may keep
-anywhere you like.
+non-empty `<dir>` is refused unless `--replace`. It writes one marker,
+`.carbon/materialized.json` (with a `.carbon/.gitignore` of `*`): the tree, what
+was read, and each file's SHA-256, so that `carbon patch` can refuse an upload
+of a stale copy. Nothing ever diffs or syncs the directory, and
+`carbon seal verify` skips the marker; `--no-marker` leaves it out. `--json`
+prints a receipt (the record's entries, without URLs) you may keep anywhere you
+like.

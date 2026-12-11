@@ -1,7 +1,8 @@
-//! Credentials (ADR-0002 D4): a token comes from `--token-stdin`, from
-//! `CARBON_TOKEN`, or from the OS keychain after `carbon auth login`. It is
-//! never accepted as an argument, never printed, and never written to a plain
-//! file by the CLI.
+//! Credentials (ADR-0002 D4, carbon-scm ADR-0008): a token comes from
+//! `--token-stdin`, from `CARBON_TOKEN`, or from the OS keychain after
+//! `carbon auth login`, which keeps either a pasted token or an OAuth grant
+//! (refreshed here before it runs out). Neither is ever accepted as an
+//! argument, printed, or written to a plain file by the CLI.
 
 use std::fmt;
 use std::io::{BufRead, IsTerminal};
@@ -57,6 +58,8 @@ pub enum TokenSource {
     Stdin,
     Env,
     Keychain,
+    /// An OAuth grant in the keychain (ADR-0008).
+    KeychainOauth,
     None,
 }
 
@@ -66,6 +69,7 @@ impl fmt::Display for TokenSource {
             TokenSource::Stdin => "stdin (--token-stdin)",
             TokenSource::Env => "the CARBON_TOKEN environment variable",
             TokenSource::Keychain => "the OS keychain",
+            TokenSource::KeychainOauth => "the OS keychain (OAuth sign-in)",
             TokenSource::None => "none",
         })
     }
@@ -78,6 +82,15 @@ pub struct Resolved {
     pub source: TokenSource,
     /// Why the keychain could not be read, when it could not.
     pub keychain_error: Option<String>,
+    /// When an OAuth sign-in's access token expires (Unix seconds).
+    pub oauth_expires_at: Option<i64>,
+}
+
+/// What the keychain holds for a server.
+#[derive(Debug, Clone)]
+pub enum Stored {
+    Token(Token),
+    Oauth(crate::oauth::Grant),
 }
 
 /// Read a token from the first line of a reader.
@@ -117,33 +130,44 @@ fn entry(server: &str) -> Result<keyring::Entry> {
         .map_err(|e| anyhow!("the OS keychain is not available: {e}"))
 }
 
-/// The token stored in the keychain for a server.
-pub async fn keychain_get(server: &str) -> Result<Option<Token>> {
+/// What the keychain holds for a server: a token or an OAuth grant.
+pub async fn keychain_get(server: &str) -> Result<Option<Stored>> {
     if !keychain_enabled() {
         return Ok(None);
     }
     let server = server.to_string();
     tokio::task::spawn_blocking(move || match entry(&server)?.get_password() {
-        Ok(p) => Ok(Some(Token::new(&p)?)),
+        Ok(p) => Ok(Some(match crate::oauth::Grant::from_json(&p) {
+            Some(g) => Stored::Oauth(g),
+            None => Stored::Token(Token::new(&p)?),
+        })),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(anyhow!("the OS keychain could not be read: {e}")),
     })
     .await?
 }
 
-/// Store a token in the keychain for a server.
-pub async fn keychain_set(server: &str, token: &Token) -> Result<()> {
+async fn keychain_put(server: &str, secret: String) -> Result<()> {
     if !keychain_enabled() {
         bail!("the OS keychain is turned off ({KEYRING_ENV}); use CARBON_TOKEN instead");
     }
     let server = server.to_string();
-    let token = token.clone();
     tokio::task::spawn_blocking(move || {
         entry(&server)?
-            .set_password(token.expose())
-            .map_err(|e| anyhow!("the OS keychain refused the token: {e}"))
+            .set_password(&secret)
+            .map_err(|e| anyhow!("the OS keychain refused the credential: {e}"))
     })
     .await?
+}
+
+/// Store a token in the keychain for a server.
+pub async fn keychain_set(server: &str, token: &Token) -> Result<()> {
+    keychain_put(server, token.expose().to_string()).await
+}
+
+/// Store an OAuth grant in the keychain for a server (ADR-0008 D3).
+pub async fn keychain_set_grant(server: &str, grant: &crate::oauth::Grant) -> Result<()> {
+    keychain_put(server, grant.to_json()).await
 }
 
 /// Remove a server's token from the keychain; answers whether one was there.
@@ -169,6 +193,7 @@ pub async fn resolve(server: &str, token_stdin: bool) -> Result<Resolved> {
             token: Some(token),
             source: TokenSource::Stdin,
             keychain_error: None,
+            oauth_expires_at: None,
         });
     }
     if let Some(token) = from_env()? {
@@ -176,24 +201,44 @@ pub async fn resolve(server: &str, token_stdin: bool) -> Result<Resolved> {
             token: Some(token),
             source: TokenSource::Env,
             keychain_error: None,
+            oauth_expires_at: None,
         });
     }
+    let none = |e: Option<String>| Resolved {
+        token: None,
+        source: TokenSource::None,
+        keychain_error: e,
+        oauth_expires_at: None,
+    };
     Ok(match keychain_get(server).await {
-        Ok(Some(token)) => Resolved {
+        Ok(Some(Stored::Token(token))) => Resolved {
             token: Some(token),
             source: TokenSource::Keychain,
             keychain_error: None,
+            oauth_expires_at: None,
         },
-        Ok(None) => Resolved {
-            token: None,
-            source: TokenSource::None,
-            keychain_error: None,
-        },
-        Err(e) => Resolved {
-            token: None,
-            source: TokenSource::None,
-            keychain_error: Some(e.to_string()),
-        },
+        Ok(Some(Stored::Oauth(grant))) => {
+            let grant = if grant.needs_refresh(crate::oauth::now()) {
+                let http = crate::oauth::http()?;
+                let fresh = crate::oauth::refresh(&http, &grant).await.map_err(|e| {
+                    anyhow!(
+                        "Your sign-in to {server} has expired; run `carbon auth login`. ({e:#})"
+                    )
+                })?;
+                keychain_set_grant(server, &fresh).await?;
+                fresh
+            } else {
+                grant
+            };
+            Resolved {
+                token: Some(Token::new(&grant.access_token)?),
+                source: TokenSource::KeychainOauth,
+                keychain_error: None,
+                oauth_expires_at: Some(grant.expires_at),
+            }
+        }
+        Ok(None) => none(None),
+        Err(e) => none(Some(e.to_string())),
     })
 }
 

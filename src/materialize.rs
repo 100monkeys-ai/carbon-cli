@@ -2,7 +2,9 @@
 //! `trees.materialize`. Every entry is checked against its SHA-256 and size,
 //! the whole answer against its `manifest_sha256`, and nothing is placed at the
 //! destination until all of it verifies. The directory carries no marker that
-//! would let any command treat it as a checkout.
+//! would let any command treat it as a checkout: its `.carbon/materialized.json`
+//! (carbon-scm ADR-0006 D2) records only what was read, so that a later
+//! whole-entry upload can name the version it replaces.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,6 +63,8 @@ pub struct Options {
     pub read_only: bool,
     /// Parallel downloads.
     pub concurrency: usize,
+    /// Write `.carbon/materialized.json` (ADR-0006 D2).
+    pub marker: bool,
 }
 
 impl Default for Options {
@@ -69,6 +73,7 @@ impl Default for Options {
             replace: false,
             read_only: false,
             concurrency: 8,
+            marker: true,
         }
     }
 }
@@ -121,6 +126,9 @@ pub struct Report {
     pub bytes: u64,
     pub skipped: Vec<String>,
     pub notes: Vec<String>,
+    /// The marker written (ADR-0006 D2), when one was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
     /// The record's entries (no URLs), so the report can be saved and checked
     /// offline with `carbon seal verify <dir> --manifest-file <report>`.
     pub entries: Vec<ManifestEntry>,
@@ -488,6 +496,7 @@ pub async fn materialize(
         bytes: 0,
         skipped: Vec::new(),
         notes: Vec::new(),
+        marker: None,
         entries: top,
     };
     if partial {
@@ -509,6 +518,12 @@ pub async fn materialize(
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
     }
+    if opts.marker {
+        if let Err(e) = write_marker(session, req, &staging, &mut report) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    }
 
     if abs.exists() {
         if let Err(e) = std::fs::remove_dir_all(&abs) {
@@ -518,6 +533,55 @@ pub async fn materialize(
     }
     std::fs::rename(&staging, &abs).with_context(|| format!("cannot place {}", abs.display()))?;
     Ok(report)
+}
+
+/// Write `.carbon/materialized.json` into the staged directory: the tree,
+/// what was read, and every top-level file's SHA-256. A tree that itself
+/// holds `.carbon/` gets no marker, with a note.
+fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Report) -> Result<()> {
+    if report
+        .entries
+        .iter()
+        .any(|e| crate::marker::is_marker_path(&e.path))
+    {
+        report.notes.push(
+            "the tree holds .carbon/, so no materialize marker was written; carbon patch will not check uploads from this copy for staleness".into(),
+        );
+        return Ok(());
+    }
+    let entries = report
+        .entries
+        .iter()
+        .filter_map(|e| {
+            e.sha256
+                .as_ref()
+                .map(|h| (e.path.clone(), h.to_ascii_lowercase()))
+        })
+        .collect();
+    let m = crate::marker::Marker {
+        format: crate::marker::FORMAT.into(),
+        workspace: session.workspace().to_string(),
+        tree: report.path.clone().or_else(|| Some(req.tree.clone())),
+        tree_id: report.tree_id.clone(),
+        lane: match &req.selector {
+            Selector::Lane(l) => Some(l.clone()),
+            _ => None,
+        },
+        revision_id: report.revision_id.clone(),
+        snapshot: report.snapshot_id.clone(),
+        partial: report.partial,
+        path_prefix: req.path_prefix.clone(),
+        entries,
+    };
+    crate::marker::write(root, &m)?;
+    report.marker = Some(
+        std::path::Path::new(&report.dir)
+            .join(crate::marker::DIR)
+            .join(crate::marker::FILE)
+            .display()
+            .to_string(),
+    );
+    Ok(())
 }
 
 async fn write_entries(

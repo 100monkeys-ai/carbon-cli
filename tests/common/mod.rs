@@ -37,6 +37,7 @@ pub struct Seen {
 struct St {
     seen: Arc<Mutex<Vec<Seen>>>,
     tools: Arc<Vec<String>>,
+    schemas: Arc<HashMap<String, Value>>,
     handler: Handler,
     sse: bool,
     server_version: Option<String>,
@@ -52,6 +53,7 @@ pub struct Mock {
 
 pub struct Builder {
     tools: Vec<String>,
+    schemas: HashMap<String, Value>,
     sse: bool,
     server_version: Option<String>,
 }
@@ -60,6 +62,7 @@ impl Default for Builder {
     fn default() -> Self {
         Self {
             tools: Vec::new(),
+            schemas: HashMap::new(),
             sse: false,
             server_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         }
@@ -69,6 +72,12 @@ impl Default for Builder {
 impl Builder {
     pub fn tools(mut self, tools: &[&str]) -> Self {
         self.tools = tools.iter().map(|t| t.to_string()).collect();
+        self
+    }
+
+    /// The `inputSchema` `tools/list` answers for one tool.
+    pub fn schema(mut self, tool: &str, schema: Value) -> Self {
+        self.schemas.insert(tool.to_string(), schema);
         self
     }
 
@@ -95,6 +104,7 @@ impl Builder {
         let st = St {
             seen: seen.clone(),
             tools: Arc::new(self.tools),
+            schemas: Arc::new(self.schemas),
             handler: make(base.clone(), blobs.clone()),
             sse: self.sse,
             server_version: self.server_version,
@@ -243,7 +253,14 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
             };
             let tools: Vec<Value> = slice
                 .iter()
-                .map(|t| json!({"name": t, "description": format!("{t} tool"), "inputSchema": {"type": "object"}}))
+                .map(|t| {
+                    let schema = st
+                        .schemas
+                        .get(t)
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type": "object"}));
+                    json!({"name": t, "description": format!("{t} tool"), "inputSchema": schema})
+                })
                 .collect();
             let mut result = json!({ "tools": tools });
             if !next.is_null() {
