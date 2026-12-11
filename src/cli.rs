@@ -41,6 +41,7 @@ const LONG_ABOUT: &str = "The Carbon SCM command-line client.\n\nEvery command i
 #[command(name = "carbon", version = VERSION_LINE, about = ABOUT, long_about = LONG_ABOUT, propagate_version = true)]
 pub struct Cli {
     /// MCP endpoint of the Carbon SCM server [default: https://carbonforge.dev/api/mcp].
+    /// A bare host (`acme.carbonforge.dev`) means `https://<host>/api/mcp`.
     /// `carbon version --server` (no value) checks the configured server.
     #[arg(long, global = true, env = "CARBON_SERVER", value_name = "URL", num_args = 0..=1, default_missing_value = "")]
     pub server: Option<String>,
@@ -113,7 +114,7 @@ pub enum Command {
     },
     /// Change a code tree on a lane: explicit operations with an intent.
     Patch(PatchArgs),
-    /// Lanes: create, get, diff, conflicts, approve, land, abandon.
+    /// Lanes: list, create, get, diff, conflicts, approve, land, abandon.
     Lane {
         #[command(subcommand)]
         cmd: LaneCmd,
@@ -132,6 +133,22 @@ pub enum Command {
     },
     /// Call any tool the server offers: `carbon call <tool> '<json arguments>'`.
     Call(CallArgs),
+    /// Run a command with this server's token, server and workspace in its
+    /// environment (CARBON_TOKEN, CARBON_SERVER, CARBON_WORKSPACE,
+    /// CARBON_INSTANCE). The token reaches only the child; carbon never prints it.
+    Exec(ExecArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    /// The command and its arguments, after `--`.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        required = true,
+        value_name = "COMMAND"
+    )]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -320,6 +337,18 @@ pub struct PatchArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum LaneCmd {
+    /// The workspace's lanes, newest first (lanes.list).
+    List {
+        /// open (the default), landed, merged, abandoned, or all.
+        #[arg(long, value_parser = ["open", "landed", "merged", "abandoned", "all"])]
+        status: Option<String>,
+        /// Only the lanes this user (UUID) opened.
+        #[arg(long)]
+        actor: Option<String>,
+        /// Only the lanes this AEGIS execution opened.
+        #[arg(long)]
+        execution: Option<String>,
+    },
     /// Open a lane (lanes.create).
     Create {
         label: String,
@@ -517,6 +546,7 @@ impl Ctx {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| self.config.server.clone())
+            .map(|s| mcp::normalize_server(&s))
             .unwrap_or_else(|| mcp::DEFAULT_SERVER.to_string())
     }
 
@@ -641,6 +671,9 @@ fn report_error(e: &anyhow::Error, as_json: bool) {
         eprintln!(
             "hint: the server refused the credentials; run `carbon auth login`, set CARBON_TOKEN, or pass --token-stdin"
         );
+        eprintln!(
+            "hint: a token works only at the server that issued it; an instance's token needs that instance's endpoint (for example `carbon config set server <instance>.carbonforge.dev`), and `carbon config show` names the one in use"
+        );
     }
 }
 
@@ -692,6 +725,7 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             SealCmd::Verify(a) => seal_verify_cmd(&ctx, a),
         },
         Command::Call(a) => call_cmd(&ctx, a).await,
+        Command::Exec(a) => exec_cmd(&ctx, a).await,
     }
 }
 
@@ -1259,6 +1293,19 @@ async fn patch_cmd(ctx: &Ctx, a: PatchArgs, m: &ArgMatches) -> Result<ExitCode> 
 async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
     let s = ctx.session().await?;
     let (tool, args) = match cmd {
+        LaneCmd::List {
+            status,
+            actor,
+            execution,
+        } => {
+            let mut a = Map::new();
+            put(&mut a, "status", status.map(|x| json!(x)));
+            put(&mut a, "actor", actor.map(|x| json!(x)));
+            put(&mut a, "execution", execution.map(|x| json!(x)));
+            let v = s.call("lanes.list", Value::Object(a)).await?;
+            emit(ctx.json, &v, lane_table);
+            return ok();
+        }
         LaneCmd::Create { label, owner } => {
             let mut a = Map::new();
             a.insert("label".into(), json!(label));
@@ -1325,6 +1372,68 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
     let v = s.call(tool, Value::Object(args)).await?;
     emit(ctx.json, &v, output::summary);
     ok()
+}
+
+/// `lane list` as a table: status, patches, label, created.
+fn lane_table(v: &Value) -> String {
+    let Some(lanes) = v.get("lanes").and_then(Value::as_array) else {
+        return output::summary(v);
+    };
+    if lanes.is_empty() {
+        return "(no lanes)".to_string();
+    }
+    let mut out = String::new();
+    for l in lanes {
+        let f = |k: &str| l.get(k).and_then(Value::as_str).unwrap_or("-").to_string();
+        let patches = l.get("patch_count").and_then(Value::as_u64).unwrap_or(0);
+        let created = f("created_at");
+        out.push_str(&format!(
+            "{:<9} {:>3} patch{}  {:<40} {}\n",
+            f("status"),
+            patches,
+            if patches == 1 { " " } else { "es" },
+            f("label"),
+            created.get(..16).unwrap_or(&created)
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+// ------------------------------------------------------------------ exec
+
+async fn exec_cmd(ctx: &Ctx, a: ExecArgs) -> Result<ExitCode> {
+    let server = ctx.server();
+    let resolved = auth::resolve(&server, ctx.token_stdin).await?;
+    let Some(token) = resolved.token else {
+        bail!(
+            "no token for {server}: run `carbon auth login`, set CARBON_TOKEN, or pass --token-stdin"
+        );
+    };
+    let (program, args) = a
+        .command
+        .split_first()
+        .ok_or_else(|| anyhow!("no command: `carbon exec -- <command> [args...]`"))?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .env(auth::TOKEN_ENV, token.expose())
+        .env("CARBON_SERVER", &server);
+    if let Ok(ws) = ctx.workspace() {
+        cmd.env("CARBON_WORKSPACE", ws);
+    }
+    if let Some(i) = ctx.instance() {
+        cmd.env("CARBON_INSTANCE", i);
+    }
+    if ctx.debug {
+        eprintln!("# exec {program} with the token from {}", resolved.source);
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("cannot run {program}"))?;
+    Ok(match status.code() {
+        Some(0) => ExitCode::SUCCESS,
+        Some(c) => ExitCode::from(u8::try_from(c).unwrap_or(EXIT_ERROR)),
+        None => ExitCode::from(EXIT_ERROR),
+    })
 }
 
 // ------------------------------------------------------------------ cuts

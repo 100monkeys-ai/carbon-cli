@@ -287,6 +287,7 @@ pub const CARBON_TOOLS: &[&str] = &[
     "trees.apply_patch",
     "blobs.get",
     "blobs.put",
+    "lanes.list",
     "lanes.create",
     "lanes.get",
     "lanes.diff",

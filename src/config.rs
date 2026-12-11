@@ -64,7 +64,7 @@ pub fn save(path: &Path, cfg: &Config) -> Result<()> {
 /// Set (or with `None`, clear) one key.
 pub fn set_key(cfg: &mut Config, key: &str, value: Option<String>) -> Result<()> {
     match key {
-        "server" => cfg.server = value,
+        "server" => cfg.server = value.map(|v| crate::mcp::normalize_server(&v)),
         "workspace" => cfg.workspace = value,
         "instance" => cfg.instance = value,
         "token" => bail!(

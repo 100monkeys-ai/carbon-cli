@@ -14,6 +14,17 @@ struct Run {
     stderr: String,
 }
 
+/// A cache directory no other run has used, so version notices start unseen.
+fn fresh_cache_dir() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "carbon-test-cache-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 /// Run the binary off the async runtime, with a clean environment: the token
 /// in CARBON_TOKEN, no keychain, a config path that does not exist.
 async fn carbon(server: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Run {
@@ -34,7 +45,8 @@ async fn carbon(server: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Run 
             .env("CARBON_SERVER", &server)
             .env("CARBON_TOKEN", TOKEN)
             .env("CARBON_KEYRING", "off")
-            .env("CARBON_CONFIG", cfg.join("config.toml"));
+            .env("CARBON_CONFIG", cfg.join("config.toml"))
+            .env("CARBON_CACHE_DIR", fresh_cache_dir());
         for (k, v) in &extra {
             cmd.env(k, v);
         }
@@ -68,6 +80,7 @@ async fn every_command_passes_the_workspace() {
         vec!["-w", "ws-9", "--tree", "repos/x", "tree", "get", "--json"],
         vec!["-w", "ws-9", "--tree", "repos/x", "tree", "grep", "fn main"],
         vec!["-w", "ws-9", "lane", "get", "cli/initial"],
+        vec!["-w", "ws-9", "lane", "list", "--status", "all"],
         vec![
             "-w",
             "ws-9",
@@ -108,6 +121,7 @@ async fn every_command_passes_the_workspace() {
             "trees.get",
             "trees.grep",
             "lanes.get",
+            "lanes.list",
             "lanes.land",
             "snapshots.cut",
             "cuts.notes",
@@ -115,8 +129,9 @@ async fn every_command_passes_the_workspace() {
             "trees.get"
         ]
     );
-    assert_eq!(calls[5].1["name"], "v1");
-    assert_eq!(calls[7].1["cut"], "v1");
+    assert_eq!(calls[4].1["status"], "all");
+    assert_eq!(calls[6].1["name"], "v1");
+    assert_eq!(calls[8].1["cut"], "v1");
 }
 
 #[tokio::test]
@@ -552,4 +567,68 @@ async fn the_config_refuses_a_token() {
     .await;
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(mock.tool_calls()[0].1["workspace"], "w-1");
+}
+
+#[tokio::test]
+async fn a_version_notice_is_shown_once_per_server_and_version() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .server_version(Some("4be1c0de"))
+        .start(|_, _| echo())
+        .await;
+    let cache = fresh_cache_dir();
+    let cache_s = cache.to_string_lossy().into_owned();
+    let env = [("CARBON_CACHE_DIR", cache_s.as_str())];
+    let first = carbon(&mock.url, &["-w", "ws", "lane", "get", "x"], &env).await;
+    let second = carbon(&mock.url, &["-w", "ws", "lane", "get", "x"], &env).await;
+    assert_eq!(second.code, 0, "{}", second.stderr);
+    assert!(
+        first.stderr.contains("does not advertise"),
+        "{}",
+        first.stderr
+    );
+    assert!(
+        !second.stderr.contains("does not advertise"),
+        "{}",
+        second.stderr
+    );
+    let debug = carbon(
+        &mock.url,
+        &["-w", "ws", "--debug", "lane", "get", "x"],
+        &env,
+    )
+    .await;
+    assert!(
+        debug.stderr.contains("does not advertise"),
+        "--debug always shows it"
+    );
+}
+
+#[tokio::test]
+async fn exec_hands_the_token_to_the_child_only() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| echo())
+        .await;
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws",
+            "exec",
+            "--",
+            "sh",
+            "-c",
+            "test \"$CARBON_TOKEN\" = \"$EXPECT\" && echo \"ws=$CARBON_WORKSPACE\"; exit 7",
+        ],
+        &[("EXPECT", TOKEN)],
+    )
+    .await;
+    assert_eq!(
+        r.code, 7,
+        "the child's exit code passes through: {}",
+        r.stderr
+    );
+    assert!(r.stdout.contains("ws=ws"), "{}", r.stdout);
+    assert!(!r.stdout.contains(TOKEN) && !r.stderr.contains(TOKEN));
 }

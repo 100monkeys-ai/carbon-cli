@@ -73,6 +73,10 @@ compares it with its own:
 | another MAJOR | refuses, unless `--ignore-version` |
 | no semantic version (e.g. a git SHA) | warns once that the server does not advertise a Carbon MCP API version, and proceeds |
 
+"Once" means once per server and advertised version, not once per command:
+carbon remembers the notices it has shown in `<user cache dir>/carbon/version-notices`
+(or `$CARBON_CACHE_DIR`), and `--debug` always shows them.
+
 `carbon version --server` (with no value, the configured server; or
 `--server <url>`) and `carbon auth status --check` show both versions.
 
@@ -99,7 +103,23 @@ carbon auth logout
 
 `auth login` stores a pasted API token. The server's OAuth flow is **not yet
 implemented** (planned). In CI use `CARBON_TOKEN` with narrowly scoped tokens: a
-read-only token for `materialize`, a lane-scoped token for writes. Set
+read-only token for `materialize`, a lane-scoped token for writes.
+
+A token works only at the server that issued it. On Carbon Forge, a token
+scoped to an instance needs that instance's endpoint
+(`carbon config set server <instance>.carbonforge.dev`); an apex token works at
+the default `https://carbonforge.dev/api/mcp`.
+
+To give the token to another program, for example a build script that reads
+the record, run it under `carbon exec`. The child gets `CARBON_TOKEN`,
+`CARBON_SERVER`, `CARBON_WORKSPACE` and `CARBON_INSTANCE`, and carbon prints
+none of them:
+
+```sh
+carbon exec -- npm run sync-spec
+```
+
+Set
 `CARBON_KEYRING=off` where no keychain exists. `--debug` prints every request
 and response with `Authorization` redacted.
 
@@ -108,6 +128,7 @@ and response with `Authorization` redacted.
 ```sh
 carbon config set workspace 9cdb44d4-8f08-4972-9482-2f1b895ee432
 carbon config set server https://carbon.example.com/api/mcp   # self-hosted core
+carbon config set server acme.carbonforge.dev                 # a bare host means https://<host>/api/mcp
 carbon config show
 ```
 
@@ -123,7 +144,7 @@ any request is sent.
 
 | Flag | Environment | Meaning |
 | --- | --- | --- |
-| `--server <url>` | `CARBON_SERVER` | MCP endpoint; default `https://carbonforge.dev/api/mcp` |
+| `--server <url\|host>` | `CARBON_SERVER` | MCP endpoint; a bare host means `https://<host>/api/mcp`; default `https://carbonforge.dev/api/mcp` |
 | `-w, --workspace <uuid\|slug>` | `CARBON_WORKSPACE` | the workspace every call acts in |
 | `--instance <slug\|uuid>` | `CARBON_INSTANCE` | instance to resolve a workspace slug in (apex tokens) |
 | `-t, --tree <path\|uuid>` | `CARBON_TREE` | the code tree for tree, materialize, patch and archive commands |
@@ -150,12 +171,14 @@ digest, manifest, seal, signature, or an archive in conflict).
 | `carbon materialize <dir> [--lane\|--revision\|--cut\|--snapshot] [--replace]` (also `tree materialize`) | `trees.materialize` | verified, disposable build input |
 | `carbon blob get <sha256> [-o file]` | `blobs.get` | a blob's bytes, verified |
 | `carbon patch --lane <l> --intent <why> [ops] [--dry-run] [--expected-revision n]` | `trees.apply_patch` | change a tree on a lane |
+| `carbon lane list [--status open\|landed\|merged\|abandoned\|all]` | `lanes.list` | the workspace's lanes, newest first |
 | `carbon lane create\|get\|diff\|conflicts\|approve\|land\|abandon` | `lanes.*` | lanes |
 | `carbon cut [<name>]` | `snapshots.cut` | a sealed snapshot of the workspace; a cut never moves |
 | `carbon cut notes --to <cut> [--from <cut>]` / `carbon cut list` | `cuts.notes` / `cuts.list` | notes from changeset intents; the cuts |
 | `carbon archive render\|push\|verify\|deploy-status` | `archives.*` | the git phenotype |
 | `carbon seal verify ...` | (offline) | digests, trailers, seals and signatures, no network |
 | `carbon call <tool> '<json>'` | any | any tool the server offers |
+| `carbon exec -- <command> [args...]` | | run a command with the token, server and workspace in its environment; its exit code passes through |
 
 Typed commands check the server's `tools/list` before calling: the server's
 schema, not this binary, is authoritative, and a tool the server does not offer

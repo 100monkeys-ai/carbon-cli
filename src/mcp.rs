@@ -22,6 +22,71 @@ use crate::auth::Token;
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 /// Carbon Forge's MCP endpoint, the default server.
 pub const DEFAULT_SERVER: &str = "https://carbonforge.dev/api/mcp";
+
+/// The MCP path a bare host is completed with.
+pub const MCP_PATH: &str = "/api/mcp";
+
+/// Complete a server as typed into an MCP endpoint URL: a bare host such as
+/// `acme.carbonforge.dev` becomes `https://acme.carbonforge.dev/api/mcp`, a URL
+/// with no path gets `/api/mcp`, and a trailing slash is dropped. A URL that
+/// already has a path is kept as given.
+pub fn normalize_server(raw: &str) -> String {
+    let t = raw.trim().trim_end_matches('/');
+    if t.is_empty() {
+        return t.to_string();
+    }
+    let with_scheme = if t.contains("://") {
+        t.to_string()
+    } else {
+        format!("https://{t}")
+    };
+    let after_scheme = with_scheme.split_once("://").map_or("", |(_, r)| r);
+    if after_scheme.contains('/') {
+        with_scheme
+    } else {
+        format!("{with_scheme}{MCP_PATH}")
+    }
+}
+
+/// Remembers which version notices were shown, so ADR-0004 D4's "warn once"
+/// holds across invocations: one line per server and advertised version in
+/// `<cache dir>/carbon/version-notices` (or `$CARBON_CACHE_DIR`). Any failure
+/// to read or write the file means "show it": a notice is never lost silently.
+mod notices {
+    use std::io::Write as _;
+    use std::path::PathBuf;
+
+    pub const CACHE_ENV: &str = "CARBON_CACHE_DIR";
+
+    fn path() -> Option<PathBuf> {
+        match std::env::var(CACHE_ENV) {
+            Ok(p) if !p.is_empty() => Some(PathBuf::from(p).join("version-notices")),
+            _ => dirs::cache_dir().map(|d| d.join("carbon").join("version-notices")),
+        }
+    }
+
+    /// True the first time `endpoint` is seen advertising `version`.
+    pub fn first_time(endpoint: &str, version: &str) -> bool {
+        let Some(path) = path() else { return true };
+        let line = format!("{}\t{}", endpoint.trim_end_matches('/'), version);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if text.lines().any(|l| l == line) {
+                return false;
+            }
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+        true
+    }
+}
 /// The Carbon MCP API version this binary is the client for. The CLI's version
 /// moves in lockstep with it: carbon X.Y.Z is the client for Carbon MCP API X.Y.Z.
 pub const MCP_API_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -232,7 +297,12 @@ impl McpClient {
                         "warning: the server speaks Carbon MCP API {server}, a different major version from this carbon ({MCP_API_VERSION}); proceeding because of --ignore-version"
                     );
                 } else if let Some(w) = compat_warning(&verdict, MCP_API_VERSION) {
-                    eprintln!("{w}");
+                    // ADR-0004 D4 "warn once": once per server and advertised
+                    // version, not on every invocation; --debug always shows it.
+                    let key = server_version(&result).unwrap_or("-");
+                    if self.opts.debug || notices::first_time(&self.opts.endpoint, key) {
+                        eprintln!("{w}");
+                    }
                 }
                 self.notify("notifications/initialized", None).await?;
                 Ok(result)
@@ -818,6 +888,26 @@ mod tests {
         assert_eq!(
             compat("1.2.3", None),
             Compat::NotAdvertised { server: None }
+        );
+    }
+
+    #[test]
+    fn bare_hosts_become_mcp_endpoints() {
+        assert_eq!(
+            normalize_server("acme.carbonforge.dev"),
+            "https://acme.carbonforge.dev/api/mcp"
+        );
+        assert_eq!(
+            normalize_server("https://acme.carbonforge.dev/"),
+            "https://acme.carbonforge.dev/api/mcp"
+        );
+        assert_eq!(
+            normalize_server("http://127.0.0.1:8080/mcp/"),
+            "http://127.0.0.1:8080/mcp"
+        );
+        assert_eq!(
+            normalize_server(" https://carbonforge.dev/api/mcp "),
+            "https://carbonforge.dev/api/mcp"
         );
     }
 
