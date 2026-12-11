@@ -110,6 +110,53 @@ fn mark(state: &str) -> &'static str {
     }
 }
 
+/// A reading with the runs that were already there before this push left
+/// out, its `summary` recomputed from the runs that remain. A push of a
+/// commit the remote already has starts no run of its own; without this, the
+/// earlier push's runs would be reported as this push's deploy.
+pub fn without_runs(status: &Value, prior: &[String]) -> Value {
+    let mut v = status.clone();
+    if prior.is_empty() {
+        return v;
+    }
+    let kept: Vec<Value> = status
+        .get("runs")
+        .and_then(Value::as_array)
+        .map(|rs| {
+            rs.iter()
+                .filter(|r| {
+                    let id = r
+                        .get("id")
+                        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+                        .unwrap_or_default();
+                    !prior.contains(&id)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let summary = if kept.is_empty() {
+        "waiting"
+    } else if kept
+        .iter()
+        .any(|r| r.get("status").and_then(Value::as_str) != Some("completed"))
+    {
+        "in_progress"
+    } else if kept.iter().all(|r| {
+        matches!(
+            r.get("conclusion").and_then(Value::as_str),
+            Some("success" | "skipped" | "neutral")
+        )
+    }) {
+        "success"
+    } else {
+        "failure"
+    };
+    v["runs"] = Value::Array(kept);
+    v["summary"] = Value::String(summary.into());
+    v
+}
+
 /// Progress lines for what changed between two readings of the same cut.
 pub fn changes(label: &str, before: Option<&Value>, now: &Value) -> Vec<String> {
     let old = before.map(runs).unwrap_or_default();
@@ -174,6 +221,20 @@ pub fn render(label: &str, status: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_from_before_the_push_are_left_out() {
+        let v = serde_json::json!({"summary": "success", "runs": [
+            {"id": 1, "name": "Deploy", "status": "completed", "conclusion": "success"},
+            {"id": 2, "name": "Deploy", "status": "in_progress"}
+        ]});
+        let w = without_runs(&v, &["1".to_string()]);
+        assert_eq!(w["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(Phase::of(&w), Phase::InProgress);
+        let none = without_runs(&v, &["1".to_string(), "2".to_string()]);
+        assert_eq!(Phase::of(&none), Phase::Waiting);
+        assert_eq!(without_runs(&v, &[]), v);
+    }
     use serde_json::json;
 
     #[test]

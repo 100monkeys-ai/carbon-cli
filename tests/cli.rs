@@ -800,21 +800,75 @@ fn deploy_reply(cut: &str, state: &str) -> Value {
 
 const FAST: [&str; 4] = ["--interval", "10ms", "--no-runs-grace", "200ms"];
 
+/// A cut that renders to a commit the remote already had starts no run: the
+/// earlier push's runs are not reported as this push's deploy.
 #[tokio::test]
-async fn publish_renders_and_pushes_each_tree_then_follows_every_deploy() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let reads = std::sync::Arc::new(AtomicUsize::new(0));
-    let r2 = reads.clone();
+async fn publish_wait_does_not_count_an_earlier_pushs_runs() {
     let mock = Mock::builder()
         .tools(CARBON_TOOLS)
         .start(move |_, _| {
-            let reads = r2.clone();
             handler(move |name, args| match name {
                 "archives.render" => {
                     Reply::Json(json!({"commit_sha1": "ab".repeat(20), "cut": args["cut"]}))
                 }
                 "archives.push" => Reply::Json(json!({"job_id": "j-1", "queued": true})),
                 "archives.deploy_status" => {
+                    Reply::Json(deploy_reply(args["cut"].as_str().unwrap(), "success"))
+                }
+                other => Reply::Error(format!("unexpected {other}")),
+            })
+        })
+        .await;
+    let mut args = vec![
+        "-w", "ws", "archive", "publish", "--cut", "v9", "--wait", "repos/a",
+    ];
+    args.extend(FAST);
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("was pushed before"), "{}", r.stderr);
+    assert!(r.stdout.contains("nothing was deployed"), "{}", r.stdout);
+    assert!(
+        !r.stdout.contains("repos/a: deployed (cut v9"),
+        "{}",
+        r.stdout
+    );
+}
+
+#[tokio::test]
+async fn publish_renders_and_pushes_each_tree_then_follows_every_deploy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let r2 = reads.clone();
+    let pushed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let p2 = pushed.clone();
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(move |_, _| {
+            let reads = r2.clone();
+            let pushed = p2.clone();
+            handler(move |name, args| match name {
+                "archives.render" => {
+                    Reply::Json(json!({"commit_sha1": "ab".repeat(20), "cut": args["cut"]}))
+                }
+                "archives.push" => {
+                    pushed
+                        .lock()
+                        .unwrap()
+                        .push(args["tree"].as_str().unwrap().to_string());
+                    Reply::Json(json!({"job_id": "j-1", "queued": true}))
+                }
+                "archives.deploy_status" => {
+                    // A fresh commit has no runs until it is pushed.
+                    if !pushed
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t == args["tree"].as_str().unwrap())
+                    {
+                        return Reply::Json(
+                            json!({"cut": args["cut"], "runs": [], "summary": "waiting"}),
+                        );
+                    }
                     let n = reads.fetch_add(1, Ordering::SeqCst);
                     let state = if n < 2 { "in_progress" } else { "success" };
                     Reply::Json(deploy_reply(args["cut"].as_str().unwrap(), state))
@@ -830,8 +884,12 @@ async fn publish_renders_and_pushes_each_tree_then_follows_every_deploy() {
     let r = carbon(&mock.url, &args, &[]).await;
     assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
     let names: Vec<String> = mock.tool_calls().into_iter().map(|(t, _)| t).collect();
+    let names: Vec<&String> = names
+        .iter()
+        .filter(|n| *n != "archives.deploy_status")
+        .collect();
     assert_eq!(
-        &names[..4],
+        names[..4],
         [
             "archives.render",
             "archives.push",

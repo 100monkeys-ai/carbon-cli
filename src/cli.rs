@@ -2162,6 +2162,10 @@ struct Target {
     last: Option<Value>,
     errors: u32,
     outcome: Option<Outcome>,
+    /// Runs the cut's commit already had before this push (publish only).
+    prior: Vec<String>,
+    /// Whether those earlier runs all succeeded.
+    prior_ok: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2170,6 +2174,8 @@ enum Outcome {
     Failure,
     NoRuns,
     TimedOut,
+    /// The remote already had the commit: this push started no run.
+    AlreadyPushed,
 }
 
 impl Outcome {
@@ -2179,6 +2185,7 @@ impl Outcome {
             Outcome::Failure => "failure",
             Outcome::NoRuns => "no_runs",
             Outcome::TimedOut => "timed_out",
+            Outcome::AlreadyPushed => "already_pushed",
         }
     }
 }
@@ -2191,6 +2198,8 @@ impl Target {
             last: first,
             errors: 0,
             outcome: None,
+            prior: Vec::new(),
+            prior_ok: false,
         }
     }
 
@@ -2235,7 +2244,7 @@ async fn watch_deploys(
             let v = match deploy_status(s, &t.tree, &t.cut).await {
                 Ok(v) => {
                     t.errors = 0;
-                    v
+                    deploy::without_runs(&v, &t.prior)
                 }
                 Err(e) => {
                     t.errors += 1;
@@ -2255,7 +2264,11 @@ async fn watch_deploys(
             } else if phase == Phase::Waiting {
                 let since = *waiting_since[i].get_or_insert_with(std::time::Instant::now);
                 if since.elapsed() >= w.no_runs_grace {
-                    t.outcome = Some(Outcome::NoRuns);
+                    t.outcome = Some(if t.prior.is_empty() {
+                        Outcome::NoRuns
+                    } else {
+                        Outcome::AlreadyPushed
+                    });
                 }
             } else {
                 waiting_since[i] = None;
@@ -2263,7 +2276,12 @@ async fn watch_deploys(
             t.last = Some(v);
         }
     }
-    let all_ok = targets.iter().all(|t| t.outcome == Some(Outcome::Success));
+    // A commit pushed before starts nothing: the commit stands as its earlier
+    // runs left it, so it is as good as they were.
+    let all_ok = targets.iter().all(|t| {
+        t.outcome == Some(Outcome::Success)
+            || (t.outcome == Some(Outcome::AlreadyPushed) && t.prior_ok)
+    });
     if ctx.json {
         let out: Vec<Value> = targets
             .iter()
@@ -2291,6 +2309,9 @@ async fn watch_deploys(
                 Some(Outcome::NoRuns) => println!(
                     "  no Actions runs appeared within {}s: the push may still be queued, or the remote has no workflow for this commit",
                     w.no_runs_grace.as_secs()
+                ),
+                Some(Outcome::AlreadyPushed) => println!(
+                    "  this cut renders to a commit the remote already had, so the push started no run and nothing was deployed; its earlier runs are not this push's. A build that reads live data needs its workflow run again"
                 ),
                 Some(Outcome::TimedOut) => println!(
                     "  still unfinished after {}s (--timeout)",
@@ -2329,6 +2350,7 @@ async fn publish_cmd(
     };
     let s = ctx.session().await?;
     let mut published = Vec::new();
+    let mut priors: Vec<(Vec<String>, bool)> = Vec::new();
     for tree in &trees {
         let r = s
             .call("archives.render", json!({"tree": tree, "cut": cut}))
@@ -2343,6 +2365,27 @@ async fn publish_cmd(
             "{tree}: rendered cut {cut} as commit {}",
             &commit[..commit.len().min(12)]
         );
+        // The runs the commit already has, before this push: a commit the remote
+        // already holds starts none of its own (--wait must not report those).
+        let before = if wait.wait {
+            deploy_status(&s, tree, &cut).await.ok()
+        } else {
+            None
+        };
+        let prior: Vec<String> = before
+            .as_ref()
+            .map(|v| deploy::runs(v).into_iter().map(|r| r.id).collect())
+            .unwrap_or_default();
+        let prior_ok = before
+            .as_ref()
+            .is_some_and(|v| Phase::of(v) == Phase::Success);
+        if !prior.is_empty() {
+            eprintln!(
+                "{tree}: commit {} was pushed before; only runs this push starts count",
+                &commit[..commit.len().min(12)]
+            );
+        }
+        priors.push((prior, prior_ok));
         let p = s
             .call("archives.push", json!({"tree": tree}))
             .await
@@ -2356,7 +2399,12 @@ async fn publish_cmd(
     if wait.wait {
         let targets = trees
             .iter()
-            .map(|t| Target::new(t.clone(), cut.clone(), None))
+            .zip(priors)
+            .map(|(t, (prior, prior_ok))| Target {
+                prior,
+                prior_ok,
+                ..Target::new(t.clone(), cut.clone(), None)
+            })
             .collect();
         return watch_deploys(ctx, &s, targets, &wait).await;
     }
