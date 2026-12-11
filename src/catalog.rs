@@ -198,7 +198,8 @@ pub struct Check {
 }
 
 /// Check a catalog file's bytes: format, canonical form, hash, and that
-/// its `api_version` is `client` (ADR-0004 D4, D6). A catalog without an
+/// its `api_version` is `client`, the Carbon MCP API version this carbon
+/// speaks (ADR-0004 D6). A catalog without an
 /// `api_version` passes with a note: its server advertised none.
 pub fn check(bytes: &str, client: &str) -> Check {
     let mut out = Check::default();
@@ -233,9 +234,9 @@ pub fn check(bytes: &str, client: &str) -> Check {
         );
     }
     match v.get("api_version").and_then(Value::as_str) {
-        Some(a) if a == client => out.notes.push(format!("api_version {a} is this carbon's")),
+        Some(a) if a == client => out.notes.push(format!("api_version {a} is the Carbon MCP API this carbon speaks")),
         Some(a) => out.failures.push(format!(
-            "api_version is {a}, but this carbon is {client}: a carbon X.Y.Z is the client for Carbon MCP API X.Y.Z (ADR-0004 D4)"
+            "api_version is {a}, but this carbon speaks Carbon MCP API {client}"
         )),
         None => out.notes.push(format!(
             "no api_version: the server advertised {} as serverInfo.version, not a Carbon MCP API version (ADR-0004 D3 pending)",
@@ -413,7 +414,7 @@ mod tests {
         let c = build(&captured("1.1.0", &[("a.b", json!({}))]));
         let text = pretty(&c);
         assert!(check(&text, "1.1.0").failures.is_empty());
-        assert!(check(&text, "1.0.0").failures[0].contains("ADR-0004 D4"));
+        assert!(check(&text, "1.0.0").failures[0].contains("speaks Carbon MCP API 1.0.0"));
 
         let mut tampered = c.clone();
         tampered["tools"][0]["description"] = json!("changed");

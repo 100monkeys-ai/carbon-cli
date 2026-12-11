@@ -54,8 +54,10 @@ Changes arrive through Carbon, as calls against the record:
   (`carbon-scm/content-addressing-and-seal`, `carbon-scm/git-archive`); add its
   test vectors with any change to them. Do not invent formats.
 - No test reaches the network: use the mock server in `tests/common`.
-- The version in `Cargo.toml` moves only in the lane before a release cut, in
-  lockstep with the Carbon MCP API version.
+- The version in `Cargo.toml` is the CLI's own and moves only in the lane
+  before a release cut. The Carbon MCP API version it speaks, `mcp_api_version!`
+  in `src/lib.rs`, moves only with `api/catalog.json`, when the server's
+  surface changes.
 
 By contributing you agree that your contribution is licensed under the Apache
 License 2.0.

@@ -29,7 +29,7 @@ fn the_reference_is_what_the_parser_says() {
 #[test]
 fn the_catalog_is_canonical_and_this_carbons() {
     let bytes = std::fs::read_to_string(root().join("api/catalog.json")).unwrap();
-    let r = carbon_cli::catalog::check(&bytes, env!("CARGO_PKG_VERSION"));
+    let r = carbon_cli::catalog::check(&bytes, carbon_cli::mcp::MCP_API_VERSION);
     assert!(r.failures.is_empty(), "api/catalog.json: {:?}", r.failures);
 }
 

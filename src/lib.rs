@@ -6,6 +6,17 @@
 //! Carbon SCM server's MCP surface (ADR-0002). Nothing this crate writes to
 //! disk is ever read back as a source of changes: there is no working copy.
 
+/// The Carbon MCP API version this client speaks, as a literal for `concat!`.
+/// It is not the CLI's own version: the CLI is released on its own semantic
+/// version, and moves this only when it speaks a new Carbon MCP API version.
+/// `api/catalog.json`'s `api_version` must equal it.
+#[macro_export]
+macro_rules! mcp_api_version {
+    () => {
+        "1.0.0"
+    };
+}
+
 pub mod auth;
 pub mod catalog;
 pub mod cli;

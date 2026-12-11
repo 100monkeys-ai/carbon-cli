@@ -99,4 +99,4 @@ generated from the CLI's own parser.
 
 ADR-0002 (*The Open-Source Carbon SCM CLI*), ADR-0003 (*The CLI's Code Tree,
 GitHub Archive and Releases*) and ADR-0004 (*Carbon MCP API Semantic
-Versioning, in Lockstep with the CLI*) in the `carbon-scm` workspace.
+Versioning*) in the `carbon-scm` workspace.

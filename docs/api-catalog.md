@@ -64,14 +64,17 @@ or description keeps the hash.
 ## One file, every version
 
 The tree holds one catalog, `api/catalog.json`, and its `api_version` says
-which version it is. Earlier versions are not kept beside it: each release cut
-`vX.Y.Z` seals the catalog of that version, and carbon-scm.com serves every
-one at `/api/carbon-mcp-api-X.Y.Z.json`, read at its cut, beside the latest at
-`/api/carbon-mcp-api.json`.
+which Carbon MCP API version it is. Earlier versions are not kept beside it:
+each release cut seals the catalog it carries, and carbon-scm.com serves every
+API version at `/api/carbon-mcp-api-X.Y.Z.json`, read at the latest release
+cut that carries it, beside the latest at `/api/carbon-mcp-api.json`.
 
-## The lockstep
+## Two versions
 
-`carbon` `X.Y.Z` is the client for Carbon MCP API `X.Y.Z` (ADR-0004 D4). The
-CLI's tests fail when `api/catalog.json` is not canonical, when its hash does
-not match, or when it carries an `api_version` other than the CLI's own
-version (D6). A catalog whose server advertised no version passes with a note.
+The CLI's version and the Carbon MCP API version are separate (ADR-0004 D4, as
+revised): a CLI release does not version the API, and an API version is not
+bumped for a CLI change. The API version `carbon` speaks is one constant in its
+source, `mcp_api_version!`. The CLI's tests fail when `api/catalog.json` is not
+canonical, when its hash does not match, or when its `api_version` is not that
+constant (D6). A catalog whose server advertised no version passes with a
+note.

@@ -87,9 +87,10 @@ mod notices {
         true
     }
 }
-/// The Carbon MCP API version this binary is the client for. The CLI's version
-/// moves in lockstep with it: carbon X.Y.Z is the client for Carbon MCP API X.Y.Z.
-pub const MCP_API_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The Carbon MCP API version this binary speaks. The CLI's own version is
+/// separate (`CARGO_PKG_VERSION`): a CLI release need not change the API, and
+/// an API version is not bumped for a CLI change.
+pub const MCP_API_VERSION: &str = crate::mcp_api_version!();
 /// Where releases of this client are published: binaries on GitHub Releases,
 /// the crate on crates.io.
 pub const RELEASES_URL: &str = "https://github.com/100monkeys-ai/carbon-cli/releases";

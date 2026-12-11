@@ -25,12 +25,12 @@ use crate::review;
 use crate::session::Session;
 use crate::verify;
 
-/// `carbon --version`: the client's version and the Carbon MCP API version it
-/// is the client for (the two move in lockstep).
+/// `carbon --version`: the client's own version and the Carbon MCP API
+/// version it speaks (two separate versions).
 pub const VERSION_LINE: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " (Carbon MCP API ",
-    env!("CARGO_PKG_VERSION"),
+    crate::mcp_api_version!(),
     ")"
 );
 
@@ -1189,7 +1189,7 @@ async fn api_cmd(ctx: &Ctx, cmd: ApiCmd) -> Result<ExitCode> {
         ApiCmd::Verify { file } => {
             let bytes = std::fs::read_to_string(&file)
                 .with_context(|| format!("cannot read {}", file.display()))?;
-            let r = catalog::check(&bytes, env!("CARGO_PKG_VERSION"));
+            let r = catalog::check(&bytes, mcp::MCP_API_VERSION);
             let v = json!({"file": file.display().to_string(), "valid": r.failures.is_empty(), "failures": r.failures, "notes": r.notes});
             emit(ctx.json, &v, |_| {
                 let mut s = String::new();
@@ -2454,9 +2454,12 @@ mod tests {
     fn version_line_names_the_mcp_api() {
         assert_eq!(
             VERSION_LINE,
-            format!("{v} (Carbon MCP API {v})", v = env!("CARGO_PKG_VERSION"))
+            format!(
+                "{} (Carbon MCP API {})",
+                env!("CARGO_PKG_VERSION"),
+                mcp::MCP_API_VERSION
+            )
         );
-        assert_eq!(mcp::MCP_API_VERSION, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

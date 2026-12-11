@@ -64,7 +64,7 @@ impl Default for Builder {
             tools: Vec::new(),
             schemas: HashMap::new(),
             sse: false,
-            server_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            server_version: Some(carbon_cli::mcp::MCP_API_VERSION.to_string()),
         }
     }
 }

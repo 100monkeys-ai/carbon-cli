@@ -512,8 +512,14 @@ async fn tool_errors_exit_nonzero_with_json() {
 async fn version_prints_the_mcp_api() {
     let r = carbon("http://127.0.0.1:9/never", &["--version"], &[]).await;
     assert_eq!(r.code, 0);
-    let v = env!("CARGO_PKG_VERSION");
-    assert_eq!(r.stdout.trim(), format!("carbon {v} (Carbon MCP API {v})"));
+    assert_eq!(
+        r.stdout.trim(),
+        format!(
+            "carbon {} (Carbon MCP API {})",
+            env!("CARGO_PKG_VERSION"),
+            carbon_cli::mcp::MCP_API_VERSION
+        )
+    );
 }
 
 #[tokio::test]
@@ -925,7 +931,7 @@ async fn deploy_status_finds_the_newest_rendered_cut_and_gives_up_without_runs()
 async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
     let mock = Mock::builder()
         .tools(&["trees.get", "blobs.get", "archives.push", "lanes.land"])
-        .server_version(Some(env!("CARGO_PKG_VERSION")))
+        .server_version(Some(carbon_cli::mcp::MCP_API_VERSION))
         .start(|_, _| echo())
         .await;
     let dir = std::env::temp_dir().join(format!("carbon-api-test-{}", std::process::id()));
@@ -946,7 +952,7 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
         names,
         ["archives.push", "blobs.get", "lanes.land", "trees.get"]
     );
-    assert_eq!(v["api_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["api_version"], carbon_cli::mcp::MCP_API_VERSION);
     assert_eq!(v["format"], "carbon-mcp-catalog/1");
     assert!(printed.stdout.starts_with("{\n  \"api_version\""));
 

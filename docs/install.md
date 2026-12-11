@@ -1,6 +1,6 @@
 ---
 title: Install
-description: Install carbon from crates.io with cargo, or download a binary from GitHub Releases with SHA-256 checksums; versions move in lockstep with the Carbon MCP API.
+description: Install carbon from crates.io with cargo, or download a binary from GitHub Releases with SHA-256 checksums; carbon's own version is separate from the Carbon MCP API version it speaks.
 ---
 
 > **No release is published yet.** The first, `1.0.0`, is cut when Carbon Forge
@@ -45,16 +45,18 @@ cargo install --locked --path ./carbon-cli
 
 ## Versioning
 
-`carbon`'s version is a semantic version **in lockstep with the Carbon MCP
-API**: carbon `X.Y.Z` is the client for Carbon MCP API `X.Y.Z`.
-`carbon --version` prints both:
+There are two versions, kept apart. `carbon`'s own version is a semantic
+version of the CLI: a fix or a new command moves it, and the API does not
+move. The **Carbon MCP API** version is the server's surface, and moves only
+when that surface changes. Each `carbon` speaks one Carbon MCP API version,
+the `api_version` of its `api/catalog.json`. `carbon --version` prints both:
 
 ```text
 carbon 1.0.0 (Carbon MCP API 1.0.0)
 ```
 
 After `initialize`, `carbon` reads the server's `serverInfo.version` and
-compares it with its own:
+compares it with the Carbon MCP API version it speaks:
 
 | Server advertises | What carbon does |
 | --- | --- |

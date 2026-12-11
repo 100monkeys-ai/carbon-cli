@@ -7,8 +7,9 @@ name: release
 # GitHub Release named after the cut, with the cut's notes (the annotated tag's
 # message) as its notes. The crates.io token is the organization secret
 # CRATES_TOKEN.
-# carbon X.Y.Z is the client for Carbon MCP API X.Y.Z: the tag's version must
-# be the version in Cargo.toml.
+# The tag's version must be the version in Cargo.toml: the CLI's own version.
+# The Carbon MCP API version it speaks is separate, api/catalog.json's
+# api_version, and the notes name it.
 
 on:
   push:
@@ -170,7 +171,7 @@ jobs:
           {
             git for-each-ref "refs/tags/${GITHUB_REF_NAME}" --format='%(contents)'
             echo
-            echo "carbon ${{ needs.version.outputs.version }} is the client for Carbon MCP API ${{ needs.version.outputs.version }}."
+            echo "carbon ${{ needs.version.outputs.version }} speaks Carbon MCP API $(jq -r .api_version api/catalog.json)."
             echo "Verify a download with \`sha256sum --ignore-missing -c SHA256SUMS\`."
           } > notes.md
       - name: Release
