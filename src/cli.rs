@@ -828,7 +828,7 @@ fn report_error(e: &anyhow::Error, as_json: bool) {
             "hint: the server refused the credentials; run `carbon auth login`, set CARBON_TOKEN, or pass --token-stdin"
         );
         eprintln!(
-            "hint: a token works only at the server that issued it; an instance's token needs that instance's endpoint (for example `carbon config set server <instance>.carbonforge.dev`), and `carbon config show` names the one in use"
+            "hint: a credential reaches only what its scope allows; `carbon auth status --check` shows how you are signed in, and `carbon config show` names the server in use"
         );
     }
 }

@@ -6,7 +6,6 @@ description: Sign in through the browser with OAuth, or use a token; where carbo
 ## Sign in
 
 ```sh
-carbon config set server <instance>.carbonforge.dev   # first, if not the default server
 carbon auth login                                     # opens your browser; approve, and you are signed in
 carbon auth status --check                            # how you are signed in (never a token), and both versions
 carbon auth logout                                    # revokes the sign-in and forgets it
@@ -43,10 +42,15 @@ never printed, and never written to a plain file by `carbon` (ADR-0002 D4).
 In CI use `CARBON_TOKEN` with narrowly scoped tokens: a read-only token for
 `materialize`, a lane-scoped token for writes.
 
-A token works only at the server that issued it. On Carbon Forge, a token
-scoped to an instance needs that instance's endpoint
-(`carbon config set server <instance>.carbonforge.dev`); an apex token works at
-the default `https://carbonforge.dev/api/mcp`.
+On Carbon Forge every instance's host serves the same MCP server, so any
+token works at the default `https://carbonforge.dev/api/mcp` as well as at
+`<instance>.carbonforge.dev`. What a credential reaches is its own scope, not
+the host you call: an instance-scoped token reaches its instance, an apex
+token every instance you belong to. On the consent page of a browser sign-in,
+choose the reach the same way: tick **Apex** to reach every instance you
+belong to, or leave it off to bind the sign-in to the instance whose host you
+signed in at. Pass `--instance` (or `CARBON_INSTANCE`) to resolve a workspace
+slug within an instance.
 
 To give the credential to another program, for example a build script that reads
 the record, run it under `carbon exec`. The child gets `CARBON_TOKEN` (with a

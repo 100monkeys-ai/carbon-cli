@@ -29,8 +29,8 @@ read-only, to [github.com/100monkeys-ai/carbon-cli](https://github.com/100monkey
 ## A first session
 
 ```sh
-carbon config set server acme.carbonforge.dev       # or any conforming server's MCP endpoint
 carbon auth login                                   # sign in through your browser
+carbon config set server acme.example.com           # only for a server other than Carbon Forge
 carbon config set workspace <workspace-uuid>
 carbon version --server                             # both Carbon MCP API versions
 carbon tree get -t repos/app                        # read the record
