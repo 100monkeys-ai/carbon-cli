@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::auth::{self, TokenSource};
 use crate::config::{self, Config};
+use crate::deploy::{self, Phase};
 use crate::materialize::{self, MaterializeError, Selector};
 use crate::mcp::{self, ClientOptions, McpClient, McpError};
 use crate::output::{self, emit, field};
@@ -121,7 +122,7 @@ pub enum Command {
     },
     /// Cut a sealed snapshot of the workspace (snapshots.cut), or read cut notes.
     Cut(CutArgs),
-    /// The git archive, Carbon's phenotype: render, push, verify, deploy status.
+    /// The git archive, Carbon's phenotype: render, push, publish, verify, deploy status.
     Archive {
         #[command(subcommand)]
         cmd: ArchiveCmd,
@@ -451,7 +452,8 @@ pub enum ArchiveCmd {
         #[arg(long)]
         revision: Option<u64>,
     },
-    /// Queue a push of the archive to its remote (archives.push).
+    /// Queue a push of the archive to its remote (archives.push); with
+    /// --wait, follow the pushed cut's Actions runs to the end.
     Push {
         /// Force-push a re-render of the whole history (admin; see the tool's notes).
         #[arg(long, requires = "expect_remote_main")]
@@ -459,6 +461,23 @@ pub enum ArchiveCmd {
         /// With --rewrite-history: the remote's current main (40 hex).
         #[arg(long)]
         expect_remote_main: Option<String>,
+        /// With --wait: the cut to follow; default the newest cut rendered for the tree.
+        #[arg(long, requires = "wait")]
+        cut: Option<String>,
+        #[command(flatten)]
+        wait: WaitArgs,
+    },
+    /// Render a cut and push it, for one or more trees: `archives.render`
+    /// then `archives.push` per tree; with --wait, follow every deploy.
+    Publish {
+        /// The cut to publish (snapshots.cut makes it; a cut never moves).
+        #[arg(long)]
+        cut: String,
+        /// The trees to publish; default --tree / CARBON_TREE.
+        #[arg(value_name = "TREE")]
+        trees: Vec<String>,
+        #[command(flatten)]
+        wait: WaitArgs,
     },
     /// Re-render from empty and compare with the caches (archives.verify).
     Verify {
@@ -467,11 +486,32 @@ pub enum ArchiveCmd {
         #[arg(long)]
         revision: Option<u64>,
     },
-    /// The GitHub Actions runs of a pushed cut (archives.deploy_status).
+    /// The GitHub Actions runs of a pushed cut (archives.deploy_status);
+    /// with --wait, until they finish.
     DeployStatus {
+        /// The cut; default the newest cut rendered for the tree.
         #[arg(long)]
-        cut: String,
+        cut: Option<String>,
+        #[command(flatten)]
+        wait: WaitArgs,
     },
+}
+
+/// Following a deploy to its end.
+#[derive(Debug, Clone, Args)]
+pub struct WaitArgs {
+    /// Follow the cut's Actions runs until they finish; exit 1 if any fails.
+    #[arg(long)]
+    pub wait: bool,
+    /// Give up after this long (90s, 30m, 1h).
+    #[arg(long, value_name = "DURATION", default_value = "30m", value_parser = deploy::parse_duration)]
+    pub timeout: std::time::Duration,
+    /// How often to read the deploy status.
+    #[arg(long, value_name = "DURATION", default_value = "5s", value_parser = deploy::parse_duration)]
+    pub interval: std::time::Duration,
+    /// Give up on a cut that shows no runs at all for this long.
+    #[arg(long, value_name = "DURATION", default_value = "3m", value_parser = deploy::parse_duration)]
+    pub no_runs_grace: std::time::Duration,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1478,11 +1518,15 @@ async fn cut_cmd(ctx: &Ctx, a: CutArgs) -> Result<ExitCode> {
 // ------------------------------------------------------------------ archive
 
 async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
+    if let ArchiveCmd::Publish { cut, trees, wait } = cmd {
+        return publish_cmd(ctx, cut, trees, wait).await;
+    }
     let tree = ctx.tree(None)?;
     let s = ctx.session().await?;
     let mut args = Map::new();
     args.insert("tree".into(), json!(tree));
     let tool = match cmd {
+        ArchiveCmd::Publish { .. } => unreachable!("handled above"),
         ArchiveCmd::Render { cut, revision } => {
             put(&mut args, "cut", cut.map(|c| json!(c)));
             put(&mut args, "revision_id", revision.map(|r| json!(r)));
@@ -1491,6 +1535,8 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
         ArchiveCmd::Push {
             rewrite_history,
             expect_remote_main,
+            cut,
+            wait,
         } => {
             if rewrite_history {
                 args.insert("rewrite_history".into(), json!(true));
@@ -1500,16 +1546,31 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
                 "expect_remote_main",
                 expect_remote_main.map(|e| json!(e)),
             );
-            "archives.push"
+            let v = s.call("archives.push", Value::Object(args)).await?;
+            if !wait.wait {
+                emit(ctx.json, &v, output::summary);
+                return ok();
+            }
+            eprintln!(
+                "{tree}: push queued (job {})",
+                v.get("job_id").and_then(Value::as_str).unwrap_or("-")
+            );
+            let (cut, first) = resolve_cut(&s, &tree, cut).await?;
+            return watch_deploys(ctx, &s, vec![Target::new(tree, cut, Some(first))], &wait).await;
         }
         ArchiveCmd::Verify { cut, revision } => {
             put(&mut args, "cut", cut.map(|c| json!(c)));
             put(&mut args, "revision_id", revision.map(|r| json!(r)));
             "archives.verify"
         }
-        ArchiveCmd::DeployStatus { cut } => {
-            args.insert("cut".into(), json!(cut));
-            "archives.deploy_status"
+        ArchiveCmd::DeployStatus { cut, wait } => {
+            let (cut, first) = resolve_cut(&s, &tree, cut).await?;
+            if wait.wait {
+                return watch_deploys(ctx, &s, vec![Target::new(tree, cut, Some(first))], &wait)
+                    .await;
+            }
+            emit(ctx.json, &first, |v| deploy::render(&tree, v));
+            return ok();
         }
     };
     let v = s.call(tool, Value::Object(args)).await?;
@@ -1517,6 +1578,256 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
     if tool == "archives.verify" && v.get("status").and_then(Value::as_str) == Some("conflict") {
         return Ok(ExitCode::from(EXIT_VERIFY));
     }
+    ok()
+}
+
+/// `archives.deploy_status` for a tree and cut.
+async fn deploy_status(s: &Session, tree: &str, cut: &str) -> Result<Value> {
+    s.call("archives.deploy_status", json!({"tree": tree, "cut": cut}))
+        .await
+        .map_err(Into::into)
+}
+
+/// The cut to follow: the one given, or the newest of the workspace's cuts
+/// that is rendered for this tree. Answers the cut and its first status.
+async fn resolve_cut(s: &Session, tree: &str, cut: Option<String>) -> Result<(String, Value)> {
+    if let Some(c) = cut {
+        let v = deploy_status(s, tree, &c).await?;
+        return Ok((c, v));
+    }
+    let list = s.call("cuts.list", json!({"limit": 25})).await?;
+    let names: Vec<String> = list
+        .get("cuts")
+        .and_then(Value::as_array)
+        .map(|cs| {
+            cs.iter()
+                .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    for name in names {
+        match deploy_status(s, tree, &name).await {
+            Ok(v) => return Ok((name, v)),
+            Err(e) if format!("{e:#}").to_lowercase().contains("not rendered") => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    bail!("none of the workspace's 25 newest cuts is rendered for {tree}; pass --cut <name>")
+}
+
+/// One deploy being followed.
+struct Target {
+    tree: String,
+    cut: String,
+    last: Option<Value>,
+    errors: u32,
+    outcome: Option<Outcome>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Success,
+    Failure,
+    NoRuns,
+    TimedOut,
+}
+
+impl Outcome {
+    fn word(self) -> &'static str {
+        match self {
+            Outcome::Success => "success",
+            Outcome::Failure => "failure",
+            Outcome::NoRuns => "no_runs",
+            Outcome::TimedOut => "timed_out",
+        }
+    }
+}
+
+impl Target {
+    fn new(tree: String, cut: String, first: Option<Value>) -> Self {
+        Self {
+            tree,
+            cut,
+            last: first,
+            errors: 0,
+            outcome: None,
+        }
+    }
+
+    fn label(&self) -> String {
+        format!("{}@{}", self.tree, self.cut)
+    }
+}
+
+/// Follow each target's Actions runs until all have finished, printing each
+/// run's change of state to stderr. Exit 0 when every deploy succeeded.
+async fn watch_deploys(
+    ctx: &Ctx,
+    s: &Session,
+    mut targets: Vec<Target>,
+    w: &WaitArgs,
+) -> Result<ExitCode> {
+    let started = std::time::Instant::now();
+    // The first readings, as already fetched.
+    for t in &mut targets {
+        if let Some(v) = t.last.clone() {
+            for line in deploy::changes(&t.label(), None, &v) {
+                eprintln!("{line}");
+            }
+            if Phase::of(&v).finished() {
+                t.outcome = Some(outcome_of(&v));
+            }
+        }
+    }
+    let mut waiting_since: Vec<Option<std::time::Instant>> = vec![None; targets.len()];
+    while targets.iter().any(|t| t.outcome.is_none()) {
+        if started.elapsed() >= w.timeout {
+            for t in targets.iter_mut().filter(|t| t.outcome.is_none()) {
+                t.outcome = Some(Outcome::TimedOut);
+            }
+            break;
+        }
+        tokio::time::sleep(w.interval).await;
+        for (i, t) in targets.iter_mut().enumerate() {
+            if t.outcome.is_some() {
+                continue;
+            }
+            let v = match deploy_status(s, &t.tree, &t.cut).await {
+                Ok(v) => {
+                    t.errors = 0;
+                    v
+                }
+                Err(e) => {
+                    t.errors += 1;
+                    if t.errors >= 3 {
+                        return Err(e.context(format!("reading the deploy of {}", t.label())));
+                    }
+                    eprintln!("{}: could not read the deploy ({e:#}); retrying", t.label());
+                    continue;
+                }
+            };
+            for line in deploy::changes(&t.label(), t.last.as_ref(), &v) {
+                eprintln!("{line}");
+            }
+            let phase = Phase::of(&v);
+            if phase.finished() {
+                t.outcome = Some(outcome_of(&v));
+            } else if phase == Phase::Waiting {
+                let since = *waiting_since[i].get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= w.no_runs_grace {
+                    t.outcome = Some(Outcome::NoRuns);
+                }
+            } else {
+                waiting_since[i] = None;
+            }
+            t.last = Some(v);
+        }
+    }
+    let all_ok = targets.iter().all(|t| t.outcome == Some(Outcome::Success));
+    if ctx.json {
+        let out: Vec<Value> = targets
+            .iter()
+            .map(|t| {
+                json!({
+                    "tree": t.tree,
+                    "cut": t.cut,
+                    "outcome": t.outcome.map(Outcome::word),
+                    "status": t.last,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            output::json(&json!({"deploys": out, "success": all_ok}))
+        );
+    } else {
+        for t in &targets {
+            let empty = json!({"cut": t.cut});
+            println!(
+                "{}",
+                deploy::render(&t.tree, t.last.as_ref().unwrap_or(&empty))
+            );
+            match t.outcome {
+                Some(Outcome::NoRuns) => println!(
+                    "  no Actions runs appeared within {}s: the push may still be queued, or the remote has no workflow for this commit",
+                    w.no_runs_grace.as_secs()
+                ),
+                Some(Outcome::TimedOut) => println!(
+                    "  still unfinished after {}s (--timeout)",
+                    w.timeout.as_secs()
+                ),
+                _ => {}
+            }
+        }
+    }
+    Ok(if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_ERROR)
+    })
+}
+
+fn outcome_of(v: &Value) -> Outcome {
+    match Phase::of(v) {
+        Phase::Success => Outcome::Success,
+        _ => Outcome::Failure,
+    }
+}
+
+/// `carbon archive publish`: render the cut and queue its push for each tree,
+/// stopping at the first refusal; then, with --wait, follow every deploy.
+async fn publish_cmd(
+    ctx: &Ctx,
+    cut: String,
+    trees: Vec<String>,
+    wait: WaitArgs,
+) -> Result<ExitCode> {
+    let trees = if trees.is_empty() {
+        vec![ctx.tree(None)?]
+    } else {
+        trees
+    };
+    let s = ctx.session().await?;
+    let mut published = Vec::new();
+    for tree in &trees {
+        let r = s
+            .call("archives.render", json!({"tree": tree, "cut": cut}))
+            .await
+            .map_err(|e| {
+                anyhow!(e).context(format!(
+                    "rendering {tree} at cut {cut}; nothing was pushed for it"
+                ))
+            })?;
+        let commit = r.get("commit_sha1").and_then(Value::as_str).unwrap_or("-");
+        eprintln!(
+            "{tree}: rendered cut {cut} as commit {}",
+            &commit[..commit.len().min(12)]
+        );
+        let p = s
+            .call("archives.push", json!({"tree": tree}))
+            .await
+            .map_err(|e| anyhow!(e).context(format!("pushing {tree}")))?;
+        eprintln!(
+            "{tree}: push queued (job {})",
+            p.get("job_id").and_then(Value::as_str).unwrap_or("-")
+        );
+        published.push(json!({"tree": tree, "cut": cut, "render": r, "push": p}));
+    }
+    if wait.wait {
+        let targets = trees
+            .iter()
+            .map(|t| Target::new(t.clone(), cut.clone(), None))
+            .collect();
+        return watch_deploys(ctx, &s, targets, &wait).await;
+    }
+    let v = json!({"published": published});
+    emit(ctx.json, &v, |_| {
+        format!(
+            "Published cut {cut} to {} tree{}; follow with `carbon archive deploy-status --cut {cut} --wait`.",
+            trees.len(),
+            if trees.len() == 1 { "" } else { "s" }
+        )
+    });
     ok()
 }
 

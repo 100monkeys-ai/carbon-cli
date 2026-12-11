@@ -1,0 +1,218 @@
+//! Following a pushed cut to its end: the Actions runs on its tree's remote,
+//! read through `archives.deploy_status` until every run has finished.
+//!
+//! Publishing stays three explicit calls (render, push, and this read); this
+//! module only reads. It never pushes, re-renders or retries a deploy.
+
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use serde_json::Value;
+
+/// How long a cut may show no runs at all before the watch gives up on it:
+/// the push job may still be queued, or the remote has no workflow for it.
+pub const DEFAULT_NO_RUNS_GRACE: Duration = Duration::from_secs(180);
+/// How long a whole watch may take.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How often to read the deploy status.
+pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Parse `500ms`, `90s`, `30m`, `1h` or a bare number of seconds.
+pub fn parse_duration(raw: &str) -> Result<Duration> {
+    let s = raw.trim();
+    let (num, unit) = match s.find(|c: char| !c.is_ascii_digit()) {
+        Some(i) => s.split_at(i),
+        None => (s, "s"),
+    };
+    let n: u64 = num
+        .parse()
+        .map_err(|_| anyhow::anyhow!("`{raw}` is not a duration (try 90s, 30m or 1h)"))?;
+    Ok(match unit {
+        "ms" => Duration::from_millis(n),
+        "s" => Duration::from_secs(n),
+        "m" => Duration::from_secs(n * 60),
+        "h" => Duration::from_secs(n * 3600),
+        _ => bail!("`{raw}` is not a duration (try 90s, 30m or 1h)"),
+    })
+}
+
+/// Where one cut's deploy stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// No runs yet for the cut's commit.
+    Waiting,
+    InProgress,
+    Success,
+    Failure,
+}
+
+impl Phase {
+    pub fn of(status: &Value) -> Phase {
+        match status.get("summary").and_then(Value::as_str) {
+            Some("success") => Phase::Success,
+            Some("failure") => Phase::Failure,
+            Some("in_progress") => Phase::InProgress,
+            _ => Phase::Waiting,
+        }
+    }
+
+    pub fn finished(self) -> bool {
+        matches!(self, Phase::Success | Phase::Failure)
+    }
+}
+
+/// One run, as `archives.deploy_status` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub url: Option<String>,
+}
+
+pub fn runs(status: &Value) -> Vec<Run> {
+    let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_owned);
+    status
+        .get("runs")
+        .and_then(Value::as_array)
+        .map(|rs| {
+            rs.iter()
+                .map(|r| Run {
+                    id: r
+                        .get("id")
+                        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+                        .unwrap_or_default(),
+                    name: s(r, "name").unwrap_or_else(|| "(run)".into()),
+                    status: s(r, "status").unwrap_or_else(|| "unknown".into()),
+                    conclusion: s(r, "conclusion"),
+                    url: s(r, "html_url"),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The word a run shows: its conclusion once completed, else its status.
+pub fn run_state(r: &Run) -> &str {
+    match (&r.conclusion, r.status.as_str()) {
+        (Some(c), "completed") => c,
+        _ => &r.status,
+    }
+}
+
+fn mark(state: &str) -> &'static str {
+    match state {
+        "success" => "✓",
+        "failure" | "timed_out" | "startup_failure" => "✗",
+        "cancelled" | "skipped" | "neutral" | "action_required" => "–",
+        _ => "…",
+    }
+}
+
+/// Progress lines for what changed between two readings of the same cut.
+pub fn changes(label: &str, before: Option<&Value>, now: &Value) -> Vec<String> {
+    let old = before.map(runs).unwrap_or_default();
+    let mut out = Vec::new();
+    if before.is_none() {
+        if let Some(c) = now.get("commit_id").and_then(Value::as_str) {
+            out.push(format!(
+                "{label}: watching commit {} on {}",
+                &c[..c.len().min(12)],
+                now.get("remote")
+                    .and_then(Value::as_str)
+                    .unwrap_or("its remote")
+            ));
+        }
+    }
+    for r in runs(now) {
+        let prev = old.iter().find(|o| o.id == r.id);
+        if prev.map(run_state) != Some(run_state(&r)) {
+            let state = run_state(&r);
+            out.push(format!("{label}: {} {} {state}", mark(state), r.name));
+        }
+    }
+    out
+}
+
+/// The final table for one cut: one line per run, failures with their URL.
+pub fn render(label: &str, status: &Value) -> String {
+    let phase = Phase::of(status);
+    let head = match phase {
+        Phase::Success => "deployed",
+        Phase::Failure => "FAILED",
+        Phase::InProgress => "still running",
+        Phase::Waiting => "no runs",
+    };
+    let mut out = format!(
+        "{label}: {head} (cut {}, commit {})\n",
+        status.get("cut").and_then(Value::as_str).unwrap_or("-"),
+        status
+            .get("commit_id")
+            .and_then(Value::as_str)
+            .map_or("-", |c| &c[..c.len().min(12)])
+    );
+    let all = runs(status);
+    let width = all
+        .iter()
+        .map(|r| r.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    for r in all {
+        let state = run_state(&r);
+        out.push_str(&format!("  {} {:<width$}  {state}", mark(state), r.name));
+        if state != "success" {
+            if let Some(u) = &r.url {
+                out.push_str(&format!("  {u}"));
+            }
+        }
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("90").unwrap(), Duration::from_secs(90));
+        assert_eq!(parse_duration("250ms").unwrap(), Duration::from_millis(250));
+        assert_eq!(parse_duration("30m").unwrap(), Duration::from_secs(1800));
+        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
+        assert!(parse_duration("soon").is_err());
+        assert!(parse_duration("5d").is_err());
+    }
+
+    fn status(summary: &str, runs: Value) -> Value {
+        json!({"cut": "c1", "commit_id": "ed62d2450a736ed282b5272af4b90739111b1c97",
+               "remote": "https://github.com/o/r.git", "summary": summary, "runs": runs})
+    }
+
+    #[test]
+    fn phases_and_changes() {
+        let a = status(
+            "in_progress",
+            json!([{"id": 1, "name": "ci", "status": "in_progress"}]),
+        );
+        let b = status(
+            "failure",
+            json!([{"id": 1, "name": "ci", "status": "completed", "conclusion": "failure",
+                    "html_url": "https://x/1"}]),
+        );
+        assert_eq!(Phase::of(&a), Phase::InProgress);
+        assert_eq!(Phase::of(&b), Phase::Failure);
+        assert!(Phase::of(&b).finished());
+        assert_eq!(Phase::of(&json!({"summary": "none"})), Phase::Waiting);
+        let first = changes("t", None, &a);
+        assert!(first[0].contains("watching commit ed62d2450a73"));
+        assert!(first[1].contains("ci in_progress"));
+        assert!(changes("t", Some(&a), &a).is_empty(), "no change, no line");
+        assert_eq!(changes("t", Some(&a), &b), vec!["t: ✗ ci failure"]);
+        let table = render("t", &b);
+        assert!(table.starts_with("t: FAILED (cut c1, commit ed62d2450a73)"));
+        assert!(table.contains("https://x/1"));
+    }
+}

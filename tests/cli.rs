@@ -632,3 +632,146 @@ async fn exec_hands_the_token_to_the_child_only() {
     assert!(r.stdout.contains("ws=ws"), "{}", r.stdout);
     assert!(!r.stdout.contains(TOKEN) && !r.stderr.contains(TOKEN));
 }
+
+// ------------------------------------------------------------ deploy watching
+
+/// A deploy-status reply for `cut` whose run is `state` (in_progress, success, failure).
+fn deploy_reply(cut: &str, state: &str) -> Value {
+    let run = if state == "in_progress" {
+        json!({"id": 7, "name": "deploy", "status": "in_progress"})
+    } else {
+        json!({"id": 7, "name": "deploy", "status": "completed", "conclusion": state,
+               "html_url": "https://github.com/o/r/actions/runs/7"})
+    };
+    json!({"cut": cut, "commit_id": "ed62d2450a736ed282b5272af4b90739111b1c97",
+           "remote": "https://github.com/o/r.git", "summary": state, "runs": [run]})
+}
+
+const FAST: [&str; 4] = ["--interval", "10ms", "--no-runs-grace", "200ms"];
+
+#[tokio::test]
+async fn publish_renders_and_pushes_each_tree_then_follows_every_deploy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let r2 = reads.clone();
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(move |_, _| {
+            let reads = r2.clone();
+            handler(move |name, args| match name {
+                "archives.render" => {
+                    Reply::Json(json!({"commit_sha1": "ab".repeat(20), "cut": args["cut"]}))
+                }
+                "archives.push" => Reply::Json(json!({"job_id": "j-1", "queued": true})),
+                "archives.deploy_status" => {
+                    let n = reads.fetch_add(1, Ordering::SeqCst);
+                    let state = if n < 2 { "in_progress" } else { "success" };
+                    Reply::Json(deploy_reply(args["cut"].as_str().unwrap(), state))
+                }
+                other => Reply::Error(format!("unexpected {other}")),
+            })
+        })
+        .await;
+    let mut args = vec![
+        "-w", "ws", "archive", "publish", "--cut", "v9", "--wait", "repos/a", "repos/b",
+    ];
+    args.extend(FAST);
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    let names: Vec<String> = mock.tool_calls().into_iter().map(|(t, _)| t).collect();
+    assert_eq!(
+        &names[..4],
+        [
+            "archives.render",
+            "archives.push",
+            "archives.render",
+            "archives.push"
+        ]
+    );
+    assert!(
+        r.stderr
+            .contains("repos/a: rendered cut v9 as commit abababababab"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains("repos/b@v9: … deploy in_progress")
+            || r.stderr.contains("repos/a@v9: … deploy in_progress"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stdout.contains("repos/a: deployed (cut v9"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("repos/b: deployed (cut v9"),
+        "{}",
+        r.stdout
+    );
+}
+
+#[tokio::test]
+async fn push_wait_exits_1_and_names_the_failed_run() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| {
+            handler(|name, args| match name {
+                "archives.push" => Reply::Json(json!({"job_id": "j-2", "queued": true})),
+                "archives.deploy_status" => {
+                    Reply::Json(deploy_reply(args["cut"].as_str().unwrap(), "failure"))
+                }
+                other => Reply::Error(format!("unexpected {other}")),
+            })
+        })
+        .await;
+    let mut args = vec![
+        "-w", "ws", "-t", "repos/a", "archive", "push", "--wait", "--cut", "v9",
+    ];
+    args.extend(FAST);
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 1, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("repos/a: FAILED (cut v9"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("https://github.com/o/r/actions/runs/7"),
+        "{}",
+        r.stdout
+    );
+}
+
+#[tokio::test]
+async fn deploy_status_finds_the_newest_rendered_cut_and_gives_up_without_runs() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| {
+            handler(|name, args| match name {
+                "cuts.list" => Reply::Json(json!({"cuts": [{"name": "v3"}, {"name": "v2"}]})),
+                "archives.deploy_status" if args["cut"] == "v3" => {
+                    Reply::Error("The cut v3 is not rendered for repos/a.".into())
+                }
+                "archives.deploy_status" => {
+                    Reply::Json(json!({"cut": args["cut"], "summary": "none", "runs": []}))
+                }
+                other => Reply::Error(format!("unexpected {other}")),
+            })
+        })
+        .await;
+    let mut args = vec![
+        "-w",
+        "ws",
+        "-t",
+        "repos/a",
+        "--json",
+        "archive",
+        "deploy-status",
+        "--wait",
+    ];
+    args.extend(FAST);
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 1, "{}\n{}", r.stdout, r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["success"], false);
+    assert_eq!(v["deploys"][0]["cut"], "v2");
+    assert_eq!(v["deploys"][0]["outcome"], "no_runs");
+}

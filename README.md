@@ -176,6 +176,8 @@ digest, manifest, seal, signature, or an archive in conflict).
 | `carbon cut [<name>]` | `snapshots.cut` | a sealed snapshot of the workspace; a cut never moves |
 | `carbon cut notes --to <cut> [--from <cut>]` / `carbon cut list` | `cuts.notes` / `cuts.list` | notes from changeset intents; the cuts |
 | `carbon archive render\|push\|verify\|deploy-status` | `archives.*` | the git phenotype |
+| `carbon archive publish --cut <cut> [TREE...] [--wait]` | `archives.render` + `archives.push` | render a cut and push it, for each tree |
+| `carbon archive push --wait` / `deploy-status --wait` | `archives.deploy_status` | follow the cut's Actions runs until they finish |
 | `carbon seal verify ...` | (offline) | digests, trailers, seals and signatures, no network |
 | `carbon call <tool> '<json>'` | any | any tool the server offers |
 | `carbon exec -- <command> [args...]` | | run a command with the token, server and workspace in its environment; its exit code passes through |
@@ -265,6 +267,31 @@ What it does **not** verify yet, and says so in its output:
 
 `carbon archive verify` asks the server to re-render the archive from empty and
 compare it with its caches (`archives.verify`); it exits `3` on a conflict.
+
+## Shipping a change, start to finish
+
+Publishing is explicit (spec chapter 7): a land does not cut, a cut does not
+render, and a render does not push. Each step below is one command:
+
+```sh
+carbon lane create feat/x
+carbon patch -t repos/app --lane feat/x --intent "feat: ..." --upsert src/a.rs=@src/a.rs
+carbon materialize -t repos/app --lane feat/x /tmp/app && (cd /tmp/app && make test)
+carbon lane land feat/x --intent "feat: ..."
+carbon cut release-42
+carbon archive publish --cut release-42 --wait repos/app repos/site
+```
+
+`archive publish` renders the cut for each tree (main moves fast-forward and
+the tree gets the tag `nn/<cut>`), queues each push, and with `--wait` follows
+every tree's GitHub Actions runs until they finish. It prints each run's
+change of state as it happens, then one table per tree, and exits 1 if any
+run failed (with the run's URL), if a cut shows no runs within
+`--no-runs-grace` (default 3m), or if `--timeout` (default 30m) passes.
+`--interval` sets how often it reads (default 5s). `archive push --wait` does
+the same for a push already rendered. `archive deploy-status [--cut c] [--wait]`
+only reads, and without `--cut` it picks the newest cut rendered for the tree.
+With `--json`, the watch prints `{"deploys": [...], "success": bool}`.
 
 ## Building on a lane in CI
 
