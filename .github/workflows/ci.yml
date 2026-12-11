@@ -7,7 +7,9 @@ name: ci
 on:
   push:
     branches: [main]
-    tags: ["nn/**"]
+    # No tag trigger: archives.render --cut tags the very commit main points
+    # to, so a tag run would repeat the main run on the same SHA. Releases
+    # (nn/v*) have their own workflow.
 
 permissions:
   contents: read
