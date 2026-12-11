@@ -65,9 +65,6 @@ The crate is `carbon-scm-cli`; the command is `carbon`. Binaries are on
 carbon has its own semantic version, separate from the Carbon MCP API version
 it speaks; `carbon --version` prints both (ADR-0004).
 
-No release is published yet. Until the first, `1.0.0`, build from the mirror
-with `cargo install --locked --git https://github.com/100monkeys-ai/carbon-cli`.
-
 ## Licence
 
 Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).

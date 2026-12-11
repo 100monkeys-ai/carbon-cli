@@ -1,6 +1,6 @@
 {
-  "api_version": null,
-  "catalog_sha256": "e6aaeee00eddffffe013400e030d600446062694565d1e8c18025689a5b062a6",
+  "api_version": "1.0.0",
+  "catalog_sha256": "e37b1d236e34c458d6c34e28729e37d60437f12d894b772ddd7bd62511d43054",
   "format": "carbon-mcp-catalog/1",
   "prompts": [
     {
@@ -96,7 +96,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "61e6a997c45ecbeda3c339d171ede20506db0e65"
+    "version": "1.0.0"
   },
   "tools": [
     {
@@ -4022,6 +4022,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "include_moved": {
+            "description": "Also present each live patch not in conflict under which the trunk moved since it was taken (moved: true), with the same context: the base, the trunk now, each changeset since and, for a tree, trunk_diff. Default false.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -8021,6 +8025,21 @@
             "description": "Predict each operation and write nothing: no blob, no revision, no lane patch. Default false.",
             "type": "boolean"
           },
+          "expected_entries": {
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": "Stale-copy guard: entry path to the SHA-256 (64 hex) of the bytes you read, or null for 'absent when I read', at most 10,000 paths. Each is compared with the view this call writes to (the lane's composed view with `lane`, else the trunk); any difference refuses the whole call, code conflict, fields `expected_entries.<path>: stale` and `trunk_revision_id`. carbon patch sends these from a materialized copy.",
+            "propertyNames": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
           "expected_revision_id": {
             "anyOf": [
               {
@@ -8669,6 +8688,21 @@
             "maxItems": 50000,
             "type": "array"
           },
+          "expected_entries": {
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": "Stale-copy guard: entry path to the SHA-256 (64 hex) of the bytes you read, or null for 'absent when I read', at most 10,000 paths. Each is compared with the view this call writes to (the lane's composed view with `lane`, else the trunk); any difference refuses the whole call, code conflict, fields `expected_entries.<path>: stale` and `trunk_revision_id`. carbon patch sends these from a materialized copy.",
+            "propertyNames": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
           "expected_revision_id": {
             "anyOf": [
               {
@@ -8880,7 +8914,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Read workspace settings. An admin reads them all; an editor reads only `trunkProtected` and `trunkProtectedEntities`: on a protected trunk, tree and library-entry writes and changesets.apply without `lane` are refused and the trunk lands by lanes.land only, and with trunkProtectedEntities page and atom writes are too. The admin sets both in the workspace settings.",
+      "description": "Read workspace settings. An admin reads all; an editor reads `trunkProtected` (tree and library writes and changesets.apply land by lanes.land only), `trunkProtectedEntities` (pages and atoms too) and `requireExpectedEntries` (trees.put and trees.apply_patch name every whole entry they replace, remove or move in expected_entries). The admin sets them in the workspace settings.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

@@ -3,11 +3,6 @@ title: Install
 description: Install carbon from crates.io with cargo, or download a binary from GitHub Releases with SHA-256 checksums; carbon's own version is separate from the Carbon MCP API version it speaks.
 ---
 
-> **No release is published yet.** The first, `1.0.0`, is cut when Carbon Forge
-> advertises Carbon MCP API 1.0.0 (ADR-0004), and it publishes the crate and the
-> binaries below. Until then, build from the mirror:
-> `cargo install --locked --git https://github.com/100monkeys-ai/carbon-cli`.
-
 ## From crates.io
 
 With Rust 1.85 or later:
@@ -31,6 +26,14 @@ curl -LO https://github.com/100monkeys-ai/carbon-cli/releases/download/nn/v1.0.0
 curl -LO https://github.com/100monkeys-ai/carbon-cli/releases/download/nn/v1.0.0/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
 tar xzf carbon-1.0.0-x86_64-unknown-linux-musl.tar.gz && install carbon ~/.local/bin/
+```
+
+## From source
+
+The latest commit on the GitHub mirror, with Rust 1.85 or later:
+
+```sh
+cargo install --locked --git https://github.com/100monkeys-ai/carbon-cli
 ```
 
 ## From the record
