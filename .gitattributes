@@ -1,0 +1,5 @@
+# Byte-exact files: tests compare them with what the binary prints or hashes,
+# so no checkout may convert their line endings (Windows runners default to
+# CRLF).
+api/** -text
+docs/** -text
