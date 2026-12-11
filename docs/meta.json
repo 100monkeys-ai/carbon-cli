@@ -1,0 +1,14 @@
+{
+  "title": "CLI",
+  "pages": [
+    "index",
+    "install",
+    "authentication",
+    "working-with-the-record",
+    "shipping",
+    "verification",
+    "ci",
+    "api-catalog",
+    "reference"
+  ]
+}

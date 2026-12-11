@@ -775,3 +775,69 @@ async fn deploy_status_finds_the_newest_rendered_cut_and_gives_up_without_runs()
     assert_eq!(v["deploys"][0]["cut"], "v2");
     assert_eq!(v["deploys"][0]["outcome"], "no_runs");
 }
+
+#[tokio::test]
+async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
+    let mock = Mock::builder()
+        .tools(&["trees.get", "blobs.get", "archives.push", "lanes.land"])
+        .server_version(Some(env!("CARGO_PKG_VERSION")))
+        .start(|_, _| echo())
+        .await;
+    let dir = std::env::temp_dir().join(format!("carbon-api-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("catalog.json");
+    let f = file.to_str().unwrap();
+
+    let printed = carbon(&mock.url, &["api", "catalog"], &[]).await;
+    assert_eq!(printed.code, 0, "{}", printed.stderr);
+    let v: Value = serde_json::from_str(&printed.stdout).unwrap();
+    let names: Vec<&str> = v["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["archives.push", "blobs.get", "lanes.land", "trees.get"]
+    );
+    assert_eq!(v["api_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["format"], "carbon-mcp-catalog/1");
+    assert!(printed.stdout.starts_with("{\n  \"api_version\""));
+
+    let wrote = carbon(&mock.url, &["api", "catalog", "-o", f], &[]).await;
+    assert_eq!(wrote.code, 0, "{}", wrote.stderr);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), printed.stdout);
+    assert!(wrote.stdout.contains("tools: 4"));
+
+    let ok = carbon(&mock.url, &["api", "verify", f], &[]).await;
+    assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
+    let same = carbon(&mock.url, &["api", "diff", f], &[]).await;
+    assert_eq!(same.code, 0, "{}", same.stdout);
+    assert!(same.stdout.starts_with("same surface: "));
+
+    // Drop a tool from the file: the hash no longer holds, and the server has one more.
+    let mut edited = v.clone();
+    edited["tools"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|t| t["name"] != "lanes.land");
+    std::fs::write(&file, serde_json::to_string_pretty(&edited).unwrap() + "\n").unwrap();
+    let bad = carbon(&mock.url, &["api", "verify", f, "--json"], &[]).await;
+    assert_eq!(bad.code, 3);
+    let r: Value = serde_json::from_str(&bad.stdout).unwrap();
+    assert_eq!(r["valid"], false);
+    assert!(
+        r["failures"][0]
+            .as_str()
+            .unwrap()
+            .contains("catalog_sha256")
+    );
+    let differs = carbon(&mock.url, &["api", "diff", f], &[]).await;
+    assert_eq!(differs.code, 3);
+    assert!(
+        differs.stdout.contains("+ lanes.land"),
+        "{}",
+        differs.stdout
+    );
+}

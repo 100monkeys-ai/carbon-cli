@@ -7,6 +7,7 @@
 //! disk is ever read back as a source of changes: there is no working copy.
 
 pub mod auth;
+pub mod catalog;
 pub mod cli;
 pub mod config;
 pub mod deploy;
@@ -15,6 +16,7 @@ pub mod materialize;
 pub mod mcp;
 pub mod output;
 pub mod patch;
+pub mod reference;
 pub mod seal;
 pub mod session;
 pub mod verify;

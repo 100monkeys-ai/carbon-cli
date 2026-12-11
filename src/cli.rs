@@ -12,6 +12,7 @@ use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand}
 use serde_json::{Map, Value, json};
 
 use crate::auth::{self, TokenSource};
+use crate::catalog;
 use crate::config::{self, Config};
 use crate::deploy::{self, Phase};
 use crate::materialize::{self, MaterializeError, Selector};
@@ -36,7 +37,7 @@ pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_VERIFY: u8 = 3;
 
 const ABOUT: &str = "The Carbon SCM command-line client. The commit is a call; the record is the store; Git is a phenotype.";
-const LONG_ABOUT: &str = "The Carbon SCM command-line client.\n\nEvery command is one call, or a short fixed sequence of calls, against a Carbon SCM server (a self-hosted core or Carbon Forge). There is no clone, checkout, status, commit, pull or push of a local tree: reads go to the record, writes are explicit operations with an intent on a lane, and `materialize` writes a verified, disposable build input that no command ever reads back.";
+const LONG_ABOUT: &str = "The Carbon SCM command-line client.\n\nEvery command is one call, or a short fixed sequence of calls, against a Carbon SCM server (Carbon Forge, or any server that implements the specification). There is no clone, checkout, status, commit, pull or push of a local tree: reads go to the record, writes are explicit operations with an intent on a lane, and `materialize` writes a verified, disposable build input that no command ever reads back.";
 
 #[derive(Debug, Parser)]
 #[command(name = "carbon", version = VERSION_LINE, about = ABOUT, long_about = LONG_ABOUT, propagate_version = true)]
@@ -101,6 +102,12 @@ pub enum Command {
     Ground,
     /// List the tools the server offers (tools/list).
     Tools,
+    /// The Carbon MCP API catalog as canonical JSON: capture it, check a file
+    /// offline, or compare a file with the server (ADR-0004 D6).
+    Api {
+        #[command(subcommand)]
+        cmd: ApiCmd,
+    },
     /// Read a code tree.
     Tree {
         #[command(subcommand)]
@@ -138,6 +145,35 @@ pub enum Command {
     /// environment (CARBON_TOKEN, CARBON_SERVER, CARBON_WORKSPACE,
     /// CARBON_INSTANCE). The token reaches only the child; carbon never prints it.
     Exec(ExecArgs),
+    /// Print this command-line reference as Markdown (docs/reference.md).
+    #[command(hide = true)]
+    Reference,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ApiCmd {
+    /// Capture the server's catalog (initialize, tools/list, resources/list,
+    /// resources/templates/list, prompts/list) as canonical JSON with its
+    /// catalog_sha256. tools/list answers what the token may see: capture with
+    /// a token that holds every tool.
+    Catalog {
+        /// Write the catalog to this file instead of stdout.
+        #[arg(long, short = 'o', value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Check a catalog file offline: its format, its canonical form, its
+    /// catalog_sha256, and that its api_version is this carbon's. Exit 3 when
+    /// any check fails.
+    Verify {
+        /// The catalog file.
+        file: PathBuf,
+    },
+    /// Compare a catalog file with the server's catalog now: tools added,
+    /// removed or changed. Exit 3 when they differ.
+    Diff {
+        /// The catalog file.
+        file: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -177,9 +213,17 @@ pub enum ConfigCmd {
     /// Print the config file's path.
     Path,
     /// Set server, workspace or instance.
-    Set { key: String, value: String },
+    Set {
+        /// server, workspace or instance.
+        key: String,
+        /// The value; for server, a URL or a bare host.
+        value: String,
+    },
     /// Clear server, workspace or instance.
-    Unset { key: String },
+    Unset {
+        /// server, workspace or instance.
+        key: String,
+    },
 }
 
 /// Which state of a tree: the trunk by default.
@@ -219,8 +263,10 @@ pub struct TreeGetArgs {
     /// Only entries under this prefix.
     #[arg(long)]
     pub prefix: Option<String>,
+    /// At most this many entries in one answer.
     #[arg(long)]
     pub limit: Option<u32>,
+    /// Start at this entry (from a previous answer's next_offset).
     #[arg(long)]
     pub offset: Option<u64>,
     /// Follow next_offset and answer every entry.
@@ -244,8 +290,10 @@ pub struct TreeGrepArgs {
     /// Lines of context, 0 to 5.
     #[arg(long, short = 'C')]
     pub context: Option<u8>,
+    /// Match case exactly (literal and regex).
     #[arg(long)]
     pub case_sensitive: bool,
+    /// At most this many matches in one answer.
     #[arg(long)]
     pub limit: Option<u32>,
     /// Continue a previous scan.
@@ -286,6 +334,7 @@ pub struct MaterializeArgs {
 pub enum BlobCmd {
     /// A blob's bytes, verified against its SHA-256 (blobs.get).
     Get {
+        /// The blob's SHA-256 (64 hex characters).
         sha256: String,
         /// Write to this file instead of stdout.
         #[arg(long, short = 'o')]
@@ -352,6 +401,7 @@ pub enum LaneCmd {
     },
     /// Open a lane (lanes.create).
     Create {
+        /// The new lane's label, e.g. feat/x (lowercase, slash-separated segments).
         label: String,
         /// The one user whose writes and landing the lane takes.
         #[arg(long)]
@@ -359,6 +409,7 @@ pub enum LaneCmd {
     },
     /// A lane's status, patches and conflicts (lanes.get).
     Get {
+        /// The lane's label (or --id).
         #[arg(required_unless_present = "id")]
         label: Option<String>,
         /// The lane's id instead of its label.
@@ -370,39 +421,53 @@ pub enum LaneCmd {
     },
     /// What a lane changes against the trunk (lanes.diff).
     Diff {
+        /// The lane's label.
         label: String,
+        /// At most this many changes in one answer.
         #[arg(long)]
         limit: Option<u32>,
+        /// Start at this change (from a previous answer's next_offset).
         #[arg(long)]
         offset: Option<u64>,
     },
     /// A lane's conflicts, each whole (lanes.conflicts).
     Conflicts {
+        /// The lane's label.
         label: String,
+        /// At most this many conflicts in one answer.
         #[arg(long)]
         limit: Option<u32>,
+        /// Start at this conflict (from a previous answer's next_offset).
         #[arg(long)]
         offset: Option<u64>,
     },
     /// Approve a lane as yourself (lanes.approve).
     Approve {
+        /// The lane's label.
         label: String,
+        /// Why you approve: kept with the approval.
         #[arg(long)]
         note: Option<String>,
     },
     /// Replay a lane onto the trunk as one changeset (lanes.land).
     Land {
+        /// The lane's label.
         label: String,
+        /// What the change is for: the landed changeset's message.
         #[arg(long)]
         intent: String,
+        /// Check that the lane would land; land nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Retry key: a repeat with the same arguments answers the first result.
         #[arg(long)]
         idempotency_key: Option<String>,
     },
     /// Abandon a lane (lanes.abandon).
     Abandon {
+        /// The lane's label.
         label: String,
+        /// Why the lane is abandoned: kept on the lane.
         #[arg(long)]
         reason: String,
     },
@@ -427,17 +492,22 @@ pub enum CutCmd {
         /// Where they start, exclusive; default the workspace's first changeset.
         #[arg(long)]
         from: Option<String>,
+        /// Only changesets touching paths these globs match (repeatable).
         #[arg(long = "glob", value_name = "GLOB")]
         globs: Vec<String>,
+        /// At most this many notes in one answer.
         #[arg(long)]
         limit: Option<u32>,
+        /// Start at this note (from a previous answer's next_offset).
         #[arg(long)]
         offset: Option<u64>,
     },
     /// The workspace's cuts, newest first (cuts.list).
     List {
+        /// At most this many cuts in one answer.
         #[arg(long)]
         limit: Option<u32>,
+        /// Start at this cut (from a previous answer's next_offset).
         #[arg(long)]
         offset: Option<u64>,
     },
@@ -447,8 +517,10 @@ pub enum CutCmd {
 pub enum ArchiveCmd {
     /// Render a revision or cut into the git archive (archives.render).
     Render {
+        /// Render the revision this cut holds, and tag it nn/<cut>.
         #[arg(long, conflicts_with = "revision")]
         cut: Option<String>,
+        /// Render this revision of the tree.
         #[arg(long)]
         revision: Option<u64>,
     },
@@ -481,8 +553,10 @@ pub enum ArchiveCmd {
     },
     /// Re-render from empty and compare with the caches (archives.verify).
     Verify {
+        /// Verify the archive as of this cut.
         #[arg(long, conflicts_with = "revision")]
         cut: Option<String>,
+        /// Verify the archive as of this revision.
         #[arg(long)]
         revision: Option<u64>,
     },
@@ -745,6 +819,11 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Tools => tools_cmd(&ctx).await,
+        Command::Api { cmd } => api_cmd(&ctx, cmd).await,
+        Command::Reference => {
+            print!("{}", crate::reference::markdown(&Cli::command()));
+            ok()
+        }
         Command::Tree { cmd } => match cmd {
             TreeCmd::Get(a) => tree_get(&ctx, a).await,
             TreeCmd::Grep(a) => tree_grep(&ctx, a).await,
@@ -987,6 +1066,108 @@ async fn tools_cmd(ctx: &Ctx) -> Result<ExitCode> {
             .join("\n")
     });
     ok()
+}
+
+// ------------------------------------------------------------------ api
+
+async fn api_cmd(ctx: &Ctx, cmd: ApiCmd) -> Result<ExitCode> {
+    match cmd {
+        ApiCmd::Catalog { out } => {
+            let client = ctx.client().await?;
+            let cat = catalog::build(&client.capture_catalog().await?);
+            let text = catalog::pretty(&cat);
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, &text)
+                        .with_context(|| format!("cannot write {}", path.display()))?;
+                    let summary = json!({
+                        "file": path.display().to_string(),
+                        "api_version": cat["api_version"],
+                        "server_version": cat["server"]["version"],
+                        "protocol_version": cat["protocol_version"],
+                        "tools": cat["tools"].as_array().map_or(0, Vec::len),
+                        "catalog_sha256": cat["catalog_sha256"],
+                    });
+                    emit(ctx.json, &summary, output::summary);
+                }
+                None => print!("{text}"),
+            }
+            ok()
+        }
+        ApiCmd::Verify { file } => {
+            let bytes = std::fs::read_to_string(&file)
+                .with_context(|| format!("cannot read {}", file.display()))?;
+            let r = catalog::check(&bytes, env!("CARGO_PKG_VERSION"));
+            let v = json!({"file": file.display().to_string(), "valid": r.failures.is_empty(), "failures": r.failures, "notes": r.notes});
+            emit(ctx.json, &v, |_| {
+                let mut s = String::new();
+                for f in &r.failures {
+                    s.push_str(&format!("FAIL {f}\n"));
+                }
+                for n in &r.notes {
+                    s.push_str(&format!("note {n}\n"));
+                }
+                if r.failures.is_empty() {
+                    s.push_str(&format!(
+                        "ok   {} is a canonical {}\n",
+                        file.display(),
+                        catalog::FORMAT
+                    ));
+                }
+                s
+            });
+            Ok(if r.failures.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EXIT_VERIFY)
+            })
+        }
+        ApiCmd::Diff { file } => {
+            let bytes = std::fs::read_to_string(&file)
+                .with_context(|| format!("cannot read {}", file.display()))?;
+            let old: Value = serde_json::from_str(&bytes)
+                .with_context(|| format!("{} is not JSON", file.display()))?;
+            let client = ctx.client().await?;
+            let now = catalog::build(&client.capture_catalog().await?);
+            let d = catalog::diff(&old, &now);
+            let v = json!({
+                "file": file.display().to_string(),
+                "same": d.is_empty(),
+                "file_sha256": old["catalog_sha256"],
+                "server_sha256": now["catalog_sha256"],
+                "file_api_version": old["api_version"],
+                "server_api_version": now["api_version"],
+                "added": d.added, "removed": d.removed, "changed": d.changed, "other": d.other,
+            });
+            emit(ctx.json, &v, |_| {
+                if d.is_empty() {
+                    return format!("same surface: {}", field(&now, "catalog_sha256"));
+                }
+                let mut s = format!(
+                    "{} {} -> server {}\n",
+                    file.display(),
+                    field(&old, "catalog_sha256"),
+                    field(&now, "catalog_sha256")
+                );
+                for (mark, list) in [
+                    ("+", &d.added),
+                    ("-", &d.removed),
+                    ("~", &d.changed),
+                    ("~", &d.other),
+                ] {
+                    for n in list {
+                        s.push_str(&format!("{mark} {n}\n"));
+                    }
+                }
+                s
+            });
+            Ok(if d.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EXIT_VERIFY)
+            })
+        }
+    }
 }
 
 // ------------------------------------------------------------------ trees

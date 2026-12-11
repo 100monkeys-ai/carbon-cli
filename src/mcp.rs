@@ -365,6 +365,66 @@ impl McpClient {
         Ok(tools.as_slice())
     }
 
+    /// Every item a paginated list method answers (`tools/list`,
+    /// `resources/list`, `resources/templates/list`, `prompts/list`),
+    /// following `nextCursor`, exactly as the server sent each item.
+    pub async fn list_all(&self, method: &str, key: &str) -> Result<Vec<Value>, McpError> {
+        self.initialize().await?;
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..1000 {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let result = self.request(method, params).await?;
+            let list = result
+                .get(key)
+                .and_then(Value::as_array)
+                .ok_or_else(|| McpError::Protocol(format!("{method} answered no `{key}` array")))?;
+            out.extend(list.iter().cloned());
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                return Ok(out);
+            }
+        }
+        Err(McpError::Protocol(format!("{method} did not stop paging")))
+    }
+
+    /// The server's whole catalog (ADR-0004 D6): `initialize`, then every
+    /// tool, and the resources, resource templates and prompts its
+    /// capabilities announce.
+    pub async fn capture_catalog(&self) -> Result<crate::catalog::Captured, McpError> {
+        let init = self.initialize().await?.clone();
+        let caps = init.get("capabilities").cloned().unwrap_or(Value::Null);
+        let tools = self.list_all("tools/list", "tools").await?;
+        let (resources, resource_templates) = if caps.get("resources").is_some() {
+            (
+                self.list_all("resources/list", "resources").await?,
+                self.list_all("resources/templates/list", "resourceTemplates")
+                    .await?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let prompts = if caps.get("prompts").is_some() {
+            self.list_all("prompts/list", "prompts").await?
+        } else {
+            Vec::new()
+        };
+        Ok(crate::catalog::Captured {
+            init,
+            tools,
+            resources,
+            resource_templates,
+            prompts,
+        })
+    }
+
     /// The name the server lists for a tool: the dotted name itself, or its
     /// underscored form (`trees.get` / `trees_get`), whichever the server offers.
     pub async fn resolve_tool(&self, name: &str) -> Result<String, McpError> {
