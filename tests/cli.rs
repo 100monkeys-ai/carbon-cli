@@ -383,10 +383,9 @@ async fn version_against_a_server() {
     assert_eq!(v["carbon"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["server"]["mcp_api"], "1.999.0");
     assert_eq!(v["server"]["compat"]["status"], "server_newer");
-    assert!(
-        r.stderr
-            .contains("Upgrade from https://github.com/100monkeys-ai/carbon-cli/releases")
-    );
+    assert!(r.stderr.contains(
+        "Upgrade with `cargo install --locked carbon-scm-cli` or from https://github.com/100monkeys-ai/carbon-cli/releases"
+    ));
 }
 
 #[tokio::test]

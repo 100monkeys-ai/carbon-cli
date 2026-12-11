@@ -90,8 +90,11 @@ mod notices {
 /// The Carbon MCP API version this binary is the client for. The CLI's version
 /// moves in lockstep with it: carbon X.Y.Z is the client for Carbon MCP API X.Y.Z.
 pub const MCP_API_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Where releases of this client are published.
+/// Where releases of this client are published: binaries on GitHub Releases,
+/// the crate on crates.io.
 pub const RELEASES_URL: &str = "https://github.com/100monkeys-ai/carbon-cli/releases";
+/// How to install a release from crates.io.
+pub const CARGO_INSTALL: &str = concat!("cargo install --locked ", env!("CARGO_PKG_NAME"));
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
@@ -121,7 +124,8 @@ pub enum McpError {
     )]
     UnknownTool(String),
     #[error(
-        "the server speaks Carbon MCP API {server}, a different major version from this carbon ({client}); install a matching carbon from {releases}, or pass --ignore-version",
+        "the server speaks Carbon MCP API {server}, a different major version from this carbon ({client}); install a matching carbon with `{install}` or from {releases}, or pass --ignore-version",
+        install = CARGO_INSTALL,
         releases = RELEASES_URL
     )]
     Incompatible { server: String, client: String },
@@ -209,7 +213,7 @@ pub fn compat_warning(verdict: &Compat, client: &str) -> Option<String> {
     match verdict {
         Compat::Equal { .. } | Compat::MajorMismatch { .. } => None,
         Compat::ServerNewer { server } => Some(format!(
-            "warning: the server speaks Carbon MCP API {server}; this carbon is {client}. Upgrade from {RELEASES_URL}"
+            "warning: the server speaks Carbon MCP API {server}; this carbon is {client}. Upgrade with `{CARGO_INSTALL}` or from {RELEASES_URL}"
         )),
         Compat::ServerOlder { server } => Some(format!(
             "warning: the server speaks Carbon MCP API {server}, older than this carbon ({client}); typed commands still check the server's tools/list"
@@ -982,6 +986,7 @@ mod tests {
         .unwrap();
         assert!(w.contains("Carbon MCP API 1.1.0"));
         assert!(w.contains(RELEASES_URL));
+        assert!(w.contains("cargo install --locked carbon-scm-cli"));
         assert!(
             compat_warning(
                 &Compat::Equal {

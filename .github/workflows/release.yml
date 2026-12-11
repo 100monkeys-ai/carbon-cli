@@ -2,8 +2,11 @@ name: release
 
 # A release is a Carbon cut named vX.Y.Z (ADR-0003 D5). The cut pushes the tag
 # nn/vX.Y.Z to this mirror; this workflow builds the binaries of ADR-0002 D6,
-# and publishes them with SHA-256 checksums as a GitHub Release named after the
-# cut, with the cut's notes (the annotated tag's message) as its notes.
+# publishes the crate carbon-scm-cli X.Y.Z to crates.io unless crates.io already
+# has that version, and publishes the binaries with SHA-256 checksums as a
+# GitHub Release named after the cut, with the cut's notes (the annotated tag's
+# message) as its notes. The crates.io token is the organization secret
+# CRATES_TOKEN.
 # carbon X.Y.Z is the client for Carbon MCP API X.Y.Z: the tag's version must
 # be the version in Cargo.toml.
 
@@ -94,6 +97,39 @@ jobs:
           name: bin-universal-apple-darwin
           path: carbon
           if-no-files-found: error
+
+  crates:
+    name: publish carbon-scm-cli to crates.io
+    # After every target built: a crates.io version can be yanked, never replaced.
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Is this version already on crates.io?
+        id: crates
+        run: |
+          set -euo pipefail
+          v="${{ needs.version.outputs.version }}"
+          name="$(sed -n 's/^name = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -A 'carbon-cli release workflow (https://github.com/100monkeys-ai/carbon-cli)' \
+            "https://crates.io/api/v1/crates/$name/$v")"
+          case "$code" in
+            200)
+              echo "::notice::$name $v is already on crates.io; nothing to publish"
+              echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+            404)
+              echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::crates.io answered HTTP $code for $name $v"
+              exit 1 ;;
+          esac
+      - name: Publish
+        if: steps.crates.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
+        run: cargo publish --locked
 
   publish:
     name: publish the GitHub Release

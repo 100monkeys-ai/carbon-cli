@@ -56,3 +56,16 @@ jobs:
             exit 1
           fi
           "$RUNNER_TEMP/target/release/carbon" seal verify . --commit "$RUNNER_TEMP/commit"
+
+  package:
+    name: package the crate (cargo publish --dry-run)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the crate exactly as crates.io would receive it
+        run: |
+          set -euo pipefail
+          cargo package --locked --list
+          cargo publish --locked --dry-run

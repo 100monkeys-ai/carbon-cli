@@ -1,5 +1,5 @@
 [package]
-name = "carbon-cli"
+name = "carbon-scm-cli"
 version = "1.0.0"
 edition = "2024"
 rust-version = "1.85"
@@ -10,6 +10,10 @@ homepage = "https://carbon-scm.com"
 readme = "README.md"
 keywords = ["scm", "carbon", "mcp", "cli", "version-control"]
 categories = ["command-line-utilities", "development-tools"]
+# Published to crates.io as carbon-scm-cli; the binary it installs is `carbon`.
+# The package is the source, the API catalog and the licence: the guide, the
+# tests and the workflows stay in the tree.
+include = ["/src/**", "/api/catalog.json", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/NOTICE"]
 
 [[bin]]
 name = "carbon"

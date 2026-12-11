@@ -51,18 +51,23 @@ built from [`docs/`](docs/) in this tree:
 
 ## Quick start
 
-No binary release is published yet; build with Rust 1.85 or later:
+With Rust 1.85 or later:
 
 ```sh
-cargo install --locked --git https://github.com/100monkeys-ai/carbon-cli
+cargo install --locked carbon-scm-cli
 carbon auth login
 carbon config set server <instance>.carbonforge.dev
 carbon config set workspace <workspace-uuid>
 carbon tree get -t repos/app
 ```
 
-Releases come from GitHub Releases, in lockstep with the Carbon MCP API:
-carbon `X.Y.Z` is the client for Carbon MCP API `X.Y.Z` (ADR-0004).
+The crate is `carbon-scm-cli`; the command is `carbon`. Binaries are on
+[GitHub Releases](https://github.com/100monkeys-ai/carbon-cli/releases).
+Versions move in lockstep with the Carbon MCP API: carbon `X.Y.Z` is the
+client for Carbon MCP API `X.Y.Z` (ADR-0004).
+
+No release is published yet. Until the first, `1.0.0`, build from the mirror
+with `cargo install --locked --git https://github.com/100monkeys-ai/carbon-cli`.
 
 ## Licence
 
