@@ -9,6 +9,7 @@
     "verification",
     "ci",
     "api-catalog",
+    "extensions",
     "reference"
   ]
 }

@@ -66,6 +66,7 @@ carbon lane land fix/typo --intent "fix: a typo"
 | `carbon seal verify ...` | (offline) | digests, trailers, seals and signatures, no network |
 | `carbon call <tool> '<json>'` | any | any tool the server offers |
 | `carbon exec -- <command> [args...]` | | run a command with the token, server and workspace in its environment; its exit code passes through |
+| `carbon <name> [args...]` | | run the [extension](extensions.md) `carbon-<name>` found on `PATH`, with the environment of `carbon exec` |
 
 
 Typed commands check the server's `tools/list` before calling: the server's
@@ -93,10 +94,12 @@ generated from the CLI's own parser.
   and seals with no network.
 - [CI and automation](ci.md): narrow tokens, lane checks, `carbon exec`.
 - [The API catalog](api-catalog.md): the Carbon MCP API as canonical JSON.
+- [Extensions](extensions.md): `carbon <name>` runs `carbon-<name>` from `PATH`.
 - [Command reference](reference.md).
 
 ## Decisions behind it
 
 ADR-0002 (*The Open-Source Carbon SCM CLI*), ADR-0003 (*The CLI's Code Tree,
-GitHub Archive and Releases*) and ADR-0004 (*Carbon MCP API Semantic
-Versioning*) in the `carbon-scm` workspace.
+GitHub Archive and Releases*), ADR-0004 (*Carbon MCP API Semantic
+Versioning*) and ADR-0009 (*The Carbon MCP API Is the SCM Tools; Vendor Tools
+Are Extensions*) in the `carbon-scm` workspace.

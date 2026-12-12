@@ -21,8 +21,9 @@ carbon lane approve cli/initial --note "ci: fmt, clippy, test on <manifest_sha25
 
 ## Handing the token to another program
 
-`carbon exec` runs a command with `CARBON_TOKEN`, `CARBON_SERVER`,
-`CARBON_WORKSPACE` and `CARBON_INSTANCE` in its environment, from the same
+`carbon exec` runs a command with `CARBON_TOKEN`, `CARBON_SERVER`, and
+`CARBON_WORKSPACE`, `CARBON_INSTANCE` and `CARBON_TREE` when set, in its
+environment, from the same
 sources `carbon` itself uses (the keychain locally, `CARBON_TOKEN` in CI). The
 child's exit code passes through.
 

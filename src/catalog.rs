@@ -1,12 +1,18 @@
-//! The Carbon MCP API catalog as canonical JSON (ADR-0004 D6).
+//! The Carbon MCP API catalog as canonical JSON (ADR-0004 D6, ADR-0009).
 //!
-//! A catalog is what a server serves at its MCP endpoint: the `initialize`
-//! answer's protocol version and `serverInfo`, every tool `tools/list` names
-//! with its schemas, the resources and resource templates, and the prompts.
-//! `carbon api catalog` captures it; this module gives it one canonical
-//! form, so that two captures of the same catalog are the same bytes and
-//! the same `catalog_sha256`:
+//! The Carbon MCP API is exactly the SCM tools: the 58 tools the role table
+//! of specification chapter 8.2 names (R8.3a), with no resource and no
+//! prompt (ADR-0009 D1). A server marks each of them in `tools/list` with
+//! `_meta["carbon-scm.com/api"]` set to the API version it serves, and marks
+//! no other tool so (D2). A catalog is the `initialize` answer's protocol
+//! version and `serverInfo`, and every tool `tools/list` marks, with its
+//! schemas; a server's other tools, resources and prompts are its own and
+//! are not in it. `carbon api catalog` captures it; this module gives it one
+//! canonical form, so that two captures of the same catalog are the same
+//! bytes and the same `catalog_sha256`:
 //!
+//! - each tool is kept without the marker, which names the version and so is
+//!   not in the hash; `_meta` goes too when nothing else is left in it;
 //! - every object's keys are sorted (by UTF-8 bytes), at every depth;
 //! - `tools` and `prompts` are sorted by `name`, resources by `uri`, and
 //!   resource templates by `uriTemplate`;
@@ -20,7 +26,7 @@
 //!
 //! A catalog says nothing about time or about who captured it, so the same
 //! surface always gives the same file. `tools/list` answers what the
-//! calling token may see: capture with a token that holds every tool.
+//! calling token may see: capture with a token that holds every SCM tool.
 
 use std::collections::BTreeMap;
 
@@ -31,6 +37,103 @@ use crate::mcp::parse_semver;
 
 /// The catalog format this crate writes and reads.
 pub const FORMAT: &str = "carbon-mcp-catalog/1";
+
+/// The `_meta` key that marks a Carbon MCP API tool in `tools/list` (ADR-0009 D2).
+pub const API_META_KEY: &str = "carbon-scm.com/api";
+
+/// The SCM tools: the Carbon MCP API this carbon speaks, by the rows of
+/// specification chapter 8.2's role table (R8.3a). `api/catalog.json` holds
+/// exactly these (ADR-0009 D4).
+pub const SCM_TOOLS: [&str; 58] = [
+    // viewer: every read, and lanes.approve
+    "trees.get",
+    "trees.materialize",
+    "trees.diff",
+    "trees.semantic_diff",
+    "trees.grep",
+    "trees.blame",
+    "blobs.get",
+    "library.read_path",
+    "library.list",
+    "library.revisions",
+    "changesets.get",
+    "changesets.list",
+    "changesets.export",
+    "lanes.list",
+    "lanes.get",
+    "lanes.conflicts",
+    "lanes.diff",
+    "lanes.export",
+    "snapshots.get",
+    "snapshots.list",
+    "snapshots.materialize",
+    "cuts.list",
+    "cuts.notes",
+    "archives.verify",
+    "archives.deploy_status",
+    "chain.verify",
+    "lanes.approve",
+    // editor: every write that lands or stores
+    "trees.put",
+    "trees.apply_patch",
+    "lanes.compact",
+    "blobs.put",
+    "blobs.upload_begin",
+    "blobs.upload_part",
+    "blobs.upload_complete",
+    "library.put_at_path",
+    "changesets.apply",
+    "changesets.revert",
+    "lanes.create",
+    "lanes.land",
+    "lanes.merge",
+    "lanes.abandon",
+    "lanes.set_owner",
+    "lanes.resolve",
+    "lanes.drop_patch",
+    "lanes.import_patch",
+    "snapshots.cut",
+    "archives.render",
+    // admin
+    "trees.set_visibility",
+    "trees.blame_truncate",
+    "snapshots.revert",
+    "archives.set_remote",
+    "archives.push",
+    "hooks.create",
+    "hooks.list",
+    "hooks.delete",
+    "hooks.test",
+    // token: no workspace role
+    "tokens.mint_execution",
+    "tokens.revoke_execution",
+];
+
+/// Whether `tools/list` marks this tool as part of the Carbon MCP API.
+pub fn is_marked(tool: &Value) -> bool {
+    tool.pointer("/_meta")
+        .and_then(|m| m.get(API_META_KEY))
+        .is_some_and(|v| !v.is_null())
+}
+
+/// A tool as the API defines it: without the marker, and without `_meta`
+/// when nothing else is left in it.
+pub fn api_tool(tool: &Value) -> Value {
+    let mut t = tool.clone();
+    if let Some(obj) = t.as_object_mut() {
+        let empty = match obj.get_mut("_meta").and_then(Value::as_object_mut) {
+            Some(meta) => {
+                meta.remove(API_META_KEY);
+                meta.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            obj.remove("_meta");
+        }
+    }
+    t
+}
 
 /// A value with every object's keys sorted, at every depth.
 pub fn sort_keys(v: &Value) -> Value {
@@ -158,14 +261,19 @@ pub fn surface_hash(catalog: &Value) -> String {
 pub struct Captured {
     /// The `initialize` result.
     pub init: Value,
+    /// Every tool `tools/list` answered, marked or not.
     pub tools: Vec<Value>,
-    pub resources: Vec<Value>,
-    pub resource_templates: Vec<Value>,
-    pub prompts: Vec<Value>,
 }
 
-/// The canonical catalog of what a server answered.
+/// The canonical catalog of what a server answered: the tools it marks as
+/// the Carbon MCP API, each without the marker, and no resource or prompt.
 pub fn build(c: &Captured) -> Value {
+    let tools: Vec<Value> = c
+        .tools
+        .iter()
+        .filter(|t| is_marked(t))
+        .map(api_tool)
+        .collect();
     let info = c.init.get("serverInfo").cloned().unwrap_or(json!({}));
     let advertised = info.get("version").and_then(Value::as_str);
     let api_version = advertised
@@ -176,12 +284,9 @@ pub fn build(c: &Captured) -> Value {
         "api_version": api_version,
         "protocol_version": c.init.get("protocolVersion").cloned().unwrap_or(Value::Null),
         "server": sort_keys(&info),
-        "tools": sorted_by(&c.tools, "name"),
-        "resources": {
-            "resources": sorted_by(&c.resources, "uri"),
-            "templates": sorted_by(&c.resource_templates, "uriTemplate"),
-        },
-        "prompts": sorted_by(&c.prompts, "name"),
+        "tools": sorted_by(&tools, "name"),
+        "resources": {"resources": [], "templates": []},
+        "prompts": [],
     });
     let hash = surface_hash(&catalog);
     catalog["catalog_sha256"] = json!(hash);
@@ -197,10 +302,64 @@ pub struct Check {
     pub notes: Vec<String>,
 }
 
-/// Check a catalog file's bytes: format, canonical form, hash, and that
-/// its `api_version` is `client`, the Carbon MCP API version this carbon
-/// speaks (ADR-0004 D6). A catalog without an
-/// `api_version` passes with a note: its server advertised none.
+/// How a catalog's surface differs from the Carbon MCP API this carbon
+/// speaks: the SCM tools it lacks or adds, and any resource or prompt
+/// (ADR-0009 D1). Empty when it is exactly the API.
+pub fn api_surface_failures(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let names: std::collections::BTreeSet<&str> = v
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    let missing: Vec<&str> = SCM_TOOLS
+        .iter()
+        .copied()
+        .filter(|n| !names.contains(n))
+        .collect();
+    let extra: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| !SCM_TOOLS.contains(n))
+        .collect();
+    if !missing.is_empty() {
+        out.push(format!(
+            "lacks {} of the {} SCM tools of specification chapter 8.2: {}",
+            missing.len(),
+            SCM_TOOLS.len(),
+            missing.join(", ")
+        ));
+    }
+    if !extra.is_empty() {
+        out.push(format!(
+            "holds {} tool(s) the Carbon MCP API does not define (ADR-0009 D1): {}",
+            extra.len(),
+            extra.join(", ")
+        ));
+    }
+    let nonempty = |p: &str| {
+        v.pointer(p)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    };
+    if nonempty("/resources/resources") || nonempty("/resources/templates") || nonempty("/prompts")
+    {
+        out.push(
+            "holds resources or prompts; the Carbon MCP API defines none (ADR-0009 D1)".into(),
+        );
+    }
+    out
+}
+
+/// Check a catalog file's bytes: format, canonical form, hash, that its
+/// surface is exactly the Carbon MCP API (the 58 SCM tools, ADR-0009 D1),
+/// and that its `api_version` is `client`, the Carbon MCP API version this
+/// carbon speaks (ADR-0004 D6). A catalog without an `api_version` passes
+/// with a note: its server advertised none.
 pub fn check(bytes: &str, client: &str) -> Check {
     let mut out = Check::default();
     let v: Value = match serde_json::from_str(bytes) {
@@ -233,6 +392,7 @@ pub fn check(bytes: &str, client: &str) -> Check {
             "the file is not in canonical form (sorted keys and lists, two-space indent, one final newline); rewrite it with `carbon api catalog -o <file>`".into(),
         );
     }
+    out.failures.extend(api_surface_failures(&v));
     match v.get("api_version").and_then(Value::as_str) {
         Some(a) if a == client => out.notes.push(format!("api_version {a} is the Carbon MCP API this carbon speaks")),
         Some(a) => out.failures.push(format!(
@@ -261,7 +421,7 @@ fn build_from_file(v: &Value) -> Value {
         "api_version": v.get("api_version").cloned().unwrap_or(Value::Null),
         "protocol_version": v.get("protocol_version").cloned().unwrap_or(Value::Null),
         "server": sort_keys(v.get("server").unwrap_or(&json!({}))),
-        "tools": sorted_by(&arr("/tools"), "name"),
+        "tools": sorted_by(&arr("/tools").iter().map(api_tool).collect::<Vec<_>>(), "name"),
         "resources": {
             "resources": sorted_by(&arr("/resources/resources"), "uri"),
             "templates": sorted_by(&arr("/resources/templates"), "uriTemplate"),
@@ -337,20 +497,103 @@ pub fn diff(old: &Value, new: &Value) -> Diff {
 mod tests {
     use super::*;
 
+    /// A server that marks every tool given as the API, and serves one vendor tool unmarked.
     fn captured(version: &str, tools: &[(&str, Value)]) -> Captured {
+        let mut listed: Vec<Value> = tools
+            .iter()
+            .map(|(n, s)| json!({"name": n, "description": format!("{n}."), "inputSchema": s, "_meta": {API_META_KEY: version}}))
+            .collect();
+        listed.push(
+            json!({"name": "vendor.thing", "description": "Not the API.", "inputSchema": {}}),
+        );
         Captured {
             init: json!({"protocolVersion": "2025-11-25", "serverInfo": {"name": "s", "version": version}}),
-            tools: tools
-                .iter()
-                .map(|(n, s)| json!({"name": n, "description": format!("{n}."), "inputSchema": s}))
-                .collect(),
-            resources: vec![],
-            resource_templates: vec![
-                json!({"uriTemplate": "nn://b", "name": "b"}),
-                json!({"name": "a", "uriTemplate": "nn://a"}),
-            ],
-            prompts: vec![],
+            tools: listed,
         }
+    }
+
+    /// The whole API: every SCM tool, with one schema.
+    fn all_scm(version: &str) -> Captured {
+        let tools: Vec<(&str, Value)> = SCM_TOOLS
+            .iter()
+            .map(|n| (*n, json!({"type": "object"})))
+            .collect();
+        captured(version, &tools)
+    }
+
+    #[test]
+    fn scm_tools_are_the_58_of_the_specification_once_each() {
+        let set: std::collections::BTreeSet<&str> = SCM_TOOLS.iter().copied().collect();
+        assert_eq!(set.len(), 58);
+    }
+
+    #[test]
+    fn only_marked_tools_are_captured_and_the_marker_is_not_in_the_hash() {
+        let c = build(&captured("1.0.0", &[("trees.get", json!({}))]));
+        let names: Vec<&str> = c["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["trees.get"]);
+        assert!(c["tools"][0].get("_meta").is_none());
+        assert_eq!(c["resources"], json!({"resources": [], "templates": []}));
+        assert_eq!(c["prompts"], json!([]));
+        // A marker beside other _meta keeps them.
+        let t = api_tool(&json!({"name": "x", "_meta": {API_META_KEY: "1.0.0", "other": 1}}));
+        assert_eq!(t["_meta"], json!({"other": 1}));
+        // The same surface unmarked, read back from a file, hashes the same.
+        let unmarked = json!({"tools": [{"name": "trees.get", "description": "trees.get.", "inputSchema": {}}], "prompts": [], "resources": {"resources": [], "templates": []}});
+        assert_eq!(c["catalog_sha256"], json!(surface_hash(&unmarked)));
+    }
+
+    #[test]
+    fn the_hash_is_carbon_scm_coms_and_carbon_forges_test_vector() {
+        // The fixture of carbon-scm.com's scripts/sync-cli.test.mjs and of
+        // Carbon Forge's surface.version.test.ts: all three compute this hash.
+        let tool = |n: &str| json!({"name": n, "description": format!("{n}. Details: https://vendor.example/docs"), "inputSchema": {"type": "object"}});
+        let mut approve = tool("lanes.approve");
+        approve["_meta"] = json!({"other": 1});
+        let surface = json!({
+            "prompts": [],
+            "resources": {"resources": [], "templates": []},
+            "tools": [tool("archives.push"), tool("blobs.get"), approve, tool("lanes.land"), tool("tokens.mint_execution"), tool("tokens.revoke_execution"), tool("trees.get")],
+        });
+        assert_eq!(
+            surface_hash(&surface),
+            "d9809f8754b0810242a9863d2cff7ae9ebbc2dcf73abf3b0fd39f4ced3932732"
+        );
+    }
+
+    #[test]
+    fn check_refuses_a_catalog_that_is_not_the_api() {
+        let mut c = build(&all_scm("1.0.0"));
+        assert!(check(&pretty(&c), "1.0.0").failures.is_empty());
+        c["tools"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|t| t["name"] != "hooks.test");
+        c["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "pages.read"}));
+        c["prompts"] = json!([{"name": "p"}]);
+        c["catalog_sha256"] = json!(surface_hash(&c));
+        let r = check(&pretty(&sort_keys(&c)), "1.0.0");
+        assert!(
+            r.failures
+                .iter()
+                .any(|f| f.contains("lacks 1 of the 58") && f.contains("hooks.test")),
+            "{r:?}"
+        );
+        assert!(r.failures.iter().any(|f| f.contains("pages.read")), "{r:?}");
+        assert!(
+            r.failures
+                .iter()
+                .any(|f| f.contains("resources or prompts")),
+            "{r:?}"
+        );
     }
 
     #[test]
@@ -377,7 +620,11 @@ mod tests {
         ));
         assert_eq!(pretty(&a), pretty(&b));
         assert_eq!(a["tools"][0]["name"], "blobs.get");
-        assert_eq!(a["resources"]["templates"][0]["name"], "a");
+        assert_eq!(
+            a["tools"].as_array().unwrap().len(),
+            2,
+            "the unmarked vendor tool is not captured"
+        );
         assert!(pretty(&a).ends_with("}\n"));
         assert!(pretty(&a).starts_with("{\n  \"api_version\": \"1.0.0\",\n"));
     }
@@ -398,7 +645,7 @@ mod tests {
 
     #[test]
     fn a_git_sha_is_not_an_api_version() {
-        let c = build(&captured("61e6a997c45ecbeda3c339d171ede20506db0e65", &[]));
+        let c = build(&all_scm("61e6a997c45ecbeda3c339d171ede20506db0e65"));
         assert!(c["api_version"].is_null());
         assert_eq!(
             c["server"]["version"],
@@ -411,7 +658,7 @@ mod tests {
 
     #[test]
     fn check_refuses_another_version_a_wrong_hash_and_a_rewritten_file() {
-        let c = build(&captured("1.1.0", &[("a.b", json!({}))]));
+        let c = build(&all_scm("1.1.0"));
         let text = pretty(&c);
         assert!(check(&text, "1.1.0").failures.is_empty());
         assert!(check(&text, "1.0.0").failures[0].contains("speaks Carbon MCP API 1.0.0"));

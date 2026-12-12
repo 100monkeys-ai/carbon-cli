@@ -38,6 +38,7 @@ struct St {
     seen: Arc<Mutex<Vec<Seen>>>,
     tools: Arc<Vec<String>>,
     schemas: Arc<HashMap<String, Value>>,
+    marked: Arc<Vec<String>>,
     handler: Handler,
     sse: bool,
     server_version: Option<String>,
@@ -54,6 +55,7 @@ pub struct Mock {
 pub struct Builder {
     tools: Vec<String>,
     schemas: HashMap<String, Value>,
+    marked: Vec<String>,
     sse: bool,
     server_version: Option<String>,
 }
@@ -63,6 +65,7 @@ impl Default for Builder {
         Self {
             tools: Vec::new(),
             schemas: HashMap::new(),
+            marked: Vec::new(),
             sse: false,
             server_version: Some(carbon_cli::mcp::MCP_API_VERSION.to_string()),
         }
@@ -78,6 +81,13 @@ impl Builder {
     /// The `inputSchema` `tools/list` answers for one tool.
     pub fn schema(mut self, tool: &str, schema: Value) -> Self {
         self.schemas.insert(tool.to_string(), schema);
+        self
+    }
+
+    /// The tools `tools/list` marks as the Carbon MCP API (ADR-0009 D2),
+    /// with `_meta["carbon-scm.com/api"]` set to the server's version.
+    pub fn marked(mut self, tools: &[&str]) -> Self {
+        self.marked = tools.iter().map(|t| t.to_string()).collect();
         self
     }
 
@@ -105,6 +115,7 @@ impl Builder {
             seen: seen.clone(),
             tools: Arc::new(self.tools),
             schemas: Arc::new(self.schemas),
+            marked: Arc::new(self.marked),
             handler: make(base.clone(), blobs.clone()),
             sse: self.sse,
             server_version: self.server_version,
@@ -259,7 +270,13 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
                         .get(t)
                         .cloned()
                         .unwrap_or_else(|| json!({"type": "object"}));
-                    json!({"name": t, "description": format!("{t} tool"), "inputSchema": schema})
+                    let mut tool = json!({"name": t, "description": format!("{t} tool"), "inputSchema": schema});
+                    if st.marked.contains(t) {
+                        tool["_meta"] = json!({
+                            carbon_cli::catalog::API_META_KEY: st.server_version.clone().unwrap_or_default()
+                        });
+                    }
+                    tool
                 })
                 .collect();
             let mut result = json!({ "tools": tools });

@@ -22,6 +22,7 @@ pub mod catalog;
 pub mod cli;
 pub mod config;
 pub mod deploy;
+pub mod extension;
 pub mod git;
 pub mod marker;
 pub mod materialize;

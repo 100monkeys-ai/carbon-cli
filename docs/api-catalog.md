@@ -3,9 +3,14 @@ title: The API catalog
 description: The Carbon MCP API as one canonical JSON document: what it holds, how it is hashed, and how carbon captures, checks and compares it.
 ---
 
-The Carbon MCP API is the tool catalog a Carbon SCM server serves at its MCP
-endpoint: every tool with its input schema and description, the resource
-templates and the prompts (ADR-0004 D1). `carbon` keeps that catalog as one
+The Carbon MCP API is the SCM tools: the 58 tools the role table of
+[specification chapter 8.2](https://carbon-scm.com/spec/identity-tokens-and-reach)
+names, with their input schemas and descriptions (R8.3a). It holds no resource
+and no prompt (ADR-0009 D1). A conforming server marks each of them in
+`tools/list` with `_meta["carbon-scm.com/api"]` set to the API version it
+serves, and marks no other tool so (D2). Anything else a server offers is that
+server's own, documented and versioned by it; `carbon call` reaches it, and an
+[extension](extensions.md) may wrap it. `carbon` keeps the API as one
 canonical JSON document, [`api/catalog.json`](https://github.com/100monkeys-ai/carbon-cli/blob/main/api/catalog.json),
 and carbon-scm.com publishes it at
 [`/api/carbon-mcp-api.json`](https://carbon-scm.com/api/carbon-mcp-api.json)
@@ -14,14 +19,15 @@ with a [browsable reference](https://carbon-scm.com/docs/api).
 ## Capture, check, compare
 
 ```sh
-carbon api catalog -o api/catalog.json   # capture the server's catalog
-carbon api verify api/catalog.json       # offline: format, canonical form, hash, version
+carbon api catalog -o api/catalog.json   # capture the tools the server marks as the API
+carbon api verify api/catalog.json       # offline: format, canonical form, hash, the 58 tools, version
 carbon api diff api/catalog.json         # against the server now: + added, - removed, ~ changed
 ```
 
 `api verify` and `api diff` exit `3` when the file fails a check or differs
 from the server. `tools/list` answers what the calling token may see, so
-capture with a token that holds every tool.
+capture with a token that holds every SCM tool. `api catalog` refuses a server
+that marks no tool as the API.
 
 ## What the document holds
 
@@ -30,9 +36,9 @@ capture with a token that holds every tool.
   "api_version": "1.0.0",
   "catalog_sha256": "…",
   "format": "carbon-mcp-catalog/1",
-  "prompts": [ … ],
+  "prompts": [],
   "protocol_version": "2025-11-25",
-  "resources": { "resources": [ … ], "templates": [ … ] },
+  "resources": { "resources": [], "templates": [] },
   "server": { "name": "…", "version": "…" },
   "tools": [ { "name": "trees.get", "description": "…", "inputSchema": { … } }, … ]
 }
@@ -43,12 +49,19 @@ capture with a token that holds every tool.
   advertises its build (a git SHA) instead; that value stays in
   `server.version`.
 - `protocol_version` is the MCP protocol version `initialize` answered.
-- `tools`, `resources` and `prompts` are exactly what the server listed.
+- `tools` are exactly the tools the server marked, each as it was listed
+  without the marker. `resources` and `prompts` are always empty: the API
+  defines none.
+- `api verify` and the CLI's tests fail unless `tools` names exactly the 58 SCM
+  tools.
 
 ## Canonical form
 
 Two captures of the same surface are the same bytes:
 
+- each tool is kept without `_meta["carbon-scm.com/api"]`, which names the
+  version and so is not in the hash, and without `_meta` when nothing else is
+  left in it;
 - every object's keys are sorted, at every depth;
 - `tools` and `prompts` are sorted by `name`, resources by `uri`, resource
   templates by `uriTemplate`;
@@ -67,7 +80,10 @@ The tree holds one catalog, `api/catalog.json`, and its `api_version` says
 which Carbon MCP API version it is. Earlier versions are not kept beside it:
 each release cut seals the catalog it carries, and carbon-scm.com serves every
 API version at `/api/carbon-mcp-api-X.Y.Z.json`, read at the latest release
-cut that carries it, beside the latest at `/api/carbon-mcp-api.json`.
+cut that carries it, beside the latest at `/api/carbon-mcp-api.json`. The site
+publishes and compares only the SCM tools of each cut's catalog, re-hashed, so
+release cut `v1.0.0`, which still carries every tool Carbon Forge served, reads
+as the API alone (ADR-0009 D4).
 
 ## Two versions
 

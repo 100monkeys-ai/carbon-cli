@@ -137,7 +137,7 @@ carbon tools [OPTIONS]
 
 ## `carbon api`
 
-The Carbon MCP API catalog as canonical JSON: capture it, check a file offline, or compare a file with the server (ADR-0004 D6)
+The Carbon MCP API catalog as canonical JSON: capture it, check a file offline, or compare a file with the server (ADR-0004 D6). The API is the 58 SCM tools a server marks in tools/list (ADR-0009)
 
 ```text
 carbon api [OPTIONS] <COMMAND>
@@ -145,7 +145,7 @@ carbon api [OPTIONS] <COMMAND>
 
 ### `carbon api catalog`
 
-Capture the server's catalog (initialize, tools/list, resources/list, resources/templates/list, prompts/list) as canonical JSON with its catalog_sha256. tools/list answers what the token may see: capture with a token that holds every tool
+Capture the server's Carbon MCP API (initialize, then the tools tools/list marks with `_meta["carbon-scm.com/api"]`) as canonical JSON with its catalog_sha256. The server's other tools, resources and prompts are its own and are left out. tools/list answers what the token may see: capture with a token that holds every SCM tool
 
 ```text
 carbon api catalog [OPTIONS]
@@ -157,7 +157,7 @@ Options:
 
 ### `carbon api verify`
 
-Check a catalog file offline: its format, its canonical form, its catalog_sha256, and that its api_version is this carbon's. Exit 3 when any check fails
+Check a catalog file offline: its format, its canonical form, its catalog_sha256, that it holds exactly the 58 SCM tools, and that its api_version is this carbon's. Exit 3 when any check fails
 
 ```text
 carbon api verify [OPTIONS] <FILE>
@@ -169,7 +169,7 @@ Arguments:
 
 ### `carbon api diff`
 
-Compare a catalog file with the server's catalog now: tools added, removed or changed. Exit 3 when they differ
+Compare a catalog file with the server's Carbon MCP API now: tools added, removed or changed. Exit 3 when they differ
 
 ```text
 carbon api diff [OPTIONS] <FILE>
@@ -677,7 +677,7 @@ Options:
 
 ## `carbon exec`
 
-Run a command with this server's token, server and workspace in its environment (CARBON_TOKEN, CARBON_SERVER, CARBON_WORKSPACE, CARBON_INSTANCE). The token reaches only the child; carbon never prints it
+Run a command with this server's token, server and workspace in its environment (CARBON_TOKEN, CARBON_SERVER, CARBON_WORKSPACE, CARBON_INSTANCE, CARBON_TREE). The token reaches only the child; carbon never prints it. `carbon <name>` runs the extension `carbon-<name>` the same way
 
 ```text
 carbon exec [OPTIONS] <COMMAND>...

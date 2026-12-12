@@ -2,6 +2,7 @@
 //! the server goes through a [`Session`], which puts `workspace` on every call.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -106,7 +107,8 @@ pub enum Command {
     /// List the tools the server offers (tools/list).
     Tools,
     /// The Carbon MCP API catalog as canonical JSON: capture it, check a file
-    /// offline, or compare a file with the server (ADR-0004 D6).
+    /// offline, or compare a file with the server (ADR-0004 D6). The API is
+    /// the 58 SCM tools a server marks in tools/list (ADR-0009).
     Api {
         #[command(subcommand)]
         cmd: ApiCmd,
@@ -146,33 +148,39 @@ pub enum Command {
     Call(CallArgs),
     /// Run a command with this server's token, server and workspace in its
     /// environment (CARBON_TOKEN, CARBON_SERVER, CARBON_WORKSPACE,
-    /// CARBON_INSTANCE). The token reaches only the child; carbon never prints it.
+    /// CARBON_INSTANCE, CARBON_TREE). The token reaches only the child; carbon
+    /// never prints it. `carbon <name>` runs the extension `carbon-<name>` the same way.
     Exec(ExecArgs),
     /// Print this command-line reference as Markdown (docs/reference.md).
     #[command(hide = true)]
     Reference,
+    /// Any other command runs the extension `carbon-<name>` found on PATH,
+    /// with the environment of `carbon exec` (ADR-0009 D6).
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ApiCmd {
-    /// Capture the server's catalog (initialize, tools/list, resources/list,
-    /// resources/templates/list, prompts/list) as canonical JSON with its
-    /// catalog_sha256. tools/list answers what the token may see: capture with
-    /// a token that holds every tool.
+    /// Capture the server's Carbon MCP API (initialize, then the tools
+    /// tools/list marks with `_meta["carbon-scm.com/api"]`) as canonical JSON
+    /// with its catalog_sha256. The server's other tools, resources and prompts
+    /// are its own and are left out. tools/list answers what the token may see:
+    /// capture with a token that holds every SCM tool.
     Catalog {
         /// Write the catalog to this file instead of stdout.
         #[arg(long, short = 'o', value_name = "FILE")]
         out: Option<PathBuf>,
     },
     /// Check a catalog file offline: its format, its canonical form, its
-    /// catalog_sha256, and that its api_version is this carbon's. Exit 3 when
-    /// any check fails.
+    /// catalog_sha256, that it holds exactly the 58 SCM tools, and that its
+    /// api_version is this carbon's. Exit 3 when any check fails.
     Verify {
         /// The catalog file.
         file: PathBuf,
     },
-    /// Compare a catalog file with the server's catalog now: tools added,
-    /// removed or changed. Exit 3 when they differ.
+    /// Compare a catalog file with the server's Carbon MCP API now: tools
+    /// added, removed or changed. Exit 3 when they differ.
     Diff {
         /// The catalog file.
         file: PathBuf,
@@ -763,7 +771,12 @@ impl Ctx {
 
 /// The binary's entry point.
 pub fn main() -> ExitCode {
-    let matches = match Cli::command().try_get_matches() {
+    let mut command = Cli::command();
+    let found = crate::extension::list(crate::extension::path_var().as_deref());
+    if !found.is_empty() {
+        command = command.after_help(crate::extension::help(&found));
+    }
+    let matches = match command.try_get_matches() {
         Ok(m) => m,
         Err(e) => {
             let _ = e.print();
@@ -782,6 +795,16 @@ pub fn main() -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    // With no `carbon-<name>` on PATH, an unknown command fails as it always
+    // has: the parser's own error, with its suggestions, exit 2.
+    if let Command::External(args) = &cli.command {
+        let name = args.first().and_then(|n| n.to_str()).unwrap_or("");
+        if crate::extension::find(name, crate::extension::path_var().as_deref()).is_none() {
+            let e = crate::extension::unknown_command_error(name);
+            let _ = e.print();
+            return ExitCode::from(EXIT_USAGE);
+        }
+    }
     let json_errors = cli.json;
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -887,6 +910,7 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         },
         Command::Call(a) => call_cmd(&ctx, a).await,
         Command::Exec(a) => exec_cmd(&ctx, a).await,
+        Command::External(args) => extension_cmd(&ctx, args).await,
     }
 }
 
@@ -1162,11 +1186,26 @@ async fn tools_cmd(ctx: &Ctx) -> Result<ExitCode> {
 
 // ------------------------------------------------------------------ api
 
+/// The server's Carbon MCP API as a canonical catalog; refused when the
+/// server marks no tool as the API (a server from before ADR-0009 D2).
+async fn captured_api(client: &McpClient) -> Result<Value> {
+    let captured = client.capture_catalog().await?;
+    let cat = catalog::build(&captured);
+    if cat["tools"].as_array().is_none_or(Vec::is_empty) {
+        bail!(
+            "the server marks none of its {} tools as the Carbon MCP API (`_meta[\"{}\"]` in tools/list, carbon-scm ADR-0009 D2), or the token is offered none of them",
+            captured.tools.len(),
+            catalog::API_META_KEY
+        );
+    }
+    Ok(cat)
+}
+
 async fn api_cmd(ctx: &Ctx, cmd: ApiCmd) -> Result<ExitCode> {
     match cmd {
         ApiCmd::Catalog { out } => {
             let client = ctx.client().await?;
-            let cat = catalog::build(&client.capture_catalog().await?);
+            let cat = captured_api(&client).await?;
             let text = catalog::pretty(&cat);
             match out {
                 Some(path) => {
@@ -1220,7 +1259,7 @@ async fn api_cmd(ctx: &Ctx, cmd: ApiCmd) -> Result<ExitCode> {
             let old: Value = serde_json::from_str(&bytes)
                 .with_context(|| format!("{} is not JSON", file.display()))?;
             let client = ctx.client().await?;
-            let now = catalog::build(&client.capture_catalog().await?);
+            let now = captured_api(&client).await?;
             let d = catalog::diff(&old, &now);
             let v = json!({
                 "file": file.display().to_string(),
@@ -1981,7 +2020,14 @@ fn lane_table(v: &Value) -> String {
 
 // ------------------------------------------------------------------ exec
 
-async fn exec_cmd(ctx: &Ctx, a: ExecArgs) -> Result<ExitCode> {
+/// A child process with the environment `carbon exec` gives (ADR-0008 D4,
+/// ADR-0009 D6): CARBON_TOKEN (a token, or a fresh OAuth access token), which
+/// reaches only the child and is never printed; CARBON_SERVER;
+/// CARBON_WORKSPACE, CARBON_INSTANCE and CARBON_TREE when set.
+async fn child_with_carbon_env(
+    ctx: &Ctx,
+    program: &std::ffi::OsStr,
+) -> Result<std::process::Command> {
     let server = ctx.server();
     let resolved = auth::resolve(&server, ctx.token_stdin).await?;
     let Some(token) = resolved.token else {
@@ -1989,13 +2035,8 @@ async fn exec_cmd(ctx: &Ctx, a: ExecArgs) -> Result<ExitCode> {
             "no token for {server}: run `carbon auth login`, set CARBON_TOKEN, or pass --token-stdin"
         );
     };
-    let (program, args) = a
-        .command
-        .split_first()
-        .ok_or_else(|| anyhow!("no command: `carbon exec -- <command> [args...]`"))?;
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args)
-        .env(auth::TOKEN_ENV, token.expose())
+    cmd.env(auth::TOKEN_ENV, token.expose())
         .env("CARBON_SERVER", &server);
     if let Ok(ws) = ctx.workspace() {
         cmd.env("CARBON_WORKSPACE", ws);
@@ -2003,9 +2044,21 @@ async fn exec_cmd(ctx: &Ctx, a: ExecArgs) -> Result<ExitCode> {
     if let Some(i) = ctx.instance() {
         cmd.env("CARBON_INSTANCE", i);
     }
-    if ctx.debug {
-        eprintln!("# exec {program} with the token from {}", resolved.source);
+    if let Some(t) = &ctx.tree {
+        cmd.env("CARBON_TREE", t);
     }
+    if ctx.debug {
+        eprintln!(
+            "# run {} with the token from {}",
+            program.to_string_lossy(),
+            resolved.source
+        );
+    }
+    Ok(cmd)
+}
+
+/// Run a child to its end; its exit code is carbon's.
+fn run_child(mut cmd: std::process::Command, program: &str) -> Result<ExitCode> {
     let status = cmd
         .status()
         .with_context(|| format!("cannot run {program}"))?;
@@ -2014,6 +2067,30 @@ async fn exec_cmd(ctx: &Ctx, a: ExecArgs) -> Result<ExitCode> {
         Some(c) => ExitCode::from(u8::try_from(c).unwrap_or(EXIT_ERROR)),
         None => ExitCode::from(EXIT_ERROR),
     })
+}
+
+async fn exec_cmd(ctx: &Ctx, a: ExecArgs) -> Result<ExitCode> {
+    let (program, args) = a
+        .command
+        .split_first()
+        .ok_or_else(|| anyhow!("no command: `carbon exec -- <command> [args...]`"))?;
+    let mut cmd = child_with_carbon_env(ctx, program.as_ref()).await?;
+    cmd.args(args);
+    run_child(cmd, program)
+}
+
+/// `carbon <name> [args...]`: run the extension `carbon-<name>` (ADR-0009 D6).
+/// `main` has already refused a name with no extension on PATH.
+async fn extension_cmd(ctx: &Ctx, args: Vec<OsString>) -> Result<ExitCode> {
+    let (name, rest) = args
+        .split_first()
+        .ok_or_else(|| anyhow!("internal: no extension name"))?;
+    let name = name.to_string_lossy().into_owned();
+    let path = crate::extension::find(&name, crate::extension::path_var().as_deref())
+        .ok_or_else(|| anyhow!("no carbon-{name} on PATH"))?;
+    let mut cmd = child_with_carbon_env(ctx, path.as_os_str()).await?;
+    cmd.args(rest);
+    run_child(cmd, &format!("carbon-{name}"))
 }
 
 // ------------------------------------------------------------------ cuts

@@ -987,8 +987,13 @@ async fn deploy_status_finds_the_newest_rendered_cut_and_gives_up_without_runs()
 
 #[tokio::test]
 async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
+    // A server with every SCM tool marked as the API, and two tools of its own.
+    let scm = carbon_cli::catalog::SCM_TOOLS;
+    let mut listed: Vec<&str> = scm.to_vec();
+    listed.extend(["pages.read", "vendor.tool"]);
     let mock = Mock::builder()
-        .tools(&["trees.get", "blobs.get", "archives.push", "lanes.land"])
+        .tools(&listed)
+        .marked(&scm)
         .server_version(Some(carbon_cli::mcp::MCP_API_VERSION))
         .start(|_, _| echo())
         .await;
@@ -1006,9 +1011,12 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        names,
-        ["archives.push", "blobs.get", "lanes.land", "trees.get"]
+    let mut want = scm.to_vec();
+    want.sort();
+    assert_eq!(names, want, "only the marked tools, sorted");
+    assert!(
+        !printed.stdout.contains("carbon-scm.com/api"),
+        "the marker is not kept"
     );
     assert_eq!(v["api_version"], carbon_cli::mcp::MCP_API_VERSION);
     assert_eq!(v["format"], "carbon-mcp-catalog/1");
@@ -1017,7 +1025,7 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
     let wrote = carbon(&mock.url, &["api", "catalog", "-o", f], &[]).await;
     assert_eq!(wrote.code, 0, "{}", wrote.stderr);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), printed.stdout);
-    assert!(wrote.stdout.contains("tools: 4"));
+    assert!(wrote.stdout.contains("tools: 58"), "{}", wrote.stdout);
 
     let ok = carbon(&mock.url, &["api", "verify", f], &[]).await;
     assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
@@ -1025,7 +1033,8 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
     assert_eq!(same.code, 0, "{}", same.stdout);
     assert!(same.stdout.starts_with("same surface: "));
 
-    // Drop a tool from the file: the hash no longer holds, and the server has one more.
+    // Drop a tool from the file: the hash no longer holds, it is not the API,
+    // and the server has one more.
     let mut edited = v.clone();
     edited["tools"]
         .as_array_mut()
@@ -1042,6 +1051,14 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
             .unwrap()
             .contains("catalog_sha256")
     );
+    assert!(
+        r["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.as_str().unwrap().contains("lacks 1 of the 58 SCM tools")),
+        "{r}"
+    );
     let differs = carbon(&mock.url, &["api", "diff", f], &[]).await;
     assert_eq!(differs.code, 3);
     assert!(
@@ -1049,4 +1066,161 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
         "{}",
         differs.stdout
     );
+}
+
+#[tokio::test]
+async fn api_catalog_refuses_a_server_that_marks_no_tool() {
+    let mock = Mock::builder()
+        .tools(&["trees.get", "pages.read"])
+        .start(|_, _| echo())
+        .await;
+    let r = carbon(&mock.url, &["api", "catalog"], &[]).await;
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr
+            .contains("marks none of its 2 tools as the Carbon MCP API"),
+        "{}",
+        r.stderr
+    );
+}
+
+// ------------------------------------------------------------ extensions (ADR-0009 D6)
+
+/// A directory holding an executable `carbon-<name>` shell script.
+#[cfg(unix)]
+fn extension_dir(name: &str, script: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join(format!("carbon-{name}"));
+    std::fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+fn path_with(dir: &Path) -> String {
+    format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unknown_command_runs_its_extension_with_the_exec_environment() {
+    let mock = echo_server().await;
+    let out = tempfile::tempdir().unwrap();
+    let token_file = out.path().join("token");
+    let ext = extension_dir(
+        "xyz",
+        &format!(
+            "printf '%s|' \"$@\"; echo; echo \"server=$CARBON_SERVER ws=$CARBON_WORKSPACE tree=$CARBON_TREE inst=$CARBON_INSTANCE\"; printf '%s' \"$CARBON_TOKEN\" > {}; exit 7",
+            token_file.display()
+        ),
+    );
+    let path = path_with(ext.path());
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws-1",
+            "-t",
+            "repos/x",
+            "--instance",
+            "acme",
+            "xyz",
+            "--flag",
+            "a b",
+            "--",
+            "-w",
+            "c",
+        ],
+        &[("PATH", &path)],
+    )
+    .await;
+    assert_eq!(
+        r.code, 7,
+        "the extension's exit code is carbon's: {}",
+        r.stderr
+    );
+    assert!(
+        r.stdout.starts_with("--flag|a b|--|-w|c|\n"),
+        "arguments pass unchanged: {}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains(&format!(
+            "server={} ws=ws-1 tree=repos/x inst=acme",
+            mock.url
+        )),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(
+        std::fs::read_to_string(&token_file).unwrap(),
+        TOKEN,
+        "the token reaches the child"
+    );
+    assert!(
+        !r.stdout.contains(TOKEN) && !r.stderr.contains(TOKEN),
+        "and carbon never prints it"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_built_in_command_always_wins_over_an_extension() {
+    let mock = echo_server().await;
+    let ext = extension_dir("version", "echo SHADOWED; exit 9");
+    let path = path_with(ext.path());
+    let r = carbon(&mock.url, &["version"], &[("PATH", &path)]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(!r.stdout.contains("SHADOWED"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains(carbon_cli::mcp::MCP_API_VERSION),
+        "{}",
+        r.stdout
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn help_lists_the_extensions_on_path() {
+    let mock = echo_server().await;
+    let ext = extension_dir("xyz", "exit 0");
+    // A built-in's name is not listed: no extension can shadow it.
+    let _ = std::fs::copy(
+        ext.path().join("carbon-xyz"),
+        ext.path().join("carbon-exec"),
+    );
+    let path = path_with(ext.path());
+    for args in [&["help"][..], &["--help"][..]] {
+        let r = carbon(&mock.url, args, &[("PATH", &path)]).await;
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert!(r.stdout.contains("Extensions"), "{}", r.stdout);
+        assert!(r.stdout.contains("  xyz "), "{}", r.stdout);
+        assert!(!r.stdout.contains("carbon-exec"), "{}", r.stdout);
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_command_without_an_extension_fails_as_before() {
+    let mock = echo_server().await;
+    let empty = tempfile::tempdir().unwrap();
+    let path = empty.path().display().to_string();
+    let r = carbon(&mock.url, &["lnae"], &[("PATH", &path)]).await;
+    assert_eq!(r.code, 2);
+    assert!(
+        r.stderr.contains("unrecognized subcommand 'lnae'"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains("a similar subcommand exists: 'lane'"),
+        "{}",
+        r.stderr
+    );
+    let h = carbon(&mock.url, &["help"], &[("PATH", &path)]).await;
+    assert!(!h.stdout.contains("Extensions"), "{}", h.stdout);
 }

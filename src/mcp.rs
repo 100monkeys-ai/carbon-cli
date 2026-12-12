@@ -400,34 +400,13 @@ impl McpClient {
         Err(McpError::Protocol(format!("{method} did not stop paging")))
     }
 
-    /// The server's whole catalog (ADR-0004 D6): `initialize`, then every
-    /// tool, and the resources, resource templates and prompts its
-    /// capabilities announce.
+    /// What a catalog is captured from (ADR-0004 D6): `initialize`, then
+    /// every tool `tools/list` answers. `catalog::build` keeps the tools the
+    /// server marks as the Carbon MCP API (ADR-0009 D2).
     pub async fn capture_catalog(&self) -> Result<crate::catalog::Captured, McpError> {
         let init = self.initialize().await?.clone();
-        let caps = init.get("capabilities").cloned().unwrap_or(Value::Null);
         let tools = self.list_all("tools/list", "tools").await?;
-        let (resources, resource_templates) = if caps.get("resources").is_some() {
-            (
-                self.list_all("resources/list", "resources").await?,
-                self.list_all("resources/templates/list", "resourceTemplates")
-                    .await?,
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let prompts = if caps.get("prompts").is_some() {
-            self.list_all("prompts/list", "prompts").await?
-        } else {
-            Vec::new()
-        };
-        Ok(crate::catalog::Captured {
-            init,
-            tools,
-            resources,
-            resource_templates,
-            prompts,
-        })
+        Ok(crate::catalog::Captured { init, tools })
     }
 
     /// The name the server lists for a tool: the dotted name itself, or its
