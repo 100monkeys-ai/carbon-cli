@@ -1,6 +1,6 @@
 {
-  "api_version": "1.0.0",
-  "catalog_sha256": "2bd12db0db695e8ab1c6da4b5be7bf9ed1c9e83494f3db23e33641952e3bf2b3",
+  "api_version": "1.1.0",
+  "catalog_sha256": "3bb7dca82963980f23a68beb58ab5ed07352f5829e3c9852928e71cf5ef8beba",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "tools": [
     {
@@ -2534,7 +2534,7 @@
               "minLength": 1,
               "type": "string"
             },
-            "maxItems": 177,
+            "maxItems": 512,
             "minItems": 1,
             "type": "array"
           },

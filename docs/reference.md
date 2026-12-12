@@ -658,6 +658,32 @@ Options:
 - `--public-key <PUBLIC_KEY>`: The signing key's 32-byte public key (hex or base64), obtained out of band
 - `--key-id <KEY_ID>`: The key id the seal names (first 16 hex of SHA-256 of the public key)
 
+## `carbon ledger`
+
+Carbon Forge ledgers: bulk import of JSON Lines. Ledgers are Carbon Forge's own object, not part of the Carbon MCP API; a server without them refuses the call
+
+```text
+carbon ledger [OPTIONS] <COMMAND>
+```
+
+### `carbon ledger import`
+
+Import a JSON Lines file into a ledger, in file order (ledgers.import). Each line is one entry: kind, body_md, and optionally title, metadata, tags and refs, plus source_ref (required: the line's idempotency key, so a rerun skips what is already in), source_created_at and source_author. A `ledgers.export` JSON Lines file is in this format. The file is read and sent in batches; the first bad line stops the import and is named by its line number in the file. Needs ledger admin
+
+```text
+carbon ledger import [OPTIONS] <LEDGER> <FILE>
+```
+
+Arguments:
+
+- `<LEDGER>` (required): The ledger, by path or UUID
+- `<FILE>` (required): The JSON Lines file, or `-` for stdin
+
+Options:
+
+- `--dry-run`: Validate every line and report what would be imported; write nothing
+- `--batch <BATCH>` (default `5000`): Lines sent per call (1 to 50000)
+
 ## `carbon call`
 
 Call any tool the server offers: `carbon call <tool> '<json arguments>'`

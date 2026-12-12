@@ -33,7 +33,7 @@ that marks no tool as the API.
 
 ```json
 {
-  "api_version": "1.0.0",
+  "api_version": "1.1.0",
   "catalog_sha256": "…",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],

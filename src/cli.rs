@@ -144,6 +144,13 @@ pub enum Command {
         #[command(subcommand)]
         cmd: SealCmd,
     },
+    /// Carbon Forge ledgers: bulk import of JSON Lines. Ledgers are Carbon
+    /// Forge's own object, not part of the Carbon MCP API; a server without
+    /// them refuses the call.
+    Ledger {
+        #[command(subcommand)]
+        cmd: LedgerCmd,
+    },
     /// Call any tool the server offers: `carbon call <tool> '<json arguments>'`.
     Call(CallArgs),
     /// Run a command with this server's token, server and workspace in its
@@ -158,6 +165,32 @@ pub enum Command {
     /// with the environment of `carbon exec` (ADR-0009 D6).
     #[command(external_subcommand)]
     External(Vec<OsString>),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LedgerCmd {
+    /// Import a JSON Lines file into a ledger, in file order (ledgers.import).
+    /// Each line is one entry: kind, body_md, and optionally title, metadata,
+    /// tags and refs, plus source_ref (required: the line's idempotency key,
+    /// so a rerun skips what is already in), source_created_at and
+    /// source_author. A `ledgers.export` JSON Lines file is in this format.
+    /// The file is read and sent in batches; the first bad line stops the
+    /// import and is named by its line number in the file. Needs ledger admin.
+    Import(LedgerImportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LedgerImportArgs {
+    /// The ledger, by path or UUID.
+    pub ledger: String,
+    /// The JSON Lines file, or `-` for stdin.
+    pub file: PathBuf,
+    /// Validate every line and report what would be imported; write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Lines sent per call (1 to 50000).
+    #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u32).range(1..=50000))]
+    pub batch: u32,
 }
 
 #[derive(Debug, Subcommand)]
@@ -907,6 +940,9 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         Command::Archive { cmd } => archive_cmd(&ctx, cmd).await,
         Command::Seal { cmd } => match cmd {
             SealCmd::Verify(a) => seal_verify_cmd(&ctx, a),
+        },
+        Command::Ledger { cmd } => match cmd {
+            LedgerCmd::Import(a) => ledger_import_cmd(&ctx, a).await,
         },
         Command::Call(a) => call_cmd(&ctx, a).await,
         Command::Exec(a) => exec_cmd(&ctx, a).await,
@@ -2533,6 +2569,140 @@ fn seal_verify_cmd(ctx: &Ctx, a: SealVerifyArgs) -> Result<ExitCode> {
 
 // ------------------------------------------------------------------ call
 
+// ------------------------------------------------------------------ ledger
+
+/// Totals over every batch of one `carbon ledger import`.
+#[derive(Debug, Default, PartialEq)]
+struct ImportTotals {
+    lines: u64,
+    imported: u64,
+    skipped: u64,
+    first_seq: Option<u64>,
+    last_seq: Option<u64>,
+    error: Option<(u64, String)>,
+}
+
+impl ImportTotals {
+    /// Fold one `ledgers.import` answer in; false once a line stopped the import.
+    fn add(&mut self, v: &Value) -> bool {
+        let n = |k: &str| v.get(k).and_then(Value::as_u64);
+        self.lines += n("lines").unwrap_or(0);
+        self.imported += n("imported").unwrap_or(0);
+        self.skipped += n("skipped_count").unwrap_or(0);
+        if self.first_seq.is_none() {
+            self.first_seq = n("first_seq");
+        }
+        if let Some(last) = n("last_seq") {
+            self.last_seq = Some(last);
+        }
+        match v.get("error") {
+            Some(Value::Object(e)) => {
+                let line = e.get("line").and_then(Value::as_u64).unwrap_or(0);
+                let message = e
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("refused")
+                    .to_owned();
+                self.error = Some((line, message));
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn json(&self, dry_run: bool) -> Value {
+        json!({
+            "ok": self.error.is_none(),
+            "dry_run": dry_run,
+            "lines": self.lines,
+            "imported": self.imported,
+            "skipped_count": self.skipped,
+            "first_seq": self.first_seq,
+            "last_seq": self.last_seq,
+            "error": self.error.as_ref().map(|(line, message)| json!({"line": line, "message": message})),
+        })
+    }
+}
+
+async fn ledger_import_cmd(ctx: &Ctx, a: LedgerImportArgs) -> Result<ExitCode> {
+    use std::io::BufRead as _;
+    let reader: Box<dyn std::io::BufRead> = if a.file.as_os_str() == "-" {
+        Box::new(std::io::BufReader::new(std::io::stdin()))
+    } else {
+        let f = std::fs::File::open(&a.file)
+            .with_context(|| format!("cannot read {}", a.file.display()))?;
+        Box::new(std::io::BufReader::new(f))
+    };
+    let s = ctx.session().await?;
+    let mut totals = ImportTotals::default();
+    let mut batch = String::new();
+    let mut in_batch: u32 = 0;
+    let mut first_line: u64 = 1;
+    let mut next_line: u64 = 1;
+    let mut lines = reader.lines();
+    loop {
+        let line = lines.next().transpose().context("cannot read the file")?;
+        let end = line.is_none();
+        if let Some(text) = line {
+            batch.push_str(&text);
+            batch.push('\n');
+            in_batch += 1;
+            next_line += 1;
+        }
+        if (end || in_batch >= a.batch) && !batch.trim().is_empty() {
+            let mut args = json!({
+                "ledger": a.ledger,
+                "jsonl": std::mem::take(&mut batch),
+                "first_line": first_line,
+            });
+            if a.dry_run {
+                args["dry_run"] = Value::Bool(true);
+            }
+            let v = s.call("ledgers.import", args).await?;
+            if !totals.add(&v) {
+                break;
+            }
+        }
+        if end {
+            break;
+        }
+        if in_batch >= a.batch {
+            batch.clear();
+            in_batch = 0;
+            first_line = next_line;
+        }
+    }
+    let out = totals.json(a.dry_run);
+    if ctx.json {
+        println!("{}", output::json(&out));
+    } else {
+        let verb = if a.dry_run {
+            "would import"
+        } else {
+            "imported"
+        };
+        let seqs = match (totals.first_seq, totals.last_seq) {
+            (Some(f), Some(l)) => format!(" (seq {f}..{l})"),
+            _ => String::new(),
+        };
+        println!(
+            "{} lines: {verb} {}{seqs}, skipped {} already in",
+            totals.lines, totals.imported, totals.skipped
+        );
+        if let Some((line, message)) = &totals.error {
+            eprintln!("line {line}: {message}");
+            eprintln!(
+                "stopped there; nothing from its batch of up to 1,000 lines was written. Fix it and run again: what is in is skipped."
+            );
+        }
+    }
+    Ok(if totals.error.is_some() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
 async fn call_cmd(ctx: &Ctx, a: CallArgs) -> Result<ExitCode> {
     let raw = match (&a.arguments, &a.args_file) {
         (Some(text), _) => text.clone().into_bytes(),
@@ -2568,6 +2738,46 @@ mod tests {
     fn parse(args: &[&str]) -> (Cli, ArgMatches) {
         let m = Cli::command().try_get_matches_from(args).unwrap();
         (Cli::from_arg_matches(&m).unwrap(), m)
+    }
+
+    #[test]
+    fn ledger_import_parses() {
+        let (cli, _) = parse(&["carbon", "ledger", "import", "ops/log", "-", "--dry-run"]);
+        match cli.command {
+            Command::Ledger {
+                cmd: LedgerCmd::Import(a),
+            } => {
+                assert_eq!(a.ledger, "ops/log");
+                assert_eq!(a.file, PathBuf::from("-"));
+                assert!(a.dry_run);
+                assert_eq!(a.batch, 5000);
+            }
+            other => panic!("parsed {other:?}"),
+        }
+        assert!(
+            Cli::command()
+                .try_get_matches_from(["carbon", "ledger", "import", "l", "f", "--batch", "0"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn import_totals_fold_batches_and_stop_at_an_error() {
+        let mut t = ImportTotals::default();
+        assert!(t.add(&json!({"lines": 3, "imported": 2, "skipped_count": 1, "first_seq": 5, "last_seq": 6, "error": null})));
+        assert!(!t.add(&json!({"lines": 4, "imported": 1, "skipped_count": 0, "first_seq": 7, "last_seq": 7, "error": {"line": 9, "message": "bad kind"}})));
+        assert_eq!(
+            t,
+            ImportTotals {
+                lines: 7,
+                imported: 3,
+                skipped: 1,
+                first_seq: Some(5),
+                last_seq: Some(7),
+                error: Some((9, "bad kind".into())),
+            }
+        );
+        assert_eq!(t.json(false)["ok"], json!(false));
     }
 
     #[test]
