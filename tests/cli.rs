@@ -1025,7 +1025,7 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
     let wrote = carbon(&mock.url, &["api", "catalog", "-o", f], &[]).await;
     assert_eq!(wrote.code, 0, "{}", wrote.stderr);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), printed.stdout);
-    assert!(wrote.stdout.contains("tools: 58"), "{}", wrote.stdout);
+    assert!(wrote.stdout.contains("tools: 60"), "{}", wrote.stdout);
 
     let ok = carbon(&mock.url, &["api", "verify", f], &[]).await;
     assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
@@ -1056,7 +1056,7 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f.as_str().unwrap().contains("lacks 1 of the 58 SCM tools")),
+            .any(|f| f.as_str().unwrap().contains("lacks 1 of the 60 SCM tools")),
         "{r}"
     );
     let differs = carbon(&mock.url, &["api", "diff", f], &[]).await;
@@ -1223,4 +1223,50 @@ async fn an_unknown_command_without_an_extension_fails_as_before() {
     );
     let h = carbon(&mock.url, &["help"], &[("PATH", &path)]).await;
     assert!(!h.stdout.contains("Extensions"), "{}", h.stdout);
+}
+
+#[tokio::test]
+async fn cut_prepares_approves_and_names_a_candidate() {
+    // carbon-scm ADR-0010 D1, D2: prepare, approve (success or failure, with a
+    // note), then name the candidate.
+    let mock = Mock::builder()
+        .tools(&["snapshots.prepare", "snapshots.approve", "snapshots.cut"])
+        .start(|_, _| echo())
+        .await;
+    let id = "9312dc7f-2efc-4200-979d-9d05a12f3f3e";
+    let runs: Vec<Vec<&str>> = vec![
+        vec!["-w", "ws-9", "cut", "prepare", "v2"],
+        vec!["-w", "ws-9", "cut", "approve", id],
+        vec![
+            "-w", "ws-9", "cut", "approve", id, "--failure", "--note", "tests red",
+        ],
+        vec!["-w", "ws-9", "cut", "v2", "--candidate", id],
+        vec!["-w", "ws-9", "cut", "--candidate", id],
+    ];
+    for args in &runs {
+        let r = carbon(&mock.url, args, &[]).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let calls = mock.tool_calls();
+    let tools: Vec<&str> = calls.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(
+        tools,
+        vec![
+            "snapshots.prepare",
+            "snapshots.approve",
+            "snapshots.approve",
+            "snapshots.cut",
+            "snapshots.cut"
+        ]
+    );
+    assert_eq!(calls[0].1["name"], "v2");
+    assert_eq!(calls[1].1["candidate"], id);
+    assert!(calls[1].1.get("conclusion").is_none());
+    assert!(calls[1].1.get("note").is_none());
+    assert_eq!(calls[2].1["conclusion"], "failure");
+    assert_eq!(calls[2].1["note"], "tests red");
+    assert_eq!(calls[3].1["name"], "v2");
+    assert_eq!(calls[3].1["candidate"], id);
+    assert!(calls[4].1.get("name").is_none());
+    assert_eq!(calls[4].1["candidate"], id);
 }

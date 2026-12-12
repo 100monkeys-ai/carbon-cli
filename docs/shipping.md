@@ -26,6 +26,24 @@ the same for a push already rendered. `archive deploy-status [--cut c] [--wait]`
 only reads, and without `--cut` it picks the newest cut rendered for the tree.
 With `--json`, the watch prints `{"deploys": [...], "success": bool}`.
 
+## A gated cut
+
+Where a row of the workspace's `.cut-rules` page matches the cut's name
+(spec 6.6), `carbon cut <name>` is refused: the cut is prepared, approved
+and then named.
+
+```sh
+carbon cut prepare v1.4.0                         # a sealed candidate; prints its id
+carbon cut approve <candidate>                    # as yourself, a gate's run, or a check's token
+carbon cut approve <candidate> --failure --note "integration tests red"
+carbon cut v1.4.0 --candidate <candidate>         # refused until every matching row is satisfied
+```
+
+Each approval is bound to the candidate's manifest hash. A later candidate
+for the same name, or any write that moves the trunk, supersedes it; its
+approvals then count for nothing. `carbon call snapshots.get
+'{"snapshot_id":"<candidate>"}'` shows what each row still needs.
+
 ## Reading a deploy later
 
 ```sh

@@ -1,6 +1,6 @@
 {
-  "api_version": "1.1.0",
-  "catalog_sha256": "3bb7dca82963980f23a68beb58ab5ed07352f5829e3c9852928e71cf5ef8beba",
+  "api_version": "1.2.0",
+  "catalog_sha256": "0221690f4b01f4bc910c2be70d3e98a64811b68db8b01c8b0ca2aa8708856665",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.1.0"
+    "version": "1.2.0"
   },
   "tools": [
     {
@@ -892,10 +892,16 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Create a webhook: an https url that receives a signed POST for each of the named events of this workspace, optionally only on lanes or paths matching a glob. A workspace holds at most 25 hooks. Answers the hook and its secret, once; X-NN-Signature is sha256= and the hex HMAC-SHA256 of the body under it.",
+      "description": "Create a webhook: an https url that receives a signed POST for each of the named events of this workspace, optionally only on lanes, paths or cut names matching a glob. A workspace holds at most 25 hooks. Answers the hook and its secret, once; X-NN-Signature is sha256= and the hex HMAC-SHA256 of the body under it.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "cut_glob": {
+            "description": "Only cut events (snapshot.prepared, snapshot.cut, cut.taken) whose cut name matches this glob, e.g. v*.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
           "events": {
             "description": "The record events the hook receives.",
             "items": {
@@ -978,7 +984,9 @@
                 "perspectives.adopted",
                 "revision.checkpoint_set",
                 "revision.checkpoint_unset",
+                "snapshot.approved",
                 "snapshot.cut",
+                "snapshot.prepared",
                 "snapshot.reverted",
                 "tag.created",
                 "tag.merged",
@@ -1034,7 +1042,7 @@
               ],
               "type": "string"
             },
-            "maxItems": 95,
+            "maxItems": 97,
             "minItems": 1,
             "type": "array"
           },
@@ -2257,12 +2265,66 @@
     },
     {
       "annotations": {
+        "idempotentHint": false
+      },
+      "description": "Approve a prepared candidate as yourself, bound to its manifest_sha256, with an optional note and conclusion (success, the default, or failure). Through an execution token minted for a gate it records that workflow; through any token, the token's label, which a .cut-rules row's check names. A failure satisfies nothing. Refused on a superseded or named candidate.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "candidate": {
+            "description": "The prepared candidate to approve.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "conclusion": {
+            "description": "success (the default) or failure. A failure satisfies nothing and is shown with its note.",
+            "enum": [
+              "success",
+              "failure"
+            ],
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why, 1 to 1,024 characters.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "candidate"
+        ],
+        "type": "object"
+      },
+      "name": "snapshots.approve"
+    },
+    {
+      "annotations": {
         "laneless": true
       },
       "description": "Cut a snapshot of the workspace: every page's, atom's, code tree's and library entry's current revision, and every open lane's patch ids, as one sealed manifest of ids and hashes, chained to the previous snapshot. `name` names it with a cut that never moves.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "candidate": {
+            "description": "A prepared candidate (snapshots.prepare) to name instead of taking a new snapshot: refused until every .cut-rules row matching its cut name is satisfied. `name`, if given, must be the candidate's.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -2290,7 +2352,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Read a snapshot by id or by cut: its manifest digest, seal, predecessor, entry and lane counts, the cuts naming it, and each open lane it recorded with its patch ids.",
+      "description": "Read a snapshot by id or by cut: its manifest digest, seal, predecessor, entry and lane counts, the cuts naming it, and each open lane it recorded with its patch ids. A prepared candidate also answers `candidate`: its cut name, whether it is open, named or superseded, its approvals, and each matching .cut-rules row with what it still needs.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -2448,6 +2510,40 @@
       "name": "snapshots.materialize"
     },
     {
+      "annotations": {
+        "laneless": true
+      },
+      "description": "Prepare a candidate for a cut name: record the workspace's state exactly as snapshots.cut does, as a sealed snapshot chained to the previous one, without naming it. Answers the candidate and each .cut-rules row matching the name with what it still needs. A later candidate for the same name, or a write that moves the trunk, supersedes it.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "name": {
+            "description": "The cut name the candidate is prepared for.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "snapshots.prepare"
+    },
+    {
       "annotations": {},
       "description": "Revert to a cut: one sealed changeset of new revisions restoring every entity that differs, then a new snapshot. Forward only. Refused whole if a revision was purged, an entity is trashed, or the trunk is protected. Entities created since are reported and left. Paths and titles are restored where the cut names them; a held path is listed in `collisions` and only the body is restored. Admin.",
       "inputSchema": {
@@ -2491,10 +2587,16 @@
         "destructiveHint": false,
         "idempotentHint": false
       },
-      "description": "Mint an execution token: a child of this token for one AEGIS execution with this token's user, one instance, workspace, tree path and lane, a tool list and at most a day's life, each within this token's own, and any gate workflow it runs. Only a token whose owner allowed minting may mint; a child never does. Answers the secret once. Details: https://carbon-scm.com/docs/api/tokens",
+      "description": "Mint an execution token: a child of this token for one AEGIS execution: its user, one instance, workspace, tree path and lane (or one candidate it only approves), tools and at most a day's life, each within this token's own, and any gate workflow it runs. Only a token whose owner allowed minting may mint; a child never does. Answers the secret once. Details: https://carbon-scm.com/docs/api/tokens",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "candidate": {
+            "description": "A prepared candidate (snapshots.prepare) the child exists to check: it writes nothing and approves only this candidate. In place of tree_path and lane_label.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
           "execution_id": {
             "description": "The AEGIS execution the token acts for.",
             "format": "uuid",
@@ -2508,7 +2610,7 @@
             "type": "string"
           },
           "lane_label": {
-            "description": "The one lane the child writes to.",
+            "description": "The one lane the child writes to. With tree_path; not with candidate.",
             "maxLength": 255,
             "minLength": 1,
             "type": "string"
@@ -2539,7 +2641,7 @@
             "type": "array"
           },
           "tree_path": {
-            "description": "The file path the child writes at or under, e.g. \"apps/web\".",
+            "description": "The file path the child writes at or under, e.g. \"apps/web\". With lane_label; not with candidate.",
             "maxLength": 1024,
             "minLength": 1,
             "type": "string"
@@ -2561,8 +2663,6 @@
           "execution_id",
           "instance_id",
           "workspace_id",
-          "tree_path",
-          "lane_label",
           "tools",
           "lifetime_seconds"
         ],

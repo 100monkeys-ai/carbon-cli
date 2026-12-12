@@ -34,7 +34,7 @@ fn the_catalog_is_canonical_and_this_carbons() {
 }
 
 #[test]
-fn the_catalog_is_exactly_the_58_scm_tools() {
+fn the_catalog_is_exactly_the_60_scm_tools() {
     // ADR-0009 D1, D4: the Carbon MCP API is the SCM tools of specification
     // chapter 8.2, with no resource and no prompt.
     let v: serde_json::Value =

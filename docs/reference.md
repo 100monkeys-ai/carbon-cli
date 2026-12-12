@@ -137,7 +137,7 @@ carbon tools [OPTIONS]
 
 ## `carbon api`
 
-The Carbon MCP API catalog as canonical JSON: capture it, check a file offline, or compare a file with the server (ADR-0004 D6). The API is the 58 SCM tools a server marks in tools/list (ADR-0009)
+The Carbon MCP API catalog as canonical JSON: capture it, check a file offline, or compare a file with the server (ADR-0004 D6). The API is the 60 SCM tools a server marks in tools/list (ADR-0009)
 
 ```text
 carbon api [OPTIONS] <COMMAND>
@@ -157,7 +157,7 @@ Options:
 
 ### `carbon api verify`
 
-Check a catalog file offline: its format, its canonical form, its catalog_sha256, that it holds exactly the 58 SCM tools, and that its api_version is this carbon's. Exit 3 when any check fails
+Check a catalog file offline: its format, its canonical form, its catalog_sha256, that it holds exactly the 60 SCM tools, and that its api_version is this carbon's. Exit 3 when any check fails
 
 ```text
 carbon api verify [OPTIONS] <FILE>
@@ -498,7 +498,7 @@ Options:
 
 ## `carbon cut`
 
-Cut a sealed snapshot of the workspace (snapshots.cut), or read cut notes
+Cut a sealed snapshot of the workspace (snapshots.cut), prepare and approve a gated cut's candidate, or read cut notes
 
 ```text
 carbon cut [OPTIONS] [NAME]
@@ -508,6 +508,10 @@ carbon cut [OPTIONS] [NAME]
 Arguments:
 
 - `<NAME>`: Name the snapshot with this cut (a cut never moves)
+
+Options:
+
+- `--candidate <SNAPSHOT_ID>`: Name this prepared candidate (snapshots.prepare) instead of taking a new snapshot: refused until every `.cut-rules` row matching its cut name is satisfied. NAME, if given, must be the candidate's
 
 ### `carbon cut notes`
 
@@ -524,6 +528,35 @@ Options:
 - `--glob <GLOB>`: Only changesets touching paths these globs match (repeatable)
 - `--limit <LIMIT>`: At most this many notes in one answer
 - `--offset <OFFSET>`: Start at this note (from a previous answer's next_offset)
+
+### `carbon cut prepare`
+
+Prepare a candidate for a cut that `.cut-rules` gates (snapshots.prepare): a sealed snapshot that names no cut until it is approved and named with `carbon cut <name> --candidate <id>`
+
+```text
+carbon cut prepare [OPTIONS] <NAME>
+```
+
+Arguments:
+
+- `<NAME>` (required): The cut name the candidate is prepared for
+
+### `carbon cut approve`
+
+Approve a prepared candidate (snapshots.approve), bound to its manifest hash: as yourself, as a gate's execution, or as a check through a token labelled with the check's name
+
+```text
+carbon cut approve [OPTIONS] <CANDIDATE>
+```
+
+Arguments:
+
+- `<CANDIDATE>` (required): The candidate's snapshot id, from `carbon cut prepare`
+
+Options:
+
+- `--failure`: Report a failure: it satisfies nothing and is shown with its note
+- `--note <NOTE>`: Why, 1 to 1,024 characters
 
 ### `carbon cut list`
 

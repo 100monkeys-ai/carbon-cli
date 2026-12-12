@@ -1,6 +1,6 @@
 //! The Carbon MCP API catalog as canonical JSON (ADR-0004 D6, ADR-0009).
 //!
-//! The Carbon MCP API is exactly the SCM tools: the 58 tools the role table
+//! The Carbon MCP API is exactly the SCM tools: the 60 tools the role table
 //! of specification chapter 8.2 names (R8.3a), with no resource and no
 //! prompt (ADR-0009 D1). A server marks each of them in `tools/list` with
 //! `_meta["carbon-scm.com/api"]` set to the API version it serves, and marks
@@ -44,7 +44,7 @@ pub const API_META_KEY: &str = "carbon-scm.com/api";
 /// The SCM tools: the Carbon MCP API this carbon speaks, by the rows of
 /// specification chapter 8.2's role table (R8.3a). `api/catalog.json` holds
 /// exactly these (ADR-0009 D4).
-pub const SCM_TOOLS: [&str; 58] = [
+pub const SCM_TOOLS: [&str; 60] = [
     // viewer: every read, and lanes.approve
     "trees.get",
     "trees.materialize",
@@ -73,6 +73,7 @@ pub const SCM_TOOLS: [&str; 58] = [
     "archives.deploy_status",
     "chain.verify",
     "lanes.approve",
+    "snapshots.approve",
     // editor: every write that lands or stores
     "trees.put",
     "trees.apply_patch",
@@ -92,6 +93,7 @@ pub const SCM_TOOLS: [&str; 58] = [
     "lanes.resolve",
     "lanes.drop_patch",
     "lanes.import_patch",
+    "snapshots.prepare",
     "snapshots.cut",
     "archives.render",
     // admin
@@ -356,7 +358,7 @@ pub fn api_surface_failures(v: &Value) -> Vec<String> {
 }
 
 /// Check a catalog file's bytes: format, canonical form, hash, that its
-/// surface is exactly the Carbon MCP API (the 58 SCM tools, ADR-0009 D1),
+/// surface is exactly the Carbon MCP API (the 60 SCM tools, ADR-0009 D1),
 /// and that its `api_version` is `client`, the Carbon MCP API version this
 /// carbon speaks (ADR-0004 D6). A catalog without an `api_version` passes
 /// with a note: its server advertised none.
@@ -522,9 +524,9 @@ mod tests {
     }
 
     #[test]
-    fn scm_tools_are_the_58_of_the_specification_once_each() {
+    fn scm_tools_are_the_60_of_the_specification_once_each() {
         let set: std::collections::BTreeSet<&str> = SCM_TOOLS.iter().copied().collect();
-        assert_eq!(set.len(), 58);
+        assert_eq!(set.len(), 60);
     }
 
     #[test]
@@ -584,7 +586,7 @@ mod tests {
         assert!(
             r.failures
                 .iter()
-                .any(|f| f.contains("lacks 1 of the 58") && f.contains("hooks.test")),
+                .any(|f| f.contains("lacks 1 of the 60") && f.contains("hooks.test")),
             "{r:?}"
         );
         assert!(r.failures.iter().any(|f| f.contains("pages.read")), "{r:?}");

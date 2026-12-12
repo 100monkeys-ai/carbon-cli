@@ -108,7 +108,7 @@ pub enum Command {
     Tools,
     /// The Carbon MCP API catalog as canonical JSON: capture it, check a file
     /// offline, or compare a file with the server (ADR-0004 D6). The API is
-    /// the 58 SCM tools a server marks in tools/list (ADR-0009).
+    /// the 60 SCM tools a server marks in tools/list (ADR-0009).
     Api {
         #[command(subcommand)]
         cmd: ApiCmd,
@@ -132,7 +132,8 @@ pub enum Command {
         #[command(subcommand)]
         cmd: LaneCmd,
     },
-    /// Cut a sealed snapshot of the workspace (snapshots.cut), or read cut notes.
+    /// Cut a sealed snapshot of the workspace (snapshots.cut), prepare and
+    /// approve a gated cut's candidate, or read cut notes.
     Cut(CutArgs),
     /// The git archive, Carbon's phenotype: render, push, publish, verify, deploy status.
     Archive {
@@ -206,7 +207,7 @@ pub enum ApiCmd {
         out: Option<PathBuf>,
     },
     /// Check a catalog file offline: its format, its canonical form, its
-    /// catalog_sha256, that it holds exactly the 58 SCM tools, and that its
+    /// catalog_sha256, that it holds exactly the 60 SCM tools, and that its
     /// api_version is this carbon's. Exit 3 when any check fails.
     Verify {
         /// The catalog file.
@@ -561,6 +562,11 @@ pub enum LaneCmd {
 pub struct CutArgs {
     /// Name the snapshot with this cut (a cut never moves).
     pub name: Option<String>,
+    /// Name this prepared candidate (snapshots.prepare) instead of taking a
+    /// new snapshot: refused until every `.cut-rules` row matching its cut
+    /// name is satisfied. NAME, if given, must be the candidate's.
+    #[arg(long, value_name = "SNAPSHOT_ID")]
+    pub candidate: Option<String>,
     #[command(subcommand)]
     pub cmd: Option<CutCmd>,
 }
@@ -584,6 +590,26 @@ pub enum CutCmd {
         /// Start at this note (from a previous answer's next_offset).
         #[arg(long)]
         offset: Option<u64>,
+    },
+    /// Prepare a candidate for a cut that `.cut-rules` gates
+    /// (snapshots.prepare): a sealed snapshot that names no cut until it is
+    /// approved and named with `carbon cut <name> --candidate <id>`.
+    Prepare {
+        /// The cut name the candidate is prepared for.
+        name: String,
+    },
+    /// Approve a prepared candidate (snapshots.approve), bound to its
+    /// manifest hash: as yourself, as a gate's execution, or as a check
+    /// through a token labelled with the check's name.
+    Approve {
+        /// The candidate's snapshot id, from `carbon cut prepare`.
+        candidate: String,
+        /// Report a failure: it satisfies nothing and is shown with its note.
+        #[arg(long)]
+        failure: bool,
+        /// Why, 1 to 1,024 characters.
+        #[arg(long)]
+        note: Option<String>,
     },
     /// The workspace's cuts, newest first (cuts.list).
     List {
@@ -2157,9 +2183,28 @@ async fn cut_cmd(ctx: &Ctx, a: CutArgs) -> Result<ExitCode> {
             put(&mut m, "offset", offset.map(|o| json!(o)));
             ("cuts.list", m)
         }
+        Some(CutCmd::Prepare { name }) => {
+            let mut m = Map::new();
+            m.insert("name".into(), json!(name));
+            ("snapshots.prepare", m)
+        }
+        Some(CutCmd::Approve {
+            candidate,
+            failure,
+            note,
+        }) => {
+            let mut m = Map::new();
+            m.insert("candidate".into(), json!(candidate));
+            if failure {
+                m.insert("conclusion".into(), json!("failure"));
+            }
+            put(&mut m, "note", note.map(|n| json!(n)));
+            ("snapshots.approve", m)
+        }
         None => {
             let mut m = Map::new();
             put(&mut m, "name", a.name.map(|n| json!(n)));
+            put(&mut m, "candidate", a.candidate.map(|c| json!(c)));
             ("snapshots.cut", m)
         }
     };

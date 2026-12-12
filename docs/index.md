@@ -59,6 +59,9 @@ carbon lane land fix/typo --intent "fix: a typo"
 | `carbon lane list [--status open\|landed\|merged\|abandoned\|all]` | `lanes.list` | the workspace's lanes, newest first |
 | `carbon lane create\|get\|diff\|conflicts\|approve\|land\|abandon` | `lanes.*` | lanes |
 | `carbon cut [<name>]` | `snapshots.cut` | a sealed snapshot of the workspace; a cut never moves |
+| `carbon cut prepare <name>` | `snapshots.prepare` | a candidate for a cut that `.cut-rules` gates: sealed, named by nothing yet |
+| `carbon cut approve <candidate> [--failure] [--note <why>]` | `snapshots.approve` | approve a candidate, or report a failure, bound to its manifest hash |
+| `carbon cut [<name>] --candidate <id>` | `snapshots.cut` | name an approved candidate; refused until every matching rule is satisfied |
 | `carbon cut notes --to <cut> [--from <cut>]` / `carbon cut list` | `cuts.notes` / `cuts.list` | notes from changeset intents; the cuts |
 | `carbon archive render\|push\|verify\|deploy-status` | `archives.*` | the git phenotype |
 | `carbon archive publish --cut <cut> [TREE...] [--wait]` | `archives.render` + `archives.push` | render a cut and push it, for each tree |
