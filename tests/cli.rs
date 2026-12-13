@@ -1277,3 +1277,63 @@ async fn cut_prepares_approves_and_names_a_candidate() {
     assert!(calls[4].1.get("name").is_none());
     assert_eq!(calls[4].1["candidate"], id);
 }
+
+/// `carbon import git` starts the import, follows it through imports.get
+/// until it ends, and prints its report; a failed import exits 1.
+#[tokio::test]
+async fn import_git_starts_follows_and_reports() {
+    for (end, code) in [("completed", 0), ("failed", 1)] {
+        let mut tools = CARBON_TOOLS.to_vec();
+        tools.extend(["imports.start_git", "imports.get"]);
+        let mock = Mock::builder()
+            .tools(&tools)
+            .start(move |_, _| {
+                handler(move |name, args| match name {
+                    "imports.start_git" => Reply::Json(json!({
+                        "import_id": "i-1", "status": "pending", "root": args["root"],
+                        "totals": {"created": 0, "skipped": 0, "failed": 0}, "report": {},
+                    })),
+                    "imports.get" => Reply::Json(json!({
+                        "import_id": args["import_id"], "status": end, "root": "scratch/r",
+                        "totals": {"created": 3, "skipped": 0, "failed": 0},
+                        "report": {"history": {"carried": true, "commits": 2, "replayed": 2,
+                            "unchanged": 0, "overCap": 0, "firstCommit": "aaa", "lastCommit": "bbb"}},
+                        "error": null,
+                    })),
+                    other => Reply::Error(format!("unexpected {other}")),
+                })
+            })
+            .await;
+        let r = carbon(
+            &mock.url,
+            &[
+                "-w",
+                "ws",
+                "import",
+                "git",
+                "https://gitlab.com/o/r.git",
+                "--into",
+                "scratch/r",
+                "--history",
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(r.code, code, "{}\n{}", r.stdout, r.stderr);
+        assert!(
+            r.stdout.contains(&format!(
+                "import i-1: {end}, 3 created, 0 skipped, 0 failed"
+            )),
+            "{}",
+            r.stdout
+        );
+        assert!(r.stdout.contains("history: 2 of 2 commits"), "{}", r.stdout);
+        let calls = mock.tool_calls();
+        assert_eq!(calls[0].0, "imports.start_git");
+        assert_eq!(calls[0].1["landing"], "tree");
+        assert_eq!(calls[0].1["history"], true);
+        assert_eq!(calls[0].1["workspace"], "ws");
+        assert_eq!(calls[1].0, "imports.get");
+        assert_eq!(calls[1].1["import_id"], "i-1");
+    }
+}

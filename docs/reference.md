@@ -717,6 +717,35 @@ Options:
 - `--dry-run`: Validate every line and report what would be imported; write nothing
 - `--batch <BATCH>` (default `5000`): Lines sent per call (1 to 50000)
 
+## `carbon import`
+
+Carbon Forge imports: a git repository into this workspace. Imports are Carbon Forge's own tools, not part of the Carbon MCP API; a server without them refuses the call
+
+```text
+carbon import [OPTIONS] <COMMAND>
+```
+
+### `carbon import git`
+
+Import a git repository from any public endpoint (imports.start_git): https://, ssh:// or user@host:path, or git://. Without --into, its files land as pages, media and library files; with --into, as one code tree at that path, onto the trunk. Waits for the import and prints its report; exit 1 when it failed. Needs editor. For a private repository, a wiki or a docs site, call imports.start_git with `carbon call`
+
+```text
+carbon import git [OPTIONS] <URL>
+```
+
+Arguments:
+
+- `<URL>` (required): The repository's url
+
+Options:
+
+- `--ref <REF>`: A branch or tag; the default branch when omitted
+- `--into <TREE PATH>`: Land the repository as one code tree at this path
+- `--history`: Replay the ref's first-parent history, one changeset per commit, each carrying its commit's message and the original commit id. Without it the tree is the tip alone
+- `--branch <BRANCH>`: A branch to bring in as a lane beside the history (repeatable)
+- `--cut-from-tag`: Take a cut named after the newest tag at the end, when it names the tip
+- `--no-wait`: Print the import's id and return without waiting for it
+
 ## `carbon call`
 
 Call any tool the server offers: `carbon call <tool> '<json arguments>'`

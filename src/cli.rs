@@ -152,6 +152,13 @@ pub enum Command {
         #[command(subcommand)]
         cmd: LedgerCmd,
     },
+    /// Carbon Forge imports: a git repository into this workspace. Imports
+    /// are Carbon Forge's own tools, not part of the Carbon MCP API; a server
+    /// without them refuses the call.
+    Import {
+        #[command(subcommand)]
+        cmd: ImportCmd,
+    },
     /// Call any tool the server offers: `carbon call <tool> '<json arguments>'`.
     Call(CallArgs),
     /// Run a command with this server's token, server and workspace in its
@@ -178,6 +185,44 @@ pub enum LedgerCmd {
     /// The file is read and sent in batches; the first bad line stops the
     /// import and is named by its line number in the file. Needs ledger admin.
     Import(LedgerImportArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ImportCmd {
+    /// Import a git repository from any public endpoint (imports.start_git):
+    /// https://, ssh:// or user@host:path, or git://. Without --into, its
+    /// files land as pages, media and library files; with --into, as one
+    /// code tree at that path, onto the trunk. Waits for the import and
+    /// prints its report; exit 1 when it failed. Needs editor. For a private
+    /// repository, a wiki or a docs site, call imports.start_git with
+    /// `carbon call`.
+    Git(ImportGitArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ImportGitArgs {
+    /// The repository's url.
+    pub url: String,
+    /// A branch or tag; the default branch when omitted.
+    #[arg(long = "ref", value_name = "REF")]
+    pub git_ref: Option<String>,
+    /// Land the repository as one code tree at this path.
+    #[arg(long, value_name = "TREE PATH")]
+    pub into: Option<String>,
+    /// Replay the ref's first-parent history, one changeset per commit, each
+    /// carrying its commit's message and the original commit id. Without it
+    /// the tree is the tip alone.
+    #[arg(long, requires = "into")]
+    pub history: bool,
+    /// A branch to bring in as a lane beside the history (repeatable).
+    #[arg(long = "branch", value_name = "BRANCH", requires = "history")]
+    pub branches: Vec<String>,
+    /// Take a cut named after the newest tag at the end, when it names the tip.
+    #[arg(long, requires = "history")]
+    pub cut_from_tag: bool,
+    /// Print the import's id and return without waiting for it.
+    #[arg(long)]
+    pub no_wait: bool,
 }
 
 #[derive(Debug, Args)]
@@ -969,6 +1014,9 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         },
         Command::Ledger { cmd } => match cmd {
             LedgerCmd::Import(a) => ledger_import_cmd(&ctx, a).await,
+        },
+        Command::Import { cmd } => match cmd {
+            ImportCmd::Git(a) => import_git_cmd(&ctx, a).await,
         },
         Command::Call(a) => call_cmd(&ctx, a).await,
         Command::Exec(a) => exec_cmd(&ctx, a).await,
@@ -2748,6 +2796,129 @@ async fn ledger_import_cmd(ctx: &Ctx, a: LedgerImportArgs) -> Result<ExitCode> {
     })
 }
 
+/// The arguments `carbon import git` sends to imports.start_git.
+fn import_git_args(a: &ImportGitArgs) -> Value {
+    let mut args = json!({ "url": a.url });
+    if let Some(r) = &a.git_ref {
+        args["ref"] = json!(r);
+    }
+    if let Some(into) = &a.into {
+        args["landing"] = json!("tree");
+        args["root"] = json!(into);
+        args["history"] = json!(a.history);
+        if !a.branches.is_empty() {
+            args["branches"] = json!(a.branches);
+        }
+        if a.cut_from_tag {
+            args["cut_from_tag"] = json!(true);
+        }
+    }
+    args
+}
+
+const IMPORT_TERMINAL: [&str; 4] = ["completed", "completed_with_skips", "failed", "cancelled"];
+
+/// The lines `carbon import git` prints for a finished import.
+fn import_summary(v: &Value) -> Vec<String> {
+    let n = |x: &Value| x.as_u64().unwrap_or(0);
+    let status = v["status"].as_str().unwrap_or("unknown");
+    let t = &v["totals"];
+    let mut lines = vec![format!(
+        "import {}: {status}, {} created, {} skipped, {} failed",
+        v["import_id"].as_str().unwrap_or("?"),
+        n(&t["created"]),
+        n(&t["skipped"]),
+        n(&t["failed"]),
+    )];
+    if let Some(root) = v["root"].as_str() {
+        lines.push(format!("tree: {root}"));
+    }
+    let r = &v["report"];
+    let h = &r["history"];
+    if h["carried"] == json!(true) {
+        lines.push(format!(
+            "history: {} of {} commits replayed as changesets ({} unchanged, {} folded into the first), {}..{}",
+            n(&h["replayed"]),
+            n(&h["commits"]),
+            n(&h["unchanged"]),
+            n(&h["overCap"]),
+            h["firstCommit"].as_str().unwrap_or("?"),
+            h["lastCommit"].as_str().unwrap_or("?"),
+        ));
+    } else if let Some(reason) = h["reason"].as_str() {
+        lines.push(format!("history: not carried: {reason}"));
+    }
+    for b in r["branches"].as_array().into_iter().flatten() {
+        let name = b["name"].as_str().unwrap_or("?");
+        match (b["lane"].as_str(), b["refused"].as_str()) {
+            (Some(lane), _) => lines.push(format!("branch {name}: lane {lane}")),
+            (_, Some(why)) => lines.push(format!("branch {name}: not brought in: {why}")),
+            _ => {}
+        }
+    }
+    if let Some(tags) = r["tags"].as_array().filter(|t| !t.is_empty()) {
+        lines.push(format!("tags: {}", tags.len()));
+    }
+    match (r["cut"]["name"].as_str(), r["cut"]["refused"].as_str()) {
+        (Some(name), _) => lines.push(format!("cut: {name}")),
+        (_, Some(why)) => lines.push(format!("cut: none: {why}")),
+        _ => {}
+    }
+    if r["lfs"].is_object() {
+        lines.push(format!(
+            "lfs: {} fetched, {} missing (pointer kept)",
+            n(&r["lfs"]["fetched"]),
+            n(&r["lfs"]["missing"])
+        ));
+    }
+    for m in r["submodules"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "submodule {} at {}: {}",
+            m["path"].as_str().unwrap_or("?"),
+            m["commit"].as_str().unwrap_or("?"),
+            m["url"].as_str().unwrap_or("no url"),
+        ));
+    }
+    if let Some(e) = v["error"].as_str() {
+        lines.push(format!("error: {e}"));
+    }
+    lines
+}
+
+async fn import_git_cmd(ctx: &Ctx, a: ImportGitArgs) -> Result<ExitCode> {
+    let s = ctx.session().await?;
+    let started = s.call("imports.start_git", import_git_args(&a)).await?;
+    let id = started["import_id"]
+        .as_str()
+        .context("the server answered no import_id")?
+        .to_owned();
+    let mut v = started;
+    if !a.no_wait {
+        while !IMPORT_TERMINAL.contains(&v["status"].as_str().unwrap_or("")) {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            v = s
+                .call("imports.get", json!({ "import_id": id, "items_limit": 0 }))
+                .await?;
+        }
+    }
+    if ctx.json {
+        println!("{}", output::json(&v));
+    } else if a.no_wait {
+        println!("import {id}: {}", v["status"].as_str().unwrap_or("pending"));
+    } else {
+        for line in import_summary(&v) {
+            println!("{line}");
+        }
+    }
+    Ok(
+        if v["status"] == json!("failed") || v["status"] == json!("cancelled") {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        },
+    )
+}
+
 async fn call_cmd(ctx: &Ctx, a: CallArgs) -> Result<ExitCode> {
     let raw = match (&a.arguments, &a.args_file) {
         (Some(text), _) => text.clone().into_bytes(),
@@ -2783,6 +2954,127 @@ mod tests {
     fn parse(args: &[&str]) -> (Cli, ArgMatches) {
         let m = Cli::command().try_get_matches_from(args).unwrap();
         (Cli::from_arg_matches(&m).unwrap(), m)
+    }
+
+    #[test]
+    fn import_git_parses_and_maps_to_the_tool() {
+        let (cli, _) = parse(&[
+            "carbon",
+            "import",
+            "git",
+            "https://gitlab.com/o/r.git",
+            "--into",
+            "scratch/r",
+            "--history",
+            "--branch",
+            "dev",
+            "--branch",
+            "next",
+            "--cut-from-tag",
+            "--ref",
+            "main",
+        ]);
+        let Command::Import {
+            cmd: ImportCmd::Git(a),
+        } = cli.command
+        else {
+            panic!("not import git");
+        };
+        assert_eq!(
+            import_git_args(&a),
+            json!({
+                "url": "https://gitlab.com/o/r.git",
+                "ref": "main",
+                "landing": "tree",
+                "root": "scratch/r",
+                "history": true,
+                "branches": ["dev", "next"],
+                "cut_from_tag": true,
+            })
+        );
+    }
+
+    #[test]
+    fn import_git_takes_the_tip_alone_without_history_and_entities_without_into() {
+        let (cli, _) = parse(&["carbon", "import", "git", "git://h/r", "--into", "t"]);
+        let Command::Import {
+            cmd: ImportCmd::Git(a),
+        } = cli.command
+        else {
+            panic!("not import git");
+        };
+        assert_eq!(
+            import_git_args(&a),
+            json!({"url": "git://h/r", "landing": "tree", "root": "t", "history": false})
+        );
+        let (cli, _) = parse(&["carbon", "import", "git", "git://h/r"]);
+        let Command::Import {
+            cmd: ImportCmd::Git(a),
+        } = cli.command
+        else {
+            panic!("not import git");
+        };
+        assert_eq!(import_git_args(&a), json!({"url": "git://h/r"}));
+    }
+
+    #[test]
+    fn import_git_history_needs_a_tree() {
+        for args in [
+            vec!["carbon", "import", "git", "u", "--history"],
+            vec![
+                "carbon", "import", "git", "u", "--into", "t", "--branch", "b",
+            ],
+        ] {
+            assert!(
+                Cli::command().try_get_matches_from(&args).is_err(),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn import_summary_names_the_history_and_the_rest() {
+        let lines = import_summary(&json!({
+            "import_id": "i-1",
+            "status": "completed_with_skips",
+            "root": "scratch/r",
+            "totals": {"created": 12, "skipped": 1, "failed": 0},
+            "report": {
+                "history": {"carried": true, "commits": 9, "replayed": 8, "unchanged": 1,
+                            "overCap": 0, "firstCommit": "aaa", "lastCommit": "bbb"},
+                "branches": [{"name": "dev", "lane": "import/dev", "commit": "c"},
+                             {"name": "gone", "refused": "No such branch."}],
+                "tags": [{"name": "v1", "commit": "bbb"}],
+                "cut": {"name": "v1", "snapshotId": "s"},
+                "lfs": {"fetched": 2, "missing": 1},
+                "submodules": [{"path": "vendor/lib", "commit": "ddd", "url": "https://h/lib.git"}],
+            },
+            "error": null,
+        }));
+        assert_eq!(
+            lines,
+            vec![
+                "import i-1: completed_with_skips, 12 created, 1 skipped, 0 failed",
+                "tree: scratch/r",
+                "history: 8 of 9 commits replayed as changesets (1 unchanged, 0 folded into the first), aaa..bbb",
+                "branch dev: lane import/dev",
+                "branch gone: not brought in: No such branch.",
+                "tags: 1",
+                "cut: v1",
+                "lfs: 2 fetched, 1 missing (pointer kept)",
+                "submodule vendor/lib at ddd: https://h/lib.git",
+            ]
+        );
+        let failed = import_summary(&json!({
+            "import_id": "i-2", "status": "failed", "totals": {"created": 0, "skipped": 0, "failed": 0},
+            "report": {"history": {"carried": false, "reason": "A tree landing on a lane takes the tip."}},
+            "error": "The host refused the clone.", "root": null,
+        }));
+        assert_eq!(
+            failed[1],
+            "history: not carried: A tree landing on a lane takes the tip."
+        );
+        assert_eq!(failed[2], "error: The host refused the clone.");
     }
 
     #[test]
