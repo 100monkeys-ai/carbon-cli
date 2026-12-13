@@ -113,7 +113,7 @@ pub enum Command {
         #[command(subcommand)]
         cmd: ApiCmd,
     },
-    /// Read a code tree.
+    /// Read a code tree; archive it or move it to the trash.
     Tree {
         #[command(subcommand)]
         cmd: TreeCmd,
@@ -145,9 +145,9 @@ pub enum Command {
         #[command(subcommand)]
         cmd: SealCmd,
     },
-    /// Carbon Forge ledgers: bulk import of JSON Lines. Ledgers are Carbon
-    /// Forge's own object, not part of the Carbon MCP API; a server without
-    /// them refuses the call.
+    /// Carbon Forge ledgers: bulk import of JSON Lines, archive and the
+    /// trash. Ledgers are Carbon Forge's own object, not part of the Carbon
+    /// MCP API; a server without them refuses the call.
     Ledger {
         #[command(subcommand)]
         cmd: LedgerCmd,
@@ -185,6 +185,51 @@ pub enum LedgerCmd {
     /// The file is read and sent in batches; the first bad line stops the
     /// import and is named by its line number in the file. Needs ledger admin.
     Import(LedgerImportArgs),
+    /// Archive a ledger (ledgers.archive): read-only, out of the ledger list,
+    /// search and the graph, every entry still readable. Never purged. Needs
+    /// editor.
+    Archive(LifecycleNoteArgs),
+    /// Make an archived ledger writable again (ledgers.unarchive). Needs editor.
+    Unarchive(LifecycleNoteArgs),
+    /// Move a ledger to the trash with its entries (ledgers.soft_delete);
+    /// `restore` brings it back until the workspace's retention window ends.
+    /// Refused while it is archived. Needs editor.
+    Delete(LedgerOneArgs),
+    /// Restore a ledger from the trash, by the path or UUID it had
+    /// (ledgers.restore). Needs editor.
+    Restore(LedgerOneArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LedgerOneArgs {
+    /// The ledger, by path or UUID.
+    pub ledger: String,
+}
+
+#[derive(Debug, Args)]
+pub struct LifecycleNoteArgs {
+    /// The ledger, by path or UUID.
+    pub ledger: String,
+    /// Why, kept with the audit record.
+    #[arg(long)]
+    pub note: Option<String>,
+}
+
+/// A code tree's archive and trash (Carbon Forge's own tools, not the
+/// Carbon MCP API).
+#[derive(Debug, Args)]
+pub struct TreeLifecycleArgs {
+    /// The tree (path or UUID); defaults to --tree.
+    pub tree: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct TreeArchiveArgs {
+    /// The tree (path or UUID); defaults to --tree.
+    pub tree: Option<String>,
+    /// Why, kept with the audit record.
+    #[arg(long)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -351,6 +396,21 @@ pub enum TreeCmd {
     Grep(TreeGrepArgs),
     /// Same as `carbon materialize`.
     Materialize(MaterializeArgs),
+    /// Archive a tree (trees.archive): read-only, out of the code index,
+    /// files.list and perspectives, still read by path and captured by every
+    /// cut. Never purged. Refused while an open lane changes it. A Carbon
+    /// Forge tool, not part of the Carbon MCP API. Needs editor.
+    Archive(TreeArchiveArgs),
+    /// Make an archived tree writable again (trees.unarchive). Needs editor.
+    Unarchive(TreeArchiveArgs),
+    /// Move a tree to the trash (trees.soft_delete); `restore` brings it back
+    /// until the workspace's retention window ends, and a tree a cut names is
+    /// never purged. Refused while it is archived, while an open lane changes
+    /// it, or while it has an archive remote. Needs editor.
+    Delete(TreeLifecycleArgs),
+    /// Restore a tree from the trash, by the path or UUID it had
+    /// (trees.restore). Needs editor.
+    Restore(TreeLifecycleArgs),
 }
 
 #[derive(Debug, Args)]
@@ -999,6 +1059,18 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             TreeCmd::Get(a) => tree_get(&ctx, a).await,
             TreeCmd::Grep(a) => tree_grep(&ctx, a).await,
             TreeCmd::Materialize(a) => materialize_cmd(&ctx, a).await,
+            TreeCmd::Archive(a) => {
+                tree_lifecycle(&ctx, "trees.archive", a.tree.as_deref(), a.note).await
+            }
+            TreeCmd::Unarchive(a) => {
+                tree_lifecycle(&ctx, "trees.unarchive", a.tree.as_deref(), a.note).await
+            }
+            TreeCmd::Delete(a) => {
+                tree_lifecycle(&ctx, "trees.soft_delete", a.tree.as_deref(), None).await
+            }
+            TreeCmd::Restore(a) => {
+                tree_lifecycle(&ctx, "trees.restore", a.tree.as_deref(), None).await
+            }
         },
         Command::Materialize(a) => materialize_cmd(&ctx, a).await,
         Command::Blob { cmd } => blob_cmd(&ctx, cmd).await,
@@ -1016,6 +1088,18 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         },
         Command::Ledger { cmd } => match cmd {
             LedgerCmd::Import(a) => ledger_import_cmd(&ctx, a).await,
+            LedgerCmd::Archive(a) => {
+                ledger_lifecycle(&ctx, "ledgers.archive", &a.ledger, a.note).await
+            }
+            LedgerCmd::Unarchive(a) => {
+                ledger_lifecycle(&ctx, "ledgers.unarchive", &a.ledger, a.note).await
+            }
+            LedgerCmd::Delete(a) => {
+                ledger_lifecycle(&ctx, "ledgers.soft_delete", &a.ledger, None).await
+            }
+            LedgerCmd::Restore(a) => {
+                ledger_lifecycle(&ctx, "ledgers.restore", &a.ledger, None).await
+            }
         },
         Command::Import { cmd } => match cmd {
             ImportCmd::Git(a) => import_git_cmd(&ctx, a).await,
@@ -2717,6 +2801,39 @@ impl ImportTotals {
             "error": self.error.as_ref().map(|(line, message)| json!({"line": line, "message": message})),
         })
     }
+}
+
+/// A ledger's archive or trash: one call, its answer printed.
+async fn ledger_lifecycle(
+    ctx: &Ctx,
+    tool: &str,
+    ledger: &str,
+    note: Option<String>,
+) -> Result<ExitCode> {
+    let s = ctx.session().await?;
+    let mut args = Map::new();
+    args.insert("ledger".into(), json!(ledger));
+    put(&mut args, "note", note.map(|n| json!(n)));
+    let v = s.call(tool, Value::Object(args)).await?;
+    emit(ctx.json, &v, output::summary);
+    ok()
+}
+
+/// A code tree's archive or trash: one call, its answer printed.
+async fn tree_lifecycle(
+    ctx: &Ctx,
+    tool: &str,
+    tree: Option<&str>,
+    note: Option<String>,
+) -> Result<ExitCode> {
+    let tree = ctx.tree(tree)?;
+    let s = ctx.session().await?;
+    let mut args = Map::new();
+    args.insert("path_or_id".into(), json!(tree));
+    put(&mut args, "note", note.map(|n| json!(n)));
+    let v = s.call(tool, Value::Object(args)).await?;
+    emit(ctx.json, &v, output::summary);
+    ok()
 }
 
 async fn ledger_import_cmd(ctx: &Ctx, a: LedgerImportArgs) -> Result<ExitCode> {

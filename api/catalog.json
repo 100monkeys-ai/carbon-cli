@@ -1,6 +1,6 @@
 {
-  "api_version": "1.4.0",
-  "catalog_sha256": "b262b2b1be3b0964a6cb17788beaf39a4673ecabdbdeb319a5e31610a7fb8c43",
+  "api_version": "1.5.0",
+  "catalog_sha256": "930e6365112571dc416fe008af7720785553a7adde7ea3a933af043ef23a4524",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.4.0"
+    "version": "1.5.0"
   },
   "tools": [
     {
@@ -996,7 +996,12 @@
                 "snapshot.reverted",
                 "tag.created",
                 "tag.merged",
+                "tree.archived",
+                "tree.deleted",
+                "tree.purged_from_trash",
+                "tree.restored",
                 "tree.revised",
+                "tree.unarchived",
                 "tree.visibility_changed",
                 "workspace.bulk_visibility_set",
                 "workspace.grounding_updated",
@@ -1048,7 +1053,7 @@
               ],
               "type": "string"
             },
-            "maxItems": 103,
+            "maxItems": 108,
             "minItems": 1,
             "type": "array"
           },

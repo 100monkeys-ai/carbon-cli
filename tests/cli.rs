@@ -136,6 +136,91 @@ async fn every_command_passes_the_workspace() {
     assert_eq!(calls[9].1["cut"], "v1");
 }
 
+/// Carbon Forge ADR-0220: a ledger and a code tree are archived,
+/// unarchived, moved to the trash and restored, each with one call. The
+/// tree defaults to --tree.
+#[tokio::test]
+async fn ledger_and_tree_lifecycle_are_one_call_each() {
+    let mut tools: Vec<&str> = CARBON_TOOLS.to_vec();
+    tools.extend(LIFECYCLE_TOOLS);
+    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
+    let runs: Vec<Vec<&str>> = vec![
+        vec![
+            "-w", "ws-9", "ledger", "archive", "ops/log", "--note", "done",
+        ],
+        vec!["-w", "ws-9", "ledger", "unarchive", "ops/log"],
+        vec!["-w", "ws-9", "ledger", "delete", "ops/log"],
+        vec!["-w", "ws-9", "ledger", "restore", "ops/log"],
+        vec![
+            "-w",
+            "ws-9",
+            "tree",
+            "archive",
+            "scratch/a",
+            "--note",
+            "old",
+        ],
+        vec!["-w", "ws-9", "--tree", "scratch/b", "tree", "unarchive"],
+        vec!["-w", "ws-9", "tree", "delete", "scratch/a"],
+        vec!["-w", "ws-9", "tree", "restore", "scratch/a", "--json"],
+    ];
+    for args in &runs {
+        let r = carbon(&mock.url, args, &[]).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let calls = mock.tool_calls();
+    let got: Vec<(String, Value)> = calls
+        .into_iter()
+        .map(|(t, mut a)| {
+            a.as_object_mut().unwrap().remove("workspace");
+            (t, a)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "ledgers.archive".into(),
+                json!({"ledger": "ops/log", "note": "done"})
+            ),
+            ("ledgers.unarchive".into(), json!({"ledger": "ops/log"})),
+            ("ledgers.soft_delete".into(), json!({"ledger": "ops/log"})),
+            ("ledgers.restore".into(), json!({"ledger": "ops/log"})),
+            (
+                "trees.archive".into(),
+                json!({"path_or_id": "scratch/a", "note": "old"})
+            ),
+            ("trees.unarchive".into(), json!({"path_or_id": "scratch/b"})),
+            (
+                "trees.soft_delete".into(),
+                json!({"path_or_id": "scratch/a"})
+            ),
+            ("trees.restore".into(), json!({"path_or_id": "scratch/a"})),
+        ]
+    );
+}
+
+const LIFECYCLE_TOOLS: &[&str] = &[
+    "ledgers.archive",
+    "ledgers.unarchive",
+    "ledgers.soft_delete",
+    "ledgers.restore",
+    "trees.archive",
+    "trees.unarchive",
+    "trees.soft_delete",
+    "trees.restore",
+];
+
+#[tokio::test]
+async fn a_tree_lifecycle_command_needs_a_tree() {
+    let mut tools: Vec<&str> = CARBON_TOOLS.to_vec();
+    tools.extend(LIFECYCLE_TOOLS);
+    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
+    let r = carbon(&mock.url, &["-w", "ws-9", "tree", "archive"], &[]).await;
+    assert_ne!(r.code, 0);
+    assert!(mock.tool_calls().is_empty());
+}
+
 #[tokio::test]
 async fn the_workspace_can_come_from_the_environment() {
     let mock = echo_server().await;

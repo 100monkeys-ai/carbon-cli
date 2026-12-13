@@ -181,7 +181,7 @@ Arguments:
 
 ## `carbon tree`
 
-Read a code tree
+Read a code tree; archive it or move it to the trash
 
 ```text
 carbon tree [OPTIONS] <COMMAND>
@@ -261,6 +261,62 @@ Options:
 - `--surface <SURFACE>`: Answer only if the tree's surface is this one (code, adr, public-docs, internal)
 - `--jobs <JOBS>` (default `8`): Parallel downloads
 - `--no-marker`: Write no .carbon/materialized.json (which lets `carbon patch` refuse a stale upload)
+
+### `carbon tree archive`
+
+Archive a tree (trees.archive): read-only, out of the code index, files.list and perspectives, still read by path and captured by every cut. Never purged. Refused while an open lane changes it. A Carbon Forge tool, not part of the Carbon MCP API. Needs editor
+
+```text
+carbon tree archive [OPTIONS] [TREE]
+```
+
+Arguments:
+
+- `<TREE>`: The tree (path or UUID); defaults to --tree
+
+Options:
+
+- `--note <NOTE>`: Why, kept with the audit record
+
+### `carbon tree unarchive`
+
+Make an archived tree writable again (trees.unarchive). Needs editor
+
+```text
+carbon tree unarchive [OPTIONS] [TREE]
+```
+
+Arguments:
+
+- `<TREE>`: The tree (path or UUID); defaults to --tree
+
+Options:
+
+- `--note <NOTE>`: Why, kept with the audit record
+
+### `carbon tree delete`
+
+Move a tree to the trash (trees.soft_delete); `restore` brings it back until the workspace's retention window ends, and a tree a cut names is never purged. Refused while it is archived, while an open lane changes it, or while it has an archive remote. Needs editor
+
+```text
+carbon tree delete [OPTIONS] [TREE]
+```
+
+Arguments:
+
+- `<TREE>`: The tree (path or UUID); defaults to --tree
+
+### `carbon tree restore`
+
+Restore a tree from the trash, by the path or UUID it had (trees.restore). Needs editor
+
+```text
+carbon tree restore [OPTIONS] [TREE]
+```
+
+Arguments:
+
+- `<TREE>`: The tree (path or UUID); defaults to --tree
 
 ## `carbon materialize`
 
@@ -693,7 +749,7 @@ Options:
 
 ## `carbon ledger`
 
-Carbon Forge ledgers: bulk import of JSON Lines. Ledgers are Carbon Forge's own object, not part of the Carbon MCP API; a server without them refuses the call
+Carbon Forge ledgers: bulk import of JSON Lines, archive and the trash. Ledgers are Carbon Forge's own object, not part of the Carbon MCP API; a server without them refuses the call
 
 ```text
 carbon ledger [OPTIONS] <COMMAND>
@@ -716,6 +772,62 @@ Options:
 
 - `--dry-run`: Validate every line and report what would be imported; write nothing
 - `--batch <BATCH>` (default `1000`): Lines sent per call (1 to 50000). Each call is one request the server must finish within a deploy's drain, so the default keeps it to about two minutes on a loaded server
+
+### `carbon ledger archive`
+
+Archive a ledger (ledgers.archive): read-only, out of the ledger list, search and the graph, every entry still readable. Never purged. Needs editor
+
+```text
+carbon ledger archive [OPTIONS] <LEDGER>
+```
+
+Arguments:
+
+- `<LEDGER>` (required): The ledger, by path or UUID
+
+Options:
+
+- `--note <NOTE>`: Why, kept with the audit record
+
+### `carbon ledger unarchive`
+
+Make an archived ledger writable again (ledgers.unarchive). Needs editor
+
+```text
+carbon ledger unarchive [OPTIONS] <LEDGER>
+```
+
+Arguments:
+
+- `<LEDGER>` (required): The ledger, by path or UUID
+
+Options:
+
+- `--note <NOTE>`: Why, kept with the audit record
+
+### `carbon ledger delete`
+
+Move a ledger to the trash with its entries (ledgers.soft_delete); `restore` brings it back until the workspace's retention window ends. Refused while it is archived. Needs editor
+
+```text
+carbon ledger delete [OPTIONS] <LEDGER>
+```
+
+Arguments:
+
+- `<LEDGER>` (required): The ledger, by path or UUID
+
+### `carbon ledger restore`
+
+Restore a ledger from the trash, by the path or UUID it had (ledgers.restore). Needs editor
+
+```text
+carbon ledger restore [OPTIONS] <LEDGER>
+```
+
+Arguments:
+
+- `<LEDGER>` (required): The ledger, by path or UUID
 
 ## `carbon import`
 
