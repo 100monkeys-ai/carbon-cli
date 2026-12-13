@@ -1,6 +1,6 @@
 {
-  "api_version": "1.5.0",
-  "catalog_sha256": "930e6365112571dc416fe008af7720785553a7adde7ea3a933af043ef23a4524",
+  "api_version": "1.6.0",
+  "catalog_sha256": "e1447e9e0e0daac8eba302db6b63539fcd9983d64c5588e0191876baff9398b8",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.5.0"
+    "version": "1.6.0"
   },
   "tools": [
     {
@@ -1255,10 +1255,23 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Approve an open lane (`lane`: its id or label) as yourself, bound to its composition hash now, with an optional `note`. On a protected trunk with a .landing-rules page, lanes.land needs a live approval from every approver of each rule a touched path matches; any later patch, resolution or trunk move under the lane makes an approval stale. Audited as lane.approved.",
+      "description": "Approve an open lane (`lane`: id or label) as yourself at its composition hash now, with a `conclusion` (success, the default, or failure) and an optional `note`; a `composition_hash` the lane is no longer at is refused. lanes.land under .landing-rules needs a live success from each matched rule's approvers, gate and check (<owner user id>:<label>). Audited as lane.approved.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "composition_hash": {
+            "description": "The lane's composition hash the caller reviewed or tested (64 lowercase hex); refused when the lane is no longer at it.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "conclusion": {
+            "description": "What the approval reports; only a live success satisfies a rule. Default success.",
+            "enum": [
+              "success",
+              "failure"
+            ],
+            "type": "string"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
