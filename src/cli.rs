@@ -234,8 +234,10 @@ pub struct LedgerImportArgs {
     /// Validate every line and report what would be imported; write nothing.
     #[arg(long)]
     pub dry_run: bool,
-    /// Lines sent per call (1 to 50000).
-    #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u32).range(1..=50000))]
+    /// Lines sent per call (1 to 50000). Each call is one request the
+    /// server must finish within a deploy's drain, so the default keeps it
+    /// to about two minutes on a loaded server.
+    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=50000))]
     pub batch: u32,
 }
 
@@ -3087,7 +3089,7 @@ mod tests {
                 assert_eq!(a.ledger, "ops/log");
                 assert_eq!(a.file, PathBuf::from("-"));
                 assert!(a.dry_run);
-                assert_eq!(a.batch, 5000);
+                assert_eq!(a.batch, 1000);
             }
             other => panic!("parsed {other:?}"),
         }

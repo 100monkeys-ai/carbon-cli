@@ -715,7 +715,7 @@ Arguments:
 Options:
 
 - `--dry-run`: Validate every line and report what would be imported; write nothing
-- `--batch <BATCH>` (default `5000`): Lines sent per call (1 to 50000)
+- `--batch <BATCH>` (default `1000`): Lines sent per call (1 to 50000). Each call is one request the server must finish within a deploy's drain, so the default keeps it to about two minutes on a loaded server
 
 ## `carbon import`
 
