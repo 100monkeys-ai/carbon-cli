@@ -1,6 +1,6 @@
 {
-  "api_version": "1.6.0",
-  "catalog_sha256": "e1447e9e0e0daac8eba302db6b63539fcd9983d64c5588e0191876baff9398b8",
+  "api_version": "1.7.0",
+  "catalog_sha256": "5d4c2a3396aaa6f3199805e9c4fb721bca7f71c438d74da9f06485f5b058f9fd",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.6.0"
+    "version": "1.7.0"
   },
   "tools": [
     {
@@ -60,7 +60,7 @@
         "idempotentHint": true,
         "laneless": true
       },
-      "description": "Queue a git.push job pushing a code tree's git archive to its remote: main fast-forward, each nn/<cut> tag once. Refused, queueing nothing, with no remote, no GitHub App, or no rendered cut. rewrite_history with expect_remote_main, needed after the archive's identity changed, force-pushes a re-render of the whole history (content.archive_rewritten). Answers the job id. Workspace-admin only.",
+      "description": "Queue a git.push job pushing a code tree's archive to its remote: main fast-forward, each nn/<cut> tag once, each open lane's branch carbon/lanes/<label> per lanes. Refused with no remote, no App, or nothing to push. rewrite_history with expect_remote_main, needed after the archive's identity changed, force-pushes a re-render (content.archive_rewritten). Answers the job id. Workspace-admin only.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -151,7 +151,7 @@
         "idempotentHint": true,
         "laneless": true
       },
-      "description": "Set the remote a code tree's git archive is pushed to, or clear it with null: https://github.com/<owner>/<repo>.git only, since the archive's GitHub App token goes to it. allow_history_rewrite sets the archive's Allow history rewrites with it (off by default). Nothing is pushed or read. Workspace-admin only. Audited as content.archive_remote_set with the old and the new values.",
+      "description": "Set or clear (null) the remote a code tree's git archive is pushed to: https://github.com/<owner>/<repo>.git only, since the archive's GitHub App token goes there. allow_history_rewrite and lanes set the archive's settings with it; lanes on answers a warning. Nothing else is pushed or read. Workspace-admin only. Audited as content.archive_remote_set with the old and new values.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -164,6 +164,13 @@
             "maxLength": 36,
             "minLength": 3,
             "type": "string"
+          },
+          "lanes": {
+            "description": "The lanes setting: whether each open lane's composition of the tree is pushed as the branch carbon/lanes/<label>. null (default) pushes them only to a remote GitHub reports private at each push, deleting them from one that is not; true (on) pushes them to any remote, public ones included; false (off) pushes none and deletes those pushed. Setting a remote without it sets default; giving the remote it holds again without it keeps the setting. Refused with a null remote.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "remote": {
             "anyOf": [
