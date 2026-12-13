@@ -1311,6 +1311,66 @@ async fn an_unknown_command_without_an_extension_fails_as_before() {
 }
 
 #[tokio::test]
+async fn lane_approve_reports_a_conclusion_at_a_composition() {
+    // Carbon SCM 5.9 and 7.3a: a check on a lane branch reports success or
+    // failure, bound to the Carbon-Composition its commit carries.
+    let mock = Mock::builder()
+        .tools(&["lanes.approve"])
+        .start(|_, _| echo())
+        .await;
+    let hash = "cd".repeat(32);
+    let runs: Vec<Vec<&str>> = vec![
+        vec!["-w", "ws-9", "lane", "approve", "agent/ci"],
+        vec![
+            "-w",
+            "ws-9",
+            "lane",
+            "approve",
+            "agent/ci",
+            "--failure",
+            "--composition-hash",
+            &hash,
+            "--note",
+            "lint failed",
+        ],
+        vec![
+            "-w",
+            "ws-9",
+            "lane",
+            "approve",
+            "agent/ci",
+            "--composition-hash",
+            &hash,
+        ],
+    ];
+    for args in &runs {
+        let r = carbon(&mock.url, args, &[]).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let calls = mock.tool_calls();
+    let tools: Vec<&str> = calls.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(tools, vec!["lanes.approve"; 3]);
+    assert_eq!(
+        calls[0].1,
+        json!({ "workspace": "ws-9", "lane": "agent/ci" })
+    );
+    assert_eq!(
+        calls[1].1,
+        json!({
+            "workspace": "ws-9",
+            "lane": "agent/ci",
+            "conclusion": "failure",
+            "composition_hash": hash,
+            "note": "lint failed"
+        })
+    );
+    assert_eq!(
+        calls[2].1,
+        json!({ "workspace": "ws-9", "lane": "agent/ci", "composition_hash": hash })
+    );
+}
+
+#[tokio::test]
 async fn cut_prepares_approves_and_names_a_candidate() {
     // carbon-scm ADR-0010 D1, D2: prepare, approve (success or failure, with a
     // note), then name the candidate.

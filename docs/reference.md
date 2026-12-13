@@ -504,7 +504,7 @@ Options:
 
 ### `carbon lane approve`
 
-Approve a lane as yourself (lanes.approve)
+Approve a lane as yourself (lanes.approve), or as a check through a token labelled with the check's name, at the lane's composition now
 
 ```text
 carbon lane approve [OPTIONS] <LABEL>
@@ -516,6 +516,8 @@ Arguments:
 
 Options:
 
+- `--failure`: Report a failure: it satisfies nothing and is shown with its note
+- `--composition-hash <HEX>`: The composition you reviewed or tested (64 hex): a lane branch's Carbon-Composition trailer. Refused when the lane is no longer at it
 - `--note <NOTE>`: Why you approve: kept with the approval
 
 ### `carbon lane land`

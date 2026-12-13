@@ -632,10 +632,18 @@ pub enum LaneCmd {
         #[arg(long)]
         offset: Option<u64>,
     },
-    /// Approve a lane as yourself (lanes.approve).
+    /// Approve a lane as yourself (lanes.approve), or as a check through a
+    /// token labelled with the check's name, at the lane's composition now.
     Approve {
         /// The lane's label.
         label: String,
+        /// Report a failure: it satisfies nothing and is shown with its note.
+        #[arg(long)]
+        failure: bool,
+        /// The composition you reviewed or tested (64 hex): a lane branch's
+        /// Carbon-Composition trailer. Refused when the lane is no longer at it.
+        #[arg(long, value_name = "HEX")]
+        composition_hash: Option<String>,
         /// Why you approve: kept with the approval.
         #[arg(long)]
         note: Option<String>,
@@ -2146,9 +2154,22 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
                 ExitCode::SUCCESS
             });
         }
-        LaneCmd::Approve { label, note } => {
+        LaneCmd::Approve {
+            label,
+            failure,
+            composition_hash,
+            note,
+        } => {
             let mut a = Map::new();
             a.insert("lane".into(), json!(label));
+            if failure {
+                a.insert("conclusion".into(), json!("failure"));
+            }
+            put(
+                &mut a,
+                "composition_hash",
+                composition_hash.map(|h| json!(h)),
+            );
             put(&mut a, "note", note.map(|n| json!(n)));
             ("lanes.approve", a)
         }
