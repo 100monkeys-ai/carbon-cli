@@ -1,6 +1,6 @@
 {
-  "api_version": "1.7.0",
-  "catalog_sha256": "5d4c2a3396aaa6f3199805e9c4fb721bca7f71c438d74da9f06485f5b058f9fd",
+  "api_version": "1.8.0",
+  "catalog_sha256": "cc9d382a8fa1c26c9dea70973578760e509b572e15236856181a7a9b585b84d0",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.7.0"
+    "version": "1.8.0"
   },
   "tools": [
     {
@@ -801,6 +801,467 @@
     },
     {
       "annotations": {
+        "destructiveHint": false
+      },
+      "description": "Apply a line comment's suggestion to the lane as one patch, with a Suggested-by trailer naming its author, and resolve its thread. Refused when its lines changed since it was written. The lane's owner, or the requester on an unowned lane, may. Details: https://carbon-scm.com/docs/api/clearances",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "comment": {
+            "description": "The line comment carrying the suggestion.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "intent": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "comment"
+        ],
+        "type": "object"
+      },
+      "name": "clearances.apply_suggestion"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "laneOfRequest": true
+      },
+      "description": "Comment on a clearance request: on the request, on lines of a file of its current approach (`file`, `from_line`, `to_line`, optional `suggestion`), or as a reply (`parent`, a thread's first comment). Details: https://carbon-scm.com/docs/api/clearances",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          },
+          "file": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "from_line": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "parent": {
+            "description": "A reply: the thread's first comment.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "request": {
+            "description": "The clearance request: its id, or its open lane's label.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "suggestion": {
+            "maxLength": 16384,
+            "type": "string"
+          },
+          "to_line": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "request",
+          "body"
+        ],
+        "type": "object"
+      },
+      "name": "clearances.comment"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Read a clearance request (`request`: id, or its open lane's label): its state (requested, go_around, holding, cleared, landed, withdrawn), approaches with their files, verdicts, comment threads with each anchor carried to the latest approach, the tower and what it waits on. Records a new approach when the lane changed. Details: https://carbon-scm.com/docs/api/clearances",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "request": {
+            "description": "The clearance request: its id, or its open lane's label.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "request"
+        ],
+        "type": "object"
+      },
+      "name": "clearances.get"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List clearance requests, newest first: the open ones by default, or one `state`, or `all`; `tree` keeps those whose lane touches a code tree; `waiting_on_me` those that need your cleared. Details: https://carbon-scm.com/docs/api/clearances",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "state": {
+            "description": "open (the default: every open state), one state, or all.",
+            "enum": [
+              "open",
+              "requested",
+              "go_around",
+              "holding",
+              "cleared",
+              "landed",
+              "withdrawn",
+              "all"
+            ],
+            "type": "string"
+          },
+          "tree": {
+            "description": "A code tree path or id: requests whose lane touches it.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "waiting_on_me": {
+            "description": "Open requests that need your cleared: you are a needed reviewer with no live cleared and no standing go around.",
+            "type": "boolean"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "clearances.list"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false
+      },
+      "description": "Request clearance to land an open lane (`lane`: label or id), with a `title`, an optional Markdown `description` and the member `reviewers` you add. One open request per lane. Records the lane's first approach. Under a trunk that needs clearance, name a reviewer who is not you. Details: https://carbon-scm.com/docs/api/clearances",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "description": "Markdown, at most 16384 characters.",
+            "maxLength": 16384,
+            "type": "string"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "lane": {
+            "description": "An open lane's label or id.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reviewers": {
+            "description": "Member user ids, distinct, at most 50.",
+            "items": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "title": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "lane",
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "clearances.request"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false
+      },
+      "description": "Resolve or reopen a comment thread of a clearance request, by its first `comment`. The thread's author, the requester, the lane's owner or an admin may. Details: https://carbon-scm.com/docs/api/clearances",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "comment": {
+            "description": "The thread's first comment.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "resolved": {
+            "type": "boolean"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "comment",
+          "resolved"
+        ],
+        "type": "object"
+      },
+      "name": "clearances.resolve_thread"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false
+      },
+      "description": "Give a verdict on a clearance request: `cleared` (approves the lane at its composition now, as lanes.approve), `go_around` (needs a `body`; stands until you clear) or `comment`, with optional line `comments`. Refused on a lane in conflict or a stale `composition_hash`. Your own cleared on your own request does not count. Details: https://carbon-scm.com/docs/api/clearances",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "maxLength": 16384,
+            "type": "string"
+          },
+          "comments": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "body": {
+                  "maxLength": 16384,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "file": {
+                  "description": "A file of the approach, as clearances.get names it.",
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "from_line": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "suggestion": {
+                  "description": "The text that replaces the anchored lines.",
+                  "maxLength": 16384,
+                  "type": "string"
+                },
+                "to_line": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "file",
+                "from_line",
+                "to_line",
+                "body"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "type": "array"
+          },
+          "composition_hash": {
+            "description": "The composition reviewed; refused when the lane is no longer at it. Default: the lane's current hash.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "request": {
+            "description": "The clearance request: its id, or its open lane's label.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "verdict": {
+            "enum": [
+              "cleared",
+              "go_around",
+              "comment"
+            ],
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "request",
+          "verdict"
+        ],
+        "type": "object"
+      },
+      "name": "clearances.review"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "laneOfRequest": true
+      },
+      "description": "Withdraw an open clearance request, with an optional `reason`; the lane stays open. The requester, the lane's owner or an admin may. Details: https://carbon-scm.com/docs/api/clearances",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "request": {
+            "description": "The clearance request: its id, or its open lane's label.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "request"
+        ],
+        "type": "object"
+      },
+      "name": "clearances.withdraw"
+    },
+    {
+      "annotations": {
         "readOnlyHint": true
       },
       "description": "The workspace's cuts, newest first, each with the snapshot it names.",
@@ -939,6 +1400,11 @@
                 "atom.revised",
                 "atom.unarchived",
                 "atom.visibility_changed",
+                "clearance.cleared",
+                "clearance.go_around",
+                "clearance.requested",
+                "clearance.reviewed",
+                "clearance.withdrawn",
                 "comment.created",
                 "comment.deleted",
                 "content.archive_push_refused",
@@ -1060,7 +1526,7 @@
               ],
               "type": "string"
             },
-            "maxItems": 108,
+            "maxItems": 113,
             "minItems": 1,
             "type": "array"
           },

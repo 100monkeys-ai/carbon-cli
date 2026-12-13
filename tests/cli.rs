@@ -1110,7 +1110,7 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
     let wrote = carbon(&mock.url, &["api", "catalog", "-o", f], &[]).await;
     assert_eq!(wrote.code, 0, "{}", wrote.stderr);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), printed.stdout);
-    assert!(wrote.stdout.contains("tools: 60"), "{}", wrote.stdout);
+    assert!(wrote.stdout.contains("tools: 68"), "{}", wrote.stdout);
 
     let ok = carbon(&mock.url, &["api", "verify", f], &[]).await;
     assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
@@ -1141,7 +1141,7 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f.as_str().unwrap().contains("lacks 1 of the 60 SCM tools")),
+            .any(|f| f.as_str().unwrap().contains("lacks 1 of the 68 SCM tools")),
         "{r}"
     );
     let differs = carbon(&mock.url, &["api", "diff", f], &[]).await;
