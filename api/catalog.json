@@ -1,6 +1,6 @@
 {
-  "api_version": "1.2.0",
-  "catalog_sha256": "0221690f4b01f4bc910c2be70d3e98a64811b68db8b01c8b0ca2aa8708856665",
+  "api_version": "1.3.0",
+  "catalog_sha256": "d8beca01f57236c8460f257540177d4030ca271832d7c21cd6943a820fd85d64",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.2.0"
+    "version": "1.3.0"
   },
   "tools": [
     {
@@ -938,8 +938,10 @@
                 "cut.created",
                 "hook.created",
                 "hook.deleted",
+                "ingestion.deploy_key_prepared",
                 "ingestion.import_cancelled",
                 "ingestion.import_started",
+                "ingestion.ssh_host_key_seen",
                 "ingestion.sync_settings_changed",
                 "invitation.claimed",
                 "invitation.created",
@@ -1042,7 +1044,7 @@
               ],
               "type": "string"
             },
-            "maxItems": 97,
+            "maxItems": 99,
             "minItems": 1,
             "type": "array"
           },
