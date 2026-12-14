@@ -3,7 +3,7 @@ title: The API catalog
 description: The Carbon MCP API as one canonical JSON document: what it holds, how it is hashed, and how carbon captures, checks and compares it.
 ---
 
-The Carbon MCP API is the SCM tools: the 68 tools the role table of
+The Carbon MCP API is the SCM tools: the 70 tools the role table of
 [specification chapter 8.2](https://carbon-scm.com/spec/identity-tokens-and-reach)
 names, with their input schemas and descriptions (R8.3a). It holds no resource
 and no prompt (ADR-0009 D1). A conforming server marks each of them in
@@ -20,7 +20,7 @@ with a [browsable reference](https://carbon-scm.com/docs/api).
 
 ```sh
 carbon api catalog -o api/catalog.json   # capture the tools the server marks as the API
-carbon api verify api/catalog.json       # offline: format, canonical form, hash, the 68 tools, version
+carbon api verify api/catalog.json       # offline: format, canonical form, hash, the 70 tools, version
 carbon api diff api/catalog.json         # against the server now: + added, - removed, ~ changed
 ```
 
@@ -33,7 +33,7 @@ that marks no tool as the API.
 
 ```json
 {
-  "api_version": "1.8.0",
+  "api_version": "1.9.0",
   "catalog_sha256": "…",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
@@ -52,7 +52,7 @@ that marks no tool as the API.
 - `tools` are exactly the tools the server marked, each as it was listed
   without the marker. `resources` and `prompts` are always empty: the API
   defines none.
-- `api verify` and the CLI's tests fail unless `tools` names exactly the 68 SCM
+- `api verify` and the CLI's tests fail unless `tools` names exactly the 70 SCM
   tools.
 
 ## Canonical form

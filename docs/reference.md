@@ -137,7 +137,7 @@ carbon tools [OPTIONS]
 
 ## `carbon api`
 
-The Carbon MCP API catalog as canonical JSON: capture it, check a file offline, or compare a file with the server (ADR-0004 D6). The API is the 68 SCM tools a server marks in tools/list (ADR-0009)
+The Carbon MCP API catalog as canonical JSON: capture it, check a file offline, or compare a file with the server (ADR-0004 D6). The API is the 70 SCM tools a server marks in tools/list (ADR-0009)
 
 ```text
 carbon api [OPTIONS] <COMMAND>
@@ -157,7 +157,7 @@ Options:
 
 ### `carbon api verify`
 
-Check a catalog file offline: its format, its canonical form, its catalog_sha256, that it holds exactly the 68 SCM tools, and that its api_version is this carbon's. Exit 3 when any check fails
+Check a catalog file offline: its format, its canonical form, its catalog_sha256, that it holds exactly the 70 SCM tools, and that its api_version is this carbon's. Exit 3 when any check fails
 
 ```text
 carbon api verify [OPTIONS] <FILE>

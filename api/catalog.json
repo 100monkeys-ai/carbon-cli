@@ -1,6 +1,6 @@
 {
-  "api_version": "1.8.0",
-  "catalog_sha256": "cc9d382a8fa1c26c9dea70973578760e509b572e15236856181a7a9b585b84d0",
+  "api_version": "1.9.0",
+  "catalog_sha256": "38f7a3dfc8944c0418ae3ac9f3c6d00c5cb3281dec4c0eb8f81af56f2c817dad",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.8.0"
+    "version": "1.9.0"
   },
   "tools": [
     {
@@ -1013,7 +1013,7 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Request clearance to land an open lane (`lane`: label or id), with a `title`, an optional Markdown `description` and the member `reviewers` you add. One open request per lane. Records the lane's first approach. Under a trunk that needs clearance, name a reviewer who is not you. Details: https://carbon-scm.com/docs/api/clearances",
+      "description": "Request clearance to land an open lane (`lane`: label or id), with a `title`, a Markdown `description` and member `reviewers`. One open request per lane; records its first approach. Under a trunk that needs clearance, name a reviewer not you. `upstream`: from a fork's lane, request on its upstream; again, to push. Details: https://carbon-scm.com/docs/api/clearances",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1051,9 +1051,14 @@
             "type": "array"
           },
           "title": {
+            "description": "Required, but on a push upstream, which keeps the request's title when absent.",
             "maxLength": 256,
             "minLength": 1,
             "type": "string"
+          },
+          "upstream": {
+            "description": "From a lane on a fork: request clearance on the fork's upstream, which receives the lane's change as a lane of its own; again, to push the lane's change since.",
+            "type": "boolean"
           },
           "workspace": {
             "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
@@ -1063,8 +1068,7 @@
           }
         },
         "required": [
-          "lane",
-          "title"
+          "lane"
         ],
         "type": "object"
       },
@@ -1471,6 +1475,7 @@
                 "tag.merged",
                 "tree.archived",
                 "tree.deleted",
+                "tree.fork_requests_set",
                 "tree.purged_from_trash",
                 "tree.restored",
                 "tree.revised",
@@ -1526,7 +1531,7 @@
               ],
               "type": "string"
             },
-            "maxItems": 113,
+            "maxItems": 114,
             "minItems": 1,
             "type": "array"
           },
@@ -3555,9 +3560,73 @@
     },
     {
       "annotations": {
+        "destructiveHint": false
+      },
+      "description": "Fork a code tree you read, in this workspace or another of this server (`upstream_workspace`), at its current revision or at a cut (`at`), into this workspace at `path` (default: the upstream's). The fork's first revision holds the upstream's entries, as one changeset with a Forked-from trailer. A fork of a tree that is not public is private. Details: https://carbon-scm.com/docs/api/trees",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "description": "A cut of the upstream's workspace holding the tree. Default: its current revision.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "intent": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "path": {
+            "description": "The fork's path in this workspace. Default: the upstream's path.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "tree": {
+            "description": "The upstream tree's path or id.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "upstream_workspace": {
+            "description": "The upstream's workspace, by slug or id: this one, or another you read.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "tree",
+          "upstream_workspace"
+        ],
+        "type": "object"
+      },
+      "name": "trees.fork"
+    },
+    {
+      "annotations": {
         "readOnlyHint": true
       },
-      "description": "Read a code tree's revision (the current one by default), its metadata and surface, and a page of its entries in path order: path, git mode, size and blob SHA-256, optionally under `path_prefix`. A symlink's blob is its target; a submodule link has no blob and gives its `commit`. With `lane`, `metadata` is the lane's bag if it sets one.",
+      "description": "Read a code tree's revision (current by default), its metadata and surface, and a page of its entries in path order: path, git mode, size and blob SHA-256, optionally under `path_prefix`. A symlink's blob is its target; a submodule has no blob, only its `commit`. With `lane`, `metadata` is the lane's bag if it sets one. Answers `forked_from`, `fork_count`, `fork_requests` (null unless admin).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -4056,6 +4125,57 @@
         "type": "object"
       },
       "name": "trees.set_visibility"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false
+      },
+      "description": "Bring a cut of a fork's upstream (`cut`, default its latest holding the tree) into the fork as a new lane (`label`, default sync/<cut>) holding one patch: the upstream's change since the fork's sync point. The fork's own change to the same lines meets it as a conflict. Landing it moves the sync point; one open sync lane per fork. Details: https://carbon-scm.com/docs/api/trees",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cut": {
+            "description": "A cut of the upstream's workspace. Default: its latest cut holding the tree.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "label": {
+            "description": "The sync lane's label. Default: \"sync/<cut>\".",
+            "pattern": "^(?=.{1,255}$)[a-z0-9][a-z0-9._-]{0,127}(\\/[a-z0-9][a-z0-9._-]{0,127})*$",
+            "type": "string"
+          },
+          "tree": {
+            "description": "The fork's path or id in this workspace.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "tree"
+        ],
+        "type": "object"
+      },
+      "name": "trees.sync_from_upstream"
     }
   ]
 }
