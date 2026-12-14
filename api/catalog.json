@@ -1,6 +1,6 @@
 {
-  "api_version": "1.9.0",
-  "catalog_sha256": "38f7a3dfc8944c0418ae3ac9f3c6d00c5cb3281dec4c0eb8f81af56f2c817dad",
+  "api_version": "1.10.0",
+  "catalog_sha256": "966fe70cd784aeff870bbc3e21faae077dc6ffe262c0e856e2101127f2dd1c72",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "tools": [
     {
@@ -18,7 +18,7 @@
         "idempotentHint": true,
         "readOnlyHint": true
       },
-      "description": "Read the deploy of a pushed cut on its tree's remote: the Actions runs of the cut's commit, through the archive's GitHub App. Answers tree_id, path, remote, cut, commit_id, summary (none, in_progress, success, failure with failed) and runs. Refused when the tree has no remote. Refused when no GitHub App is configured. Refused when the cut is not rendered.",
+      "description": "Read the deploy of a pushed cut on its tree's remote: GitHub Actions runs through the archive's App, or GitLab pipelines with a token read from the AEGIS vault. Answers tree_id, path, remote, cut, commit_id, summary (none, in_progress, success, failure with failed) and runs. Refused with no remote, no credential, a vault refusal, or no rendered cut.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -60,7 +60,7 @@
         "idempotentHint": true,
         "laneless": true
       },
-      "description": "Queue a git.push job pushing a code tree's archive to its remote: main fast-forward, each nn/<cut> tag once, each open lane's branch carbon/lanes/<label> per lanes. Refused with no remote, no App, or nothing to push. rewrite_history with expect_remote_main, needed after the archive's identity changed, force-pushes a re-render (content.archive_rewritten). Answers the job id. Workspace-admin only.",
+      "description": "Queue a git.push job pushing a tree's archive to its remote: main fast-forward, each nn/<cut> tag once, each open lane's branch carbon/lanes/<label> per lanes. Refused with no remote, credential or anything to push. rewrite_history with expect_remote_main, needed after the archive's identity changed, force-pushes a re-render (content.archive_rewritten). Answers the job id. Workspace-admin only.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -151,7 +151,7 @@
         "idempotentHint": true,
         "laneless": true
       },
-      "description": "Set or clear (null) the remote a code tree's git archive is pushed to: https://github.com/<owner>/<repo>.git only, since the archive's GitHub App token goes there. allow_history_rewrite and lanes set the archive's settings with it; lanes on answers a warning. Nothing else is pushed or read. Workspace-admin only. Audited as content.archive_remote_set with the old and new values.",
+      "description": "Set or clear (null) a code tree's archive remote: https://github.com/<owner>/<repo>.git, pushed as the GitHub App, or https://gitlab.com/<namespace>/<project>.git with vault_tenant and vault_path naming its token in the AEGIS vault, read per push, never stored. allow_history_rewrite and lanes set the archive's settings. Workspace-admin only. Audited as content.archive_remote_set.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -166,7 +166,7 @@
             "type": "string"
           },
           "lanes": {
-            "description": "The lanes setting: whether each open lane's composition of the tree is pushed as the branch carbon/lanes/<label>. null (default) pushes them only to a remote GitHub reports private at each push, deleting them from one that is not; true (on) pushes them to any remote, public ones included; false (off) pushes none and deletes those pushed. Setting a remote without it sets default; giving the remote it holds again without it keeps the setting. Refused with a null remote.",
+            "description": "The lanes setting: whether each open lane's composition of the tree is pushed as the branch carbon/lanes/<label>. null (default) pushes them only to a remote its host reports private at each push, deleting them from one that is not; true (on) pushes them to any remote, public ones included; false (off) pushes none and deletes those pushed. Setting a remote without it sets default; giving the remote it holds again without it keeps the setting. Refused with a null remote.",
             "type": [
               "boolean",
               "null"
@@ -183,11 +183,29 @@
                 "type": "null"
               }
             ],
-            "description": "https://github.com/<owner>/<repo>.git, or null to clear the remote."
+            "description": "https://github.com/<owner>/<repo>.git, https://gitlab.com/<namespace>/<project>.git, or null to clear the remote."
           },
           "tree": {
             "description": "The code tree: its path or its id.",
             "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "vault_field": {
+            "description": "The field at vault_path holding the token; default token. GitLab remotes only.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "vault_path": {
+            "description": "The token's path in that tenant's vault, relative to its secret store (no secrets/ prefix). Required for a GitLab remote; refused for a GitHub one. Naming it grants nothing: AEGIS releases it only to a binding for this tree.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "vault_tenant": {
+            "description": "A GitLab remote's AEGIS tenant id (t-<uuid>), whose vault holds the project's token. Required for a GitLab remote; refused for a GitHub one.",
+            "maxLength": 128,
             "minLength": 1,
             "type": "string"
           },
@@ -3626,7 +3644,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Read a code tree's revision (current by default), its metadata and surface, and a page of its entries in path order: path, git mode, size and blob SHA-256, optionally under `path_prefix`. A symlink's blob is its target; a submodule has no blob, only its `commit`. With `lane`, `metadata` is the lane's bag if it sets one. Answers `forked_from`, `fork_count`, `fork_requests` (null unless admin).",
+      "description": "Read a code tree's revision (current by default), its metadata and surface, and a page of its entries in path order: path, git mode, size and blob SHA-256, optionally under `path_prefix`. A symlink's blob is its target; a submodule its `commit`. With `lane`, `metadata` is the lane's bag if set. Answers `forked_from`, `fork_count`, `fork_requests` and `archive_remote` (both null unless admin).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

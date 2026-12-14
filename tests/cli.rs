@@ -1482,3 +1482,192 @@ async fn import_git_starts_follows_and_reports() {
         assert_eq!(calls[1].1["import_id"], "i-1");
     }
 }
+
+/// Carbon MCP API 1.9.0, the Carbon SCM specification's 3.13: `carbon tree
+/// fork` is one trees.fork call. The upstream's workspace defaults to the
+/// workspace the call acts in.
+#[tokio::test]
+async fn tree_fork_is_one_trees_fork_call() {
+    let mock = Mock::builder()
+        .tools(&["trees.fork"])
+        .start(|_, _| echo())
+        .await;
+    let runs: Vec<Vec<&str>> = vec![
+        vec![
+            "-w",
+            "ws-9",
+            "tree",
+            "fork",
+            "repos/carbon-cli",
+            "--upstream-workspace",
+            "carbon-scm",
+            "--cut",
+            "v1.9.0",
+            "--into",
+            "forks/carbon-cli",
+            "--intent",
+            "Fork the CLI",
+            "--idempotency-key",
+            "k-1",
+        ],
+        vec!["-w", "ws-9", "tree", "fork", "repos/app"],
+    ];
+    for args in &runs {
+        let r = carbon(&mock.url, args, &[]).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let calls = mock.tool_calls();
+    let tools: Vec<&str> = calls.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(tools, vec!["trees.fork"; 2]);
+    assert_eq!(
+        calls[0].1,
+        json!({
+            "workspace": "ws-9",
+            "tree": "repos/carbon-cli",
+            "upstream_workspace": "carbon-scm",
+            "at": "v1.9.0",
+            "path": "forks/carbon-cli",
+            "intent": "Fork the CLI",
+            "idempotency_key": "k-1"
+        })
+    );
+    assert_eq!(
+        calls[1].1,
+        json!({ "workspace": "ws-9", "tree": "repos/app", "upstream_workspace": "ws-9" })
+    );
+}
+
+/// Carbon MCP API 1.9.0: `carbon tree sync` is one trees.sync_from_upstream
+/// call on the fork (default --tree), and prints the sync lane.
+#[tokio::test]
+async fn tree_sync_opens_the_sync_lane_and_prints_it() {
+    let mock = Mock::builder()
+        .tools(&["trees.sync_from_upstream"])
+        .start(|_, _| {
+            handler(|_, _| {
+                Reply::Json(json!({
+                    "lane_id": "l-1",
+                    "label": "sync/v2",
+                    "patch_id": "p-1",
+                    "from_revision_id": 12,
+                    "to_revision_id": 40,
+                    "cut": "v2",
+                    "entries_changed": 7
+                }))
+            })
+        })
+        .await;
+    let none = carbon(&mock.url, &["-w", "ws-9", "tree", "sync"], &[]).await;
+    assert_ne!(none.code, 0, "a sync needs a tree");
+    assert!(mock.tool_calls().is_empty());
+    let r = carbon(
+        &mock.url,
+        &["-w", "ws-9", "--tree", "forks/app", "tree", "sync"],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        r.stdout,
+        "lane: sync/v2\nfrom_revision_id: 12\nto_revision_id: 40\ncut: v2\nentries_changed: 7\n"
+    );
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws-9",
+            "tree",
+            "sync",
+            "forks/app",
+            "--cut",
+            "v2",
+            "--label",
+            "sync/v2",
+            "--idempotency-key",
+            "k-2",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["entries_changed"], 7);
+    let calls = mock.tool_calls();
+    let tools: Vec<&str> = calls.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(tools, vec!["trees.sync_from_upstream"; 2]);
+    assert_eq!(
+        calls[0].1,
+        json!({ "workspace": "ws-9", "tree": "forks/app" })
+    );
+    assert_eq!(
+        calls[1].1,
+        json!({
+            "workspace": "ws-9",
+            "tree": "forks/app",
+            "cut": "v2",
+            "label": "sync/v2",
+            "idempotency_key": "k-2"
+        })
+    );
+}
+
+/// Carbon MCP API 1.8.0 and 1.9.0: `carbon clearance request` is one
+/// clearances.request call; with --upstream it asks on a fork's upstream,
+/// and again pushes the lane's change, with no title.
+#[tokio::test]
+async fn clearance_request_asks_here_or_upstream() {
+    let mock = Mock::builder()
+        .tools(&["clearances.request"])
+        .start(|_, _| echo())
+        .await;
+    let runs: Vec<Vec<&str>> = vec![
+        vec![
+            "-w",
+            "ws-9",
+            "clearance",
+            "request",
+            "fix/x",
+            "--title",
+            "Fix x",
+            "--description",
+            "Why",
+            "--reviewer",
+            "u-1",
+            "--reviewer",
+            "u-2",
+            "--idempotency-key",
+            "k-3",
+        ],
+        vec!["-w", "ws-9", "clearance", "request", "fix/x", "--upstream"],
+    ];
+    for args in &runs {
+        let r = carbon(&mock.url, args, &[]).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let refused = carbon(
+        &mock.url,
+        &["-w", "ws-9", "clearance", "request", "fix/x"],
+        &[],
+    )
+    .await;
+    assert_ne!(refused.code, 0, "a request on its own lane needs a title");
+    let calls = mock.tool_calls();
+    let tools: Vec<&str> = calls.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(tools, vec!["clearances.request"; 2]);
+    assert_eq!(
+        calls[0].1,
+        json!({
+            "workspace": "ws-9",
+            "lane": "fix/x",
+            "title": "Fix x",
+            "description": "Why",
+            "reviewers": ["u-1", "u-2"],
+            "idempotency_key": "k-3"
+        })
+    );
+    assert_eq!(
+        calls[1].1,
+        json!({ "workspace": "ws-9", "lane": "fix/x", "upstream": true })
+    );
+}

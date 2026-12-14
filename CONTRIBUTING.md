@@ -17,11 +17,19 @@ Issues are welcome on GitHub: bug reports, questions and proposals.
 
 Changes arrive through Carbon, as calls against the record:
 
-1. **Fork the tree** (`trees.fork` on `repos/carbon-cli`, into a workspace you
-   can write) or ask for access to the workspace, and open a lane:
-   `carbon lane create fix/<topic>`. From a fork, ask for the change upstream
-   with `clearances.request` and `upstream: true` on that lane once it passes
-   the check (step 4); requesting again pushes what the lane changed since.
+1. **Fork the tree** into a workspace you can write, or ask for access to the
+   workspace, and open a lane:
+
+   ```sh
+   carbon -w <your workspace> tree fork repos/carbon-cli --upstream-workspace carbon-scm
+   carbon -w <your workspace> lane create fix/<topic>
+   ```
+
+   From a fork, ask for the change upstream once the lane passes the check
+   (step 4): `carbon clearance request fix/<topic> --upstream --title "<what>"`.
+   Running `carbon clearance request fix/<topic> --upstream` again pushes what
+   the lane changed since, and `carbon tree sync repos/carbon-cli` brings a
+   newer upstream cut into the fork as a lane.
 2. **Make the change as explicit operations with an intent**, on the lane:
 
    ```sh

@@ -181,7 +181,7 @@ Arguments:
 
 ## `carbon tree`
 
-Read a code tree; archive it or move it to the trash
+Read a code tree; fork it or sync a fork; archive it or move it to the trash
 
 ```text
 carbon tree [OPTIONS] <COMMAND>
@@ -317,6 +317,44 @@ carbon tree restore [OPTIONS] [TREE]
 Arguments:
 
 - `<TREE>`: The tree (path or UUID); defaults to --tree
+
+### `carbon tree fork`
+
+Make a tree in this workspace from a tree you read, its upstream, at its current revision or a cut (trees.fork). The fork has its own trunk, lanes and cuts and never writes to its upstream. Needs editor
+
+```text
+carbon tree fork [OPTIONS] <UPSTREAM>
+```
+
+Arguments:
+
+- `<UPSTREAM>` (required): The upstream tree (path or UUID in its workspace)
+
+Options:
+
+- `--upstream-workspace <UUID|SLUG>`: The upstream's workspace (UUID or slug), on the same instance; defaults to the workspace the call acts in
+- `--cut <CUT>`: Fork at this cut of the upstream's workspace; default its current revision
+- `--into <TREE PATH>`: The fork's path in this workspace; default the upstream's path
+- `--intent <INTENT>`: The intent of the fork's first changeset
+- `--idempotency-key <IDEMPOTENCY_KEY>`: Retry key: a repeat with the same arguments answers the first result
+
+### `carbon tree sync`
+
+Bring a cut of a fork's upstream into the fork as a new lane (trees.sync_from_upstream): its patch meets the fork's own changes as conflicts, and landing it moves the sync point. Needs editor
+
+```text
+carbon tree sync [OPTIONS] [TREE]
+```
+
+Arguments:
+
+- `<TREE>`: The fork (path or UUID); defaults to --tree
+
+Options:
+
+- `--cut <CUT>`: A cut of the upstream's workspace; default its latest cut holding the tree
+- `--label <LABEL>`: The new lane's label; default sync/<cut>
+- `--idempotency-key <IDEMPOTENCY_KEY>`: Retry key: a repeat with the same arguments answers the first result
 
 ## `carbon materialize`
 
@@ -553,6 +591,34 @@ Arguments:
 Options:
 
 - `--reason <REASON>` (required): Why the lane is abandoned: kept on the lane
+
+## `carbon clearance`
+
+Clearance: ask for review to land a lane, here or, from a fork, on its upstream
+
+```text
+carbon clearance [OPTIONS] <COMMAND>
+```
+
+### `carbon clearance request`
+
+Ask for clearance to land an open lane (clearances.request); one open request per lane. With --upstream, from a lane on a fork, ask on the fork's upstream; asking again pushes what the lane changed since
+
+```text
+carbon clearance request [OPTIONS] <LANE>
+```
+
+Arguments:
+
+- `<LANE>` (required): The open lane (label or id)
+
+Options:
+
+- `--title <TITLE>`: The request's title; optional only with --upstream, where pushing again takes none
+- `--description <DESCRIPTION>`: The request's description (Markdown)
+- `--reviewer <USER_ID>`: A reviewer to add, by user id (repeatable); with --upstream, a member of the upstream's workspace
+- `--upstream`: From a lane on a fork: request clearance on the fork's upstream, or push the lane's change to the open request there
+- `--idempotency-key <IDEMPOTENCY_KEY>`: Retry key: a repeat with the same arguments answers the first result
 
 ## `carbon cut`
 

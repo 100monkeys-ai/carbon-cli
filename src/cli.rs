@@ -113,7 +113,7 @@ pub enum Command {
         #[command(subcommand)]
         cmd: ApiCmd,
     },
-    /// Read a code tree; archive it or move it to the trash.
+    /// Read a code tree; fork it or sync a fork; archive it or move it to the trash.
     Tree {
         #[command(subcommand)]
         cmd: TreeCmd,
@@ -131,6 +131,12 @@ pub enum Command {
     Lane {
         #[command(subcommand)]
         cmd: LaneCmd,
+    },
+    /// Clearance: ask for review to land a lane, here or, from a fork, on
+    /// its upstream.
+    Clearance {
+        #[command(subcommand)]
+        cmd: ClearanceCmd,
     },
     /// Cut a sealed snapshot of the workspace (snapshots.cut), prepare and
     /// approve a gated cut's candidate, or read cut notes.
@@ -411,6 +417,51 @@ pub enum TreeCmd {
     /// Restore a tree from the trash, by the path or UUID it had
     /// (trees.restore). Needs editor.
     Restore(TreeLifecycleArgs),
+    /// Make a tree in this workspace from a tree you read, its upstream, at
+    /// its current revision or a cut (trees.fork). The fork has its own
+    /// trunk, lanes and cuts and never writes to its upstream. Needs editor.
+    Fork(TreeForkArgs),
+    /// Bring a cut of a fork's upstream into the fork as a new lane
+    /// (trees.sync_from_upstream): its patch meets the fork's own changes as
+    /// conflicts, and landing it moves the sync point. Needs editor.
+    Sync(TreeSyncArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TreeForkArgs {
+    /// The upstream tree (path or UUID in its workspace).
+    pub upstream: String,
+    /// The upstream's workspace (UUID or slug), on the same instance;
+    /// defaults to the workspace the call acts in.
+    #[arg(long, value_name = "UUID|SLUG")]
+    pub upstream_workspace: Option<String>,
+    /// Fork at this cut of the upstream's workspace; default its current revision.
+    #[arg(long)]
+    pub cut: Option<String>,
+    /// The fork's path in this workspace; default the upstream's path.
+    #[arg(long, value_name = "TREE PATH")]
+    pub into: Option<String>,
+    /// The intent of the fork's first changeset.
+    #[arg(long)]
+    pub intent: Option<String>,
+    /// Retry key: a repeat with the same arguments answers the first result.
+    #[arg(long)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct TreeSyncArgs {
+    /// The fork (path or UUID); defaults to --tree.
+    pub tree: Option<String>,
+    /// A cut of the upstream's workspace; default its latest cut holding the tree.
+    #[arg(long)]
+    pub cut: Option<String>,
+    /// The new lane's label; default sync/<cut>.
+    #[arg(long)]
+    pub label: Option<String>,
+    /// Retry key: a repeat with the same arguments answers the first result.
+    #[arg(long)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -670,6 +721,38 @@ pub enum LaneCmd {
         #[arg(long)]
         reason: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClearanceCmd {
+    /// Ask for clearance to land an open lane (clearances.request); one open
+    /// request per lane. With --upstream, from a lane on a fork, ask on the
+    /// fork's upstream; asking again pushes what the lane changed since.
+    Request(ClearanceRequestArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ClearanceRequestArgs {
+    /// The open lane (label or id).
+    pub lane: String,
+    /// The request's title; optional only with --upstream, where pushing
+    /// again takes none.
+    #[arg(long, required_unless_present = "upstream")]
+    pub title: Option<String>,
+    /// The request's description (Markdown).
+    #[arg(long)]
+    pub description: Option<String>,
+    /// A reviewer to add, by user id (repeatable); with --upstream, a member
+    /// of the upstream's workspace.
+    #[arg(long = "reviewer", value_name = "USER_ID")]
+    pub reviewers: Vec<String>,
+    /// From a lane on a fork: request clearance on the fork's upstream, or
+    /// push the lane's change to the open request there.
+    #[arg(long)]
+    pub upstream: bool,
+    /// Retry key: a repeat with the same arguments answers the first result.
+    #[arg(long)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1079,6 +1162,8 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             TreeCmd::Restore(a) => {
                 tree_lifecycle(&ctx, "trees.restore", a.tree.as_deref(), None).await
             }
+            TreeCmd::Fork(a) => tree_fork(&ctx, a).await,
+            TreeCmd::Sync(a) => tree_sync(&ctx, a).await,
         },
         Command::Materialize(a) => materialize_cmd(&ctx, a).await,
         Command::Blob { cmd } => blob_cmd(&ctx, cmd).await,
@@ -1089,6 +1174,9 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             patch_cmd(&ctx, a, m).await
         }
         Command::Lane { cmd } => lane_cmd(&ctx, cmd).await,
+        Command::Clearance { cmd } => match cmd {
+            ClearanceCmd::Request(a) => clearance_request(&ctx, a).await,
+        },
         Command::Cut(a) => cut_cmd(&ctx, a).await,
         Command::Archive { cmd } => archive_cmd(&ctx, cmd).await,
         Command::Seal { cmd } => match cmd {
@@ -2857,6 +2945,103 @@ async fn tree_lifecycle(
     ok()
 }
 
+/// The arguments `carbon tree fork` sends to trees.fork; the upstream's
+/// workspace defaults to `workspace`, the one the call acts in.
+fn tree_fork_args(a: &TreeForkArgs, workspace: &str) -> Value {
+    let mut args = Map::new();
+    args.insert("tree".into(), json!(a.upstream));
+    args.insert(
+        "upstream_workspace".into(),
+        json!(a.upstream_workspace.as_deref().unwrap_or(workspace)),
+    );
+    put(&mut args, "at", a.cut.as_ref().map(|c| json!(c)));
+    put(&mut args, "path", a.into.as_ref().map(|p| json!(p)));
+    put(&mut args, "intent", a.intent.as_ref().map(|i| json!(i)));
+    put(
+        &mut args,
+        "idempotency_key",
+        a.idempotency_key.as_ref().map(|k| json!(k)),
+    );
+    Value::Object(args)
+}
+
+async fn tree_fork(ctx: &Ctx, a: TreeForkArgs) -> Result<ExitCode> {
+    let args = tree_fork_args(&a, &ctx.workspace()?);
+    let s = ctx.session().await?;
+    let v = s.call("trees.fork", args).await?;
+    emit(ctx.json, &v, output::summary);
+    ok()
+}
+
+/// The arguments `carbon tree sync` sends to trees.sync_from_upstream.
+fn tree_sync_args(a: &TreeSyncArgs, tree: &str) -> Value {
+    let mut args = Map::new();
+    args.insert("tree".into(), json!(tree));
+    put(&mut args, "cut", a.cut.as_ref().map(|c| json!(c)));
+    put(&mut args, "label", a.label.as_ref().map(|l| json!(l)));
+    put(
+        &mut args,
+        "idempotency_key",
+        a.idempotency_key.as_ref().map(|k| json!(k)),
+    );
+    Value::Object(args)
+}
+
+/// What `carbon tree sync` prints: the sync lane, the fork's sync point and
+/// the upstream revision it moves to, the cut, and the entries it changes.
+fn sync_summary(v: &Value) -> String {
+    format!(
+        "lane: {}\nfrom_revision_id: {}\nto_revision_id: {}\ncut: {}\nentries_changed: {}\n",
+        field(v, "label"),
+        field(v, "from_revision_id"),
+        field(v, "to_revision_id"),
+        field(v, "cut"),
+        field(v, "entries_changed"),
+    )
+}
+
+async fn tree_sync(ctx: &Ctx, a: TreeSyncArgs) -> Result<ExitCode> {
+    let tree = ctx.tree(a.tree.as_deref())?;
+    let args = tree_sync_args(&a, &tree);
+    let s = ctx.session().await?;
+    let v = s.call("trees.sync_from_upstream", args).await?;
+    emit(ctx.json, &v, sync_summary);
+    ok()
+}
+
+/// The arguments `carbon clearance request` sends to clearances.request.
+fn clearance_request_args(a: &ClearanceRequestArgs) -> Value {
+    let mut args = Map::new();
+    args.insert("lane".into(), json!(a.lane));
+    put(&mut args, "title", a.title.as_ref().map(|t| json!(t)));
+    put(
+        &mut args,
+        "description",
+        a.description.as_ref().map(|d| json!(d)),
+    );
+    if !a.reviewers.is_empty() {
+        args.insert("reviewers".into(), json!(a.reviewers));
+    }
+    if a.upstream {
+        args.insert("upstream".into(), json!(true));
+    }
+    put(
+        &mut args,
+        "idempotency_key",
+        a.idempotency_key.as_ref().map(|k| json!(k)),
+    );
+    Value::Object(args)
+}
+
+async fn clearance_request(ctx: &Ctx, a: ClearanceRequestArgs) -> Result<ExitCode> {
+    let s = ctx.session().await?;
+    let v = s
+        .call("clearances.request", clearance_request_args(&a))
+        .await?;
+    emit(ctx.json, &v, output::summary);
+    ok()
+}
+
 async fn ledger_import_cmd(ctx: &Ctx, a: LedgerImportArgs) -> Result<ExitCode> {
     use std::io::BufRead as _;
     let reader: Box<dyn std::io::BufRead> = if a.file.as_os_str() == "-" {
@@ -3347,6 +3532,128 @@ mod tests {
             Cli::command()
                 .try_get_matches_from(["carbon", "--token", "x", "ground"])
                 .is_err()
+        );
+    }
+
+    /// The matches of `carbon <group> <cmd>`, parsed from `args`.
+    fn sub(args: &[&str], group: &str, cmd: &str) -> ArgMatches {
+        let m = Cli::command().try_get_matches_from(args).unwrap();
+        m.subcommand_matches(group)
+            .and_then(|g| g.subcommand_matches(cmd))
+            .unwrap_or_else(|| panic!("not {group} {cmd}"))
+            .clone()
+    }
+
+    fn one(m: &ArgMatches, id: &str) -> Option<String> {
+        m.get_one::<String>(id).cloned()
+    }
+
+    #[test]
+    fn tree_fork_takes_the_upstream_its_workspace_a_cut_a_path_and_a_key() {
+        let f = sub(
+            &[
+                "carbon",
+                "tree",
+                "fork",
+                "repos/carbon-cli",
+                "--upstream-workspace",
+                "carbon-scm",
+                "--cut",
+                "v1.9.0",
+                "--into",
+                "forks/carbon-cli",
+                "--intent",
+                "Fork the CLI",
+                "--idempotency-key",
+                "k-1",
+            ],
+            "tree",
+            "fork",
+        );
+        assert_eq!(one(&f, "upstream").as_deref(), Some("repos/carbon-cli"));
+        assert_eq!(one(&f, "upstream_workspace").as_deref(), Some("carbon-scm"));
+        assert_eq!(one(&f, "cut").as_deref(), Some("v1.9.0"));
+        assert_eq!(one(&f, "into").as_deref(), Some("forks/carbon-cli"));
+        assert_eq!(one(&f, "intent").as_deref(), Some("Fork the CLI"));
+        assert_eq!(one(&f, "idempotency_key").as_deref(), Some("k-1"));
+        let bare = sub(&["carbon", "tree", "fork", "repos/app"], "tree", "fork");
+        assert_eq!(one(&bare, "upstream_workspace"), None);
+        assert_eq!(one(&bare, "cut"), None);
+        assert_eq!(one(&bare, "into"), None);
+        assert!(
+            Cli::command()
+                .try_get_matches_from(["carbon", "tree", "fork"])
+                .is_err(),
+            "the upstream is required"
+        );
+    }
+
+    #[test]
+    fn tree_sync_takes_the_fork_a_cut_a_label_and_a_key() {
+        let s = sub(
+            &[
+                "carbon",
+                "tree",
+                "sync",
+                "forks/app",
+                "--cut",
+                "v2",
+                "--label",
+                "sync/v2",
+                "--idempotency-key",
+                "k-2",
+            ],
+            "tree",
+            "sync",
+        );
+        assert_eq!(one(&s, "tree").as_deref(), Some("forks/app"));
+        assert_eq!(one(&s, "cut").as_deref(), Some("v2"));
+        assert_eq!(one(&s, "label").as_deref(), Some("sync/v2"));
+        assert_eq!(one(&s, "idempotency_key").as_deref(), Some("k-2"));
+        let bare = sub(&["carbon", "tree", "sync"], "tree", "sync");
+        assert_eq!(one(&bare, "tree"), None, "the fork defaults to --tree");
+    }
+
+    #[test]
+    fn clearance_request_needs_a_title_unless_it_goes_upstream() {
+        let r = sub(
+            &[
+                "carbon",
+                "clearance",
+                "request",
+                "fix/x",
+                "--title",
+                "Fix x",
+                "--description",
+                "Why",
+                "--reviewer",
+                "u-1",
+                "--reviewer",
+                "u-2",
+                "--idempotency-key",
+                "k-3",
+            ],
+            "clearance",
+            "request",
+        );
+        assert_eq!(one(&r, "lane").as_deref(), Some("fix/x"));
+        assert_eq!(one(&r, "title").as_deref(), Some("Fix x"));
+        assert_eq!(one(&r, "description").as_deref(), Some("Why"));
+        let reviewers: Vec<&String> = r.get_many::<String>("reviewers").unwrap().collect();
+        assert_eq!(reviewers, ["u-1", "u-2"]);
+        assert!(!r.get_flag("upstream"));
+        let up = sub(
+            &["carbon", "clearance", "request", "fix/x", "--upstream"],
+            "clearance",
+            "request",
+        );
+        assert!(up.get_flag("upstream"));
+        assert_eq!(one(&up, "title"), None);
+        assert!(
+            Cli::command()
+                .try_get_matches_from(["carbon", "clearance", "request", "fix/x"])
+                .is_err(),
+            "a request on its own lane needs a title"
         );
     }
 }
