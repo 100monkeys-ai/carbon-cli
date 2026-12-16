@@ -26,8 +26,22 @@ carbon api diff api/catalog.json         # against the server now: + added, - re
 
 `api verify` and `api diff` exit `3` when the file fails a check or differs
 from the server. `tools/list` answers what the calling token may see, so
-capture with a token that holds every SCM tool. `api catalog` refuses a server
-that marks no tool as the API.
+capture with a token that holds every SCM tool (the full preset). `api catalog`
+refuses a server that marks no tool as the API. Within one major version the
+API only adds tools, so when the server speaks this carbon's major version and
+the capture lacks any of the 70 SCM tools, `api catalog` and `api diff` refuse,
+naming how many the token sees and which it is not offered, rather than write
+or compare a partial catalog:
+
+```text
+error: this token sees 56 of the 70 SCM tools, so the capture would not be the
+Carbon MCP API (tools/list answers what the token may see). Capture with a
+token that holds every SCM tool (the full preset). Not offered to this token:
+archives.push, archives.set_remote, …
+```
+
+A server of another major version (reached with `--ignore-version`) may define
+another set of tools, and is captured as it marks them.
 
 ## What the document holds
 

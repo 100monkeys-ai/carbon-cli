@@ -1169,6 +1169,95 @@ async fn api_catalog_refuses_a_server_that_marks_no_tool() {
     );
 }
 
+#[tokio::test]
+async fn api_catalog_and_diff_refuse_a_token_that_sees_part_of_the_api() {
+    // tools/list answers what the token may see: a token without the full
+    // preset is offered 56 of the 70 SCM tools. Within one major version the
+    // API only adds, so the server serves all 70, and a capture of 56 would be
+    // a catalog that is not the API.
+    let hidden = [
+        "archives.push",
+        "hooks.create",
+        "hooks.delete",
+        "hooks.list",
+        "hooks.test",
+        "tokens.mint_execution",
+        "tokens.revoke_execution",
+        "snapshots.revert",
+        "trees.set_visibility",
+        "trees.blame_truncate",
+        "clearances.review",
+        "clearances.resolve_thread",
+        "clearances.apply_suggestion",
+        "archives.set_remote",
+    ];
+    let seen: Vec<&str> = carbon_cli::catalog::SCM_TOOLS
+        .iter()
+        .copied()
+        .filter(|t| !hidden.contains(t))
+        .collect();
+    assert_eq!(seen.len(), 56);
+    let mock = Mock::builder()
+        .tools(&seen)
+        .marked(&seen)
+        .server_version(Some(carbon_cli::mcp::MCP_API_VERSION))
+        .start(|_, _| echo())
+        .await;
+
+    let r = carbon(&mock.url, &["api", "catalog"], &[]).await;
+    assert_eq!(r.code, 1, "{}", r.stdout);
+    assert!(
+        r.stdout.is_empty(),
+        "no partial catalog is printed: {}",
+        r.stdout
+    );
+    assert!(
+        r.stderr.contains("this token sees 56 of the 70 SCM tools"),
+        "{}",
+        r.stderr
+    );
+    assert!(r.stderr.contains("hooks.test"), "{}", r.stderr);
+    assert!(r.stderr.contains("every SCM tool"), "{}", r.stderr);
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("catalog.json");
+    let w = carbon(
+        &mock.url,
+        &["api", "catalog", "-o", file.to_str().unwrap()],
+        &[],
+    )
+    .await;
+    assert_eq!(w.code, 1);
+    assert!(!file.exists(), "no partial catalog is written");
+
+    std::fs::write(&file, "{}").unwrap();
+    let d = carbon(&mock.url, &["api", "diff", file.to_str().unwrap()], &[]).await;
+    assert_eq!(d.code, 1, "{}", d.stdout);
+    assert!(
+        d.stderr.contains("this token sees 56 of the 70 SCM tools"),
+        "{}",
+        d.stderr
+    );
+}
+
+#[tokio::test]
+async fn api_catalog_captures_another_major_version_as_it_is() {
+    // Another major version may define another set of tools: with
+    // --ignore-version the capture is what that server marks.
+    let tools = ["trees.get", "blobs.get"];
+    let mock = Mock::builder()
+        .tools(&tools)
+        .marked(&tools)
+        .server_version(Some("99.0.0"))
+        .start(|_, _| echo())
+        .await;
+    let r = carbon(&mock.url, &["api", "catalog", "--ignore-version"], &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(v["api_version"], "99.0.0");
+}
+
 // ------------------------------------------------------------ extensions (ADR-0009 D6)
 
 /// A directory holding an executable `carbon-<name>` shell script.

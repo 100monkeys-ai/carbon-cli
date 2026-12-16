@@ -1490,6 +1490,34 @@ async fn captured_api(client: &McpClient) -> Result<Value> {
             catalog::API_META_KEY
         );
     }
+    // tools/list answers what the token may see. Within one major version the
+    // Carbon MCP API only adds tools, so a server of this carbon's major
+    // serves every SCM tool, and one the capture lacks is one the token is
+    // not offered: a catalog of what it sees would not be the API.
+    let same_major = cat["api_version"]
+        .as_str()
+        .and_then(mcp::parse_semver)
+        .zip(mcp::parse_semver(mcp::MCP_API_VERSION))
+        .is_some_and(|(server, own)| server.0 == own.0);
+    if same_major {
+        let seen: std::collections::BTreeSet<&str> = cat["tools"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|t| t["name"].as_str()).collect())
+            .unwrap_or_default();
+        let missing: Vec<&str> = catalog::SCM_TOOLS
+            .iter()
+            .copied()
+            .filter(|n| !seen.contains(n))
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "this token sees {} of the {} SCM tools, so the capture would not be the Carbon MCP API (tools/list answers what the token may see). Capture with a token that holds every SCM tool (the full preset). Not offered to this token: {}",
+                catalog::SCM_TOOLS.len() - missing.len(),
+                catalog::SCM_TOOLS.len(),
+                missing.join(", ")
+            );
+        }
+    }
     Ok(cat)
 }
 
