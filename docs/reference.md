@@ -15,6 +15,7 @@ seal, signature, catalog, or an archive in conflict).
 - `-w, --workspace <UUID|SLUG>` (env `CARBON_WORKSPACE`): Workspace (UUID or slug) every call acts in
 - `--instance <SLUG|UUID>` (env `CARBON_INSTANCE`): Instance (slug or UUID) to resolve a workspace slug within (apex tokens)
 - `-t, --tree <PATH|UUID>` (env `CARBON_TREE`): The code tree (path or UUID) for tree, materialize, patch and archive commands
+- `--profile <NAME>` (env `CARBON_PROFILE`): The credential profile: a separate sign-in on the same server, kept under its own keychain entry (`carbon auth login --profile release`). Without it, the default profile
 - `--token-stdin`: Read the token from the first line of stdin
 - `--json`: Print JSON
 - `--debug`: Print each request and response to stderr, credentials redacted

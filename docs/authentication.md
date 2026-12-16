@@ -16,11 +16,53 @@ ADR-0008): no token to create or copy. It finds the server's authorization
 server from its OAuth metadata, registers itself, opens the consent page, and
 takes the answer on a one-time `http://127.0.0.1:<port>/callback` listener,
 with PKCE. The sign-in is kept in the OS keychain (Secret Service on Linux,
-Keychain on macOS, Credential Manager on Windows), one entry per server URL,
-and renews itself: an access token lasts an hour and is refreshed before it
+Keychain on macOS, Credential Manager on Windows), one entry per server URL
+and profile (see [Profiles](#profiles)), and renews itself: an access token lasts an hour and is refreshed before it
 runs out; the refresh lasts 30 days. `--no-browser` prints the URL instead of
 opening it. The browser must run on the same machine, because the redirect
 comes back to `127.0.0.1`; over SSH, use a token.
+
+### Profiles
+
+One server can hold several sign-ins, each a profile with its own keychain
+entry: for example the narrow credential you use all day, and a second one
+that may push. `--profile <name>` (or `CARBON_PROFILE`) picks the profile for
+any command; without it, carbon uses the default profile, the entry every
+sign-in has always used. A name is 1 to 32 lowercase letters, digits and
+dashes.
+
+```sh
+carbon auth login                                # the default profile: an SCM agent sign-in for daily work
+carbon --profile release auth login              # a second sign-in on the same server; the default one stays
+carbon --profile release archive publish --cut api-docs repos/carbon-cli
+carbon --profile release auth logout             # forgets the release sign-in only
+```
+
+Each profile signs in, renews and signs out on its own: logging out of one
+leaves the others. `auth status` names the profile in use. The keychain
+account of a named profile is the server URL followed by `#profile=<name>`.
+
+### What each command needs
+
+A credential reaches a tool only when the workspace role and the token's tool
+preset both allow it. The Carbon MCP API names the role each tool needs
+(specification chapter 8.2); the presets are Carbon Forge's.
+
+| Commands | Tools | Role | Smallest preset |
+| --- | --- | --- | --- |
+| `ground`, `tree get`, `tree grep`, `materialize`, `blob get`, `lane list`, `lane get`, `lane diff`, `lane conflicts`, `lane review`, `cut list`, `cut notes`, `archive verify`, `archive deploy-status` | the reads | viewer | `scm_reader` |
+| `lane approve`, `cut approve` | `lanes.approve`, `snapshots.approve` | viewer | `scm_agent` or `scm_release` |
+| `lane create`, `patch`, `lane abandon`, `clearance request` | lane and tree writes | editor | `scm_agent` |
+| `lane land` | `lanes.land` | editor | `scm_agent` or `scm_release` |
+| `cut`, `cut prepare`, `archive render` | `snapshots.cut`, `snapshots.prepare`, `archives.render` | editor | `scm_agent` or `scm_release` |
+| `archive push`, `archive publish` | `archives.push` | admin | `scm_release` |
+| `api catalog`, `api diff` | `tools/list` with every SCM tool | any | `full` (no SCM preset holds all 70) |
+
+So an agent that writes lanes signs in with the editor role and `scm_agent`,
+and a separate `release` profile with the admin role and `scm_release` cuts
+and pushes. A command whose tool the credential is not offered fails before
+it calls it, naming the tool; `carbon tools` lists what the credential is
+offered.
 
 ### Tokens
 

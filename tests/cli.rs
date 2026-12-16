@@ -1258,6 +1258,34 @@ async fn api_catalog_captures_another_major_version_as_it_is() {
     assert_eq!(v["api_version"], "99.0.0");
 }
 
+#[tokio::test]
+async fn auth_status_names_the_profile_and_refuses_a_bad_name() {
+    let mock = Mock::builder().start(|_, _| echo()).await;
+    let named = carbon(
+        &mock.url,
+        &["--profile", "release", "auth", "status", "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(named.code, 0, "{}", named.stderr);
+    let v: Value = serde_json::from_str(&named.stdout).unwrap();
+    assert_eq!(v["profile"], "release");
+    let plain = carbon(&mock.url, &["auth", "status", "--json"], &[]).await;
+    let v: Value = serde_json::from_str(&plain.stdout).unwrap();
+    assert_eq!(v["profile"], "default");
+    let env = carbon(
+        &mock.url,
+        &["auth", "status", "--json"],
+        &[("CARBON_PROFILE", "ci")],
+    )
+    .await;
+    let v: Value = serde_json::from_str(&env.stdout).unwrap();
+    assert_eq!(v["profile"], "ci");
+    let bad = carbon(&mock.url, &["--profile", "Rel ease", "auth", "status"], &[]).await;
+    assert_ne!(bad.code, 0);
+    assert!(bad.stderr.contains("profile"), "{}", bad.stderr);
+}
+
 // ------------------------------------------------------------ extensions (ADR-0009 D6)
 
 /// A directory holding an executable `carbon-<name>` shell script.

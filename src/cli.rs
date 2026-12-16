@@ -72,6 +72,11 @@ pub struct Cli {
         value_name = "PATH|UUID"
     )]
     pub tree: Option<String>,
+    /// The credential profile: a separate sign-in on the same server, kept
+    /// under its own keychain entry (`carbon auth login --profile release`).
+    /// Without it, the default profile.
+    #[arg(long, global = true, env = "CARBON_PROFILE", value_name = "NAME", value_parser = parse_profile)]
+    pub profile: Option<String>,
     /// Read the token from the first line of stdin.
     #[arg(long, global = true)]
     pub token_stdin: bool,
@@ -946,8 +951,15 @@ pub struct CallArgs {
     pub args_file: Option<PathBuf>,
 }
 
+fn parse_profile(raw: &str) -> std::result::Result<String, String> {
+    auth::check_profile(raw)
+        .map(|()| raw.to_string())
+        .map_err(|e| e.to_string())
+}
+
 /// The resolved flags and config for one invocation.
 pub struct Ctx {
+    profile: Option<String>,
     server_flag: Option<String>,
     server_from_cli: bool,
     workspace: Option<String>,
@@ -969,6 +981,22 @@ impl Ctx {
             .or_else(|| self.config.server.clone())
             .map(|s| mcp::normalize_server(&s))
             .unwrap_or_else(|| mcp::DEFAULT_SERVER.to_string())
+    }
+
+    fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
+    fn profile_name(&self) -> &str {
+        self.profile().unwrap_or(auth::DEFAULT_PROFILE)
+    }
+
+    /// " (profile <name>)" for a named profile, empty for the default one.
+    fn profile_note(&self) -> String {
+        match self.profile() {
+            Some(p) if p != auth::DEFAULT_PROFILE => format!(" (profile {p})"),
+            _ => String::new(),
+        }
     }
 
     fn workspace(&self) -> Result<String> {
@@ -998,7 +1026,7 @@ impl Ctx {
 
     async fn client(&self) -> Result<McpClient> {
         let server = self.server();
-        let resolved = auth::resolve(&server, self.token_stdin).await?;
+        let resolved = auth::resolve(&server, self.profile(), self.token_stdin).await?;
         if self.debug {
             eprintln!("# server {server}; token from {}", resolved.source);
             if let Some(e) = &resolved.keychain_error {
@@ -1118,6 +1146,7 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
     let config_path = config::default_path();
     let config = config::load(config_path.as_deref())?;
     let ctx = Ctx {
+        profile: cli.profile.clone(),
         server_flag: cli.server.clone(),
         server_from_cli: matches.value_source("server") == Some(ValueSource::CommandLine),
         workspace: cli.workspace.clone(),
@@ -1260,11 +1289,12 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                             .context("the server did not accept the sign-in; nothing was stored")
                     })?;
                 }
-                auth::keychain_set_grant(&server, &grant).await?;
-                let v = json!({"server": server, "stored": true, "verified": !no_verify, "store": "os-keychain", "kind": "oauth", "expires_at": grant.expires_at});
+                auth::keychain_set_grant(&server, ctx.profile(), &grant).await?;
+                let v = json!({"server": server, "profile": ctx.profile_name(), "stored": true, "verified": !no_verify, "store": "os-keychain", "kind": "oauth", "expires_at": grant.expires_at});
                 emit(ctx.json, &v, |_| {
                     format!(
-                        "Signed in to {server}; the sign-in is in the OS keychain and renews itself."
+                        "Signed in to {server}{}; the sign-in is in the OS keychain and renews itself.",
+                        ctx.profile_note()
                     )
                 });
                 return ok();
@@ -1287,11 +1317,12 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                 })?;
                 verified = true;
             }
-            auth::keychain_set(&server, &token).await?;
-            let v = json!({"server": server, "stored": true, "verified": verified, "store": "os-keychain"});
+            auth::keychain_set(&server, ctx.profile(), &token).await?;
+            let v = json!({"server": server, "profile": ctx.profile_name(), "stored": true, "verified": verified, "store": "os-keychain"});
             emit(ctx.json, &v, |_| {
                 format!(
-                    "Stored a token for {server} in the OS keychain{}.",
+                    "Stored a token for {server}{} in the OS keychain{}.",
+                    ctx.profile_note(),
                     if verified {
                         " (checked against the server)"
                     } else {
@@ -1302,26 +1333,35 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             ok()
         }
         AuthCmd::Logout => {
-            if let Ok(Some(auth::Stored::Oauth(g))) = auth::keychain_get(&server).await {
+            if let Ok(Some(auth::Stored::Oauth(g))) =
+                auth::keychain_get(&server, ctx.profile()).await
+            {
                 if let Ok(http) = crate::oauth::http() {
                     crate::oauth::revoke(&http, &g).await;
                 }
             }
-            let removed = auth::keychain_delete(&server).await?;
-            let v = json!({"server": server, "removed": removed});
+            let removed = auth::keychain_delete(&server, ctx.profile()).await?;
+            let v = json!({"server": server, "profile": ctx.profile_name(), "removed": removed});
             emit(ctx.json, &v, |_| {
                 if removed {
-                    format!("Removed the token for {server} from the OS keychain.")
+                    format!(
+                        "Removed the token for {server}{} from the OS keychain.",
+                        ctx.profile_note()
+                    )
                 } else {
-                    format!("The OS keychain held no token for {server}.")
+                    format!(
+                        "The OS keychain held no token for {server}{}.",
+                        ctx.profile_note()
+                    )
                 }
             });
             ok()
         }
         AuthCmd::Status { check } => {
-            let resolved = auth::resolve(&server, ctx.token_stdin).await?;
+            let resolved = auth::resolve(&server, ctx.profile(), ctx.token_stdin).await?;
             let mut v = json!({
                 "server": server,
+                "profile": ctx.profile_name(),
                 "workspace": ctx.workspace().ok(),
                 "token_source": resolved.source,
                 "keychain_error": resolved.keychain_error,
@@ -2362,7 +2402,7 @@ async fn child_with_carbon_env(
     program: &std::ffi::OsStr,
 ) -> Result<std::process::Command> {
     let server = ctx.server();
-    let resolved = auth::resolve(&server, ctx.token_stdin).await?;
+    let resolved = auth::resolve(&server, ctx.profile(), ctx.token_stdin).await?;
     let Some(token) = resolved.token else {
         bail!(
             "no token for {server}: run `carbon auth login`, set CARBON_TOKEN, or pass --token-stdin"

@@ -10,8 +10,13 @@ use std::io::{BufRead, IsTerminal};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
-/// The keychain service every token is stored under; the account is the server URL.
+/// The keychain service every token is stored under; the account is the
+/// server URL, with `#profile=<name>` after it for a named profile.
 pub const KEYRING_SERVICE: &str = "carbon-cli";
+/// Environment variable naming the credential profile (`--profile`).
+pub const PROFILE_ENV: &str = "CARBON_PROFILE";
+/// The profile every login without `--profile` uses.
+pub const DEFAULT_PROFILE: &str = "default";
 /// Environment variable holding a token.
 pub const TOKEN_ENV: &str = "CARBON_TOKEN";
 /// Set to `off` to never consult the OS keychain (useful in CI).
@@ -120,73 +125,146 @@ pub fn keychain_enabled() -> bool {
     !matches!(v.as_str(), "off" | "0" | "false" | "no" | "none")
 }
 
-/// The keychain account for a server: its URL without a trailing slash.
-pub fn account(server: &str) -> String {
-    server.trim().trim_end_matches('/').to_string()
+/// A profile name: 1 to 32 lowercase letters, digits and dashes.
+pub fn check_profile(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !ok {
+        bail!(
+            "the profile {name:?} is not a profile name: 1 to 32 lowercase letters, digits and dashes"
+        );
+    }
+    Ok(())
 }
 
-fn entry(server: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(KEYRING_SERVICE, &account(server))
+/// A named profile, or `None` for the default one.
+fn named(profile: Option<&str>) -> Option<&str> {
+    profile.filter(|p| !p.is_empty() && *p != DEFAULT_PROFILE)
+}
+
+/// The keychain account for a server and profile: the server's URL without
+/// a trailing slash, the account every login has always used, and for a
+/// named profile `#profile=<name>` after it, so two profiles on one server
+/// keep separate credentials.
+pub fn account(server: &str, profile: Option<&str>) -> String {
+    let base = server.trim().trim_end_matches('/');
+    match named(profile) {
+        Some(p) => format!("{base}#profile={p}"),
+        None => base.to_string(),
+    }
+}
+
+/// Where credentials are kept, by keychain account: the OS keychain, or a
+/// map in the tests.
+trait CredStore {
+    fn get(&self, account: &str) -> Result<Option<String>>;
+    fn set(&self, account: &str, secret: &str) -> Result<()>;
+    fn delete(&self, account: &str) -> Result<bool>;
+}
+
+struct OsKeychain;
+
+fn entry(account: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new(KEYRING_SERVICE, account)
         .map_err(|e| anyhow!("the OS keychain is not available: {e}"))
 }
 
+impl CredStore for OsKeychain {
+    fn get(&self, account: &str) -> Result<Option<String>> {
+        match entry(account)?.get_password() {
+            Ok(p) => Ok(Some(p)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(anyhow!("the OS keychain could not be read: {e}")),
+        }
+    }
+    fn set(&self, account: &str, secret: &str) -> Result<()> {
+        entry(account)?
+            .set_password(secret)
+            .map_err(|e| anyhow!("the OS keychain refused the credential: {e}"))
+    }
+    fn delete(&self, account: &str) -> Result<bool> {
+        match entry(account)?.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(e) => Err(anyhow!("the OS keychain could not remove the token: {e}")),
+        }
+    }
+}
+
+fn get_in(store: &dyn CredStore, server: &str, profile: Option<&str>) -> Result<Option<String>> {
+    store.get(&account(server, profile))
+}
+
+fn put_in(
+    store: &dyn CredStore,
+    server: &str,
+    profile: Option<&str>,
+    secret: String,
+) -> Result<()> {
+    store.set(&account(server, profile), &secret)
+}
+
+fn delete_in(store: &dyn CredStore, server: &str, profile: Option<&str>) -> Result<bool> {
+    store.delete(&account(server, profile))
+}
+
 /// What the keychain holds for a server: a token or an OAuth grant.
-pub async fn keychain_get(server: &str) -> Result<Option<Stored>> {
+pub async fn keychain_get(server: &str, profile: Option<&str>) -> Result<Option<Stored>> {
     if !keychain_enabled() {
         return Ok(None);
     }
-    let server = server.to_string();
-    tokio::task::spawn_blocking(move || match entry(&server)?.get_password() {
-        Ok(p) => Ok(Some(match crate::oauth::Grant::from_json(&p) {
-            Some(g) => Stored::Oauth(g),
-            None => Stored::Token(Token::new(&p)?),
-        })),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(anyhow!("the OS keychain could not be read: {e}")),
+    let (server, profile) = (server.to_string(), profile.map(str::to_owned));
+    tokio::task::spawn_blocking(move || {
+        Ok(match get_in(&OsKeychain, &server, profile.as_deref())? {
+            Some(p) => Some(match crate::oauth::Grant::from_json(&p) {
+                Some(g) => Stored::Oauth(g),
+                None => Stored::Token(Token::new(&p)?),
+            }),
+            None => None,
+        })
     })
     .await?
 }
 
-async fn keychain_put(server: &str, secret: String) -> Result<()> {
+async fn keychain_put(server: &str, profile: Option<&str>, secret: String) -> Result<()> {
     if !keychain_enabled() {
         bail!("the OS keychain is turned off ({KEYRING_ENV}); use CARBON_TOKEN instead");
     }
-    let server = server.to_string();
-    tokio::task::spawn_blocking(move || {
-        entry(&server)?
-            .set_password(&secret)
-            .map_err(|e| anyhow!("the OS keychain refused the credential: {e}"))
-    })
-    .await?
+    let (server, profile) = (server.to_string(), profile.map(str::to_owned));
+    tokio::task::spawn_blocking(move || put_in(&OsKeychain, &server, profile.as_deref(), secret))
+        .await?
 }
 
-/// Store a token in the keychain for a server.
-pub async fn keychain_set(server: &str, token: &Token) -> Result<()> {
-    keychain_put(server, token.expose().to_string()).await
+/// Store a token in the keychain for a server and profile.
+pub async fn keychain_set(server: &str, profile: Option<&str>, token: &Token) -> Result<()> {
+    keychain_put(server, profile, token.expose().to_string()).await
 }
 
-/// Store an OAuth grant in the keychain for a server (ADR-0008 D3).
-pub async fn keychain_set_grant(server: &str, grant: &crate::oauth::Grant) -> Result<()> {
-    keychain_put(server, grant.to_json()).await
+/// Store an OAuth grant in the keychain for a server and profile (ADR-0008 D3).
+pub async fn keychain_set_grant(
+    server: &str,
+    profile: Option<&str>,
+    grant: &crate::oauth::Grant,
+) -> Result<()> {
+    keychain_put(server, profile, grant.to_json()).await
 }
 
-/// Remove a server's token from the keychain; answers whether one was there.
-pub async fn keychain_delete(server: &str) -> Result<bool> {
+/// Remove a server and profile's credential from the keychain; answers
+/// whether one was there. Other profiles keep theirs.
+pub async fn keychain_delete(server: &str, profile: Option<&str>) -> Result<bool> {
     if !keychain_enabled() {
         bail!("the OS keychain is turned off ({KEYRING_ENV})");
     }
-    let server = server.to_string();
-    tokio::task::spawn_blocking(move || match entry(&server)?.delete_credential() {
-        Ok(()) => Ok(true),
-        Err(keyring::Error::NoEntry) => Ok(false),
-        Err(e) => Err(anyhow!("the OS keychain could not remove the token: {e}")),
-    })
-    .await?
+    let (server, profile) = (server.to_string(), profile.map(str::to_owned));
+    tokio::task::spawn_blocking(move || delete_in(&OsKeychain, &server, profile.as_deref())).await?
 }
 
 /// Resolve the token for one invocation: `--token-stdin`, then
 /// `CARBON_TOKEN`, then the keychain.
-pub async fn resolve(server: &str, token_stdin: bool) -> Result<Resolved> {
+pub async fn resolve(server: &str, profile: Option<&str>, token_stdin: bool) -> Result<Resolved> {
     if token_stdin {
         let token = read_token(&mut std::io::stdin().lock())?;
         return Ok(Resolved {
@@ -210,7 +288,7 @@ pub async fn resolve(server: &str, token_stdin: bool) -> Result<Resolved> {
         keychain_error: e,
         oauth_expires_at: None,
     };
-    Ok(match keychain_get(server).await {
+    Ok(match keychain_get(server, profile).await {
         Ok(Some(Stored::Token(token))) => Resolved {
             token: Some(token),
             source: TokenSource::Keychain,
@@ -225,7 +303,7 @@ pub async fn resolve(server: &str, token_stdin: bool) -> Result<Resolved> {
                         "Your sign-in to {server} has expired; run `carbon auth login`. ({e:#})"
                     )
                 })?;
-                keychain_set_grant(server, &fresh).await?;
+                keychain_set_grant(server, profile, &fresh).await?;
                 fresh
             } else {
                 grant
@@ -280,11 +358,86 @@ mod tests {
         assert_eq!(read_token(&mut r).unwrap().expose(), "tok123");
     }
 
+    #[derive(Default)]
+    struct MemStore(std::sync::Mutex<std::collections::HashMap<String, String>>);
+
+    impl CredStore for MemStore {
+        fn get(&self, account: &str) -> Result<Option<String>> {
+            Ok(self.0.lock().unwrap().get(account).cloned())
+        }
+        fn set(&self, account: &str, secret: &str) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), secret.to_string());
+            Ok(())
+        }
+        fn delete(&self, account: &str) -> Result<bool> {
+            Ok(self.0.lock().unwrap().remove(account).is_some())
+        }
+    }
+
     #[test]
     fn account_drops_trailing_slash() {
         assert_eq!(
-            account("https://carbonforge.dev/api/mcp/"),
+            account("https://carbonforge.dev/api/mcp/", None),
             "https://carbonforge.dev/api/mcp"
         );
+    }
+
+    const SERVER: &str = "https://acme.carbonforge.dev/api/mcp";
+
+    #[test]
+    fn the_default_profile_keeps_the_account_of_every_existing_login() {
+        assert_eq!(account(SERVER, None), SERVER);
+        assert_eq!(account(SERVER, Some("default")), SERVER);
+    }
+
+    #[test]
+    fn a_named_profile_is_its_own_account_on_the_same_server() {
+        assert_eq!(
+            account(SERVER, Some("release")),
+            format!("{SERVER}#profile=release")
+        );
+        assert_ne!(account(SERVER, Some("release")), account(SERVER, None));
+    }
+
+    #[test]
+    fn a_profile_name_is_short_lowercase_letters_digits_and_dashes() {
+        for good in ["release", "ci-2", "a"] {
+            assert!(check_profile(good).is_ok(), "{good}");
+        }
+        for bad in ["", "Release", "a b", "x#y", "x/y", &"a".repeat(33)] {
+            assert!(check_profile(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn two_profiles_on_one_server_keep_separate_credentials() {
+        let store = MemStore::default();
+        put_in(&store, SERVER, None, "agent-token".into()).unwrap();
+        put_in(&store, SERVER, Some("release"), "release-token".into()).unwrap();
+        assert_eq!(
+            get_in(&store, SERVER, None).unwrap().as_deref(),
+            Some("agent-token")
+        );
+        assert_eq!(
+            get_in(&store, SERVER, Some("release")).unwrap().as_deref(),
+            Some("release-token")
+        );
+    }
+
+    #[test]
+    fn logging_out_of_one_profile_leaves_the_other() {
+        let store = MemStore::default();
+        put_in(&store, SERVER, None, "agent-token".into()).unwrap();
+        put_in(&store, SERVER, Some("release"), "release-token".into()).unwrap();
+        assert!(delete_in(&store, SERVER, Some("release")).unwrap());
+        assert_eq!(get_in(&store, SERVER, Some("release")).unwrap(), None);
+        assert_eq!(
+            get_in(&store, SERVER, None).unwrap().as_deref(),
+            Some("agent-token")
+        );
+        assert!(!delete_in(&store, SERVER, Some("release")).unwrap());
     }
 }
