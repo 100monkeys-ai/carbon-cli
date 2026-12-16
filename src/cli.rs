@@ -347,6 +347,10 @@ pub enum AuthCmd {
         /// Print the sign-in URL instead of opening a browser.
         #[arg(long, conflicts_with = "with_token")]
         no_browser: bool,
+        /// What this sign-in is for, suggested on the consent page and shown
+        /// in OAuth connections (default: "carbon CLI on <host>, <date>").
+        #[arg(long, value_name = "TEXT", conflicts_with = "with_token")]
+        note: Option<String>,
         /// Store the credential without checking it against the server.
         #[arg(long)]
         no_verify: bool,
@@ -1263,12 +1267,22 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
         AuthCmd::Login {
             with_token,
             no_browser,
+            note,
             no_verify,
         } => {
             use std::io::IsTerminal as _;
             if !with_token && std::io::stdin().is_terminal() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let note = crate::oauth::login_note(
+                    note.as_deref(),
+                    &crate::oauth::host_name(),
+                    &crate::oauth::utc_date(now),
+                )?;
                 let http = crate::oauth::http()?;
-                let grant = crate::oauth::login(&http, &server, !no_browser, |url, opened| {
+                let grant = crate::oauth::login(&http, &server, !no_browser, &note, |url, opened| {
                     if opened {
                         eprintln!("Opened your browser to sign in to {server}. If it did not open, visit:\n\n  {url}\n");
                     } else {

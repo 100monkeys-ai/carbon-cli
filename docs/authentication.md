@@ -19,7 +19,13 @@ with PKCE. The sign-in is kept in the OS keychain (Secret Service on Linux,
 Keychain on macOS, Credential Manager on Windows), one entry per server URL
 and profile (see [Profiles](#profiles)), and renews itself: an access token lasts an hour and is refreshed before it
 runs out; the refresh lasts 30 days. `--no-browser` prints the URL instead of
-opening it. The browser must run on the same machine, because the redirect
+opening it.
+
+The consent page asks what the sign-in is for, and carbon suggests the answer:
+`--note <text>` (1 to 120 characters), or by default `carbon CLI on <host>,
+<date>`, with this machine's name and today's date in UTC. You can change it on
+the consent page. The note names the sign-in under Settings, OAuth connections,
+which is where you revoke it. The browser must run on the same machine, because the redirect
 comes back to `127.0.0.1`; over SSH, use a token.
 
 ### Profiles

@@ -85,12 +85,16 @@ async fn signs_in_through_a_loopback_redirect_and_refreshes() {
     let http = oauth::http().unwrap();
     let authorize: Arc<Mutex<String>> = Arc::default();
     let seen_url = authorize.clone();
-    let grant = oauth::login(&http, &mcp, false, move |url, opened| {
+    let grant = oauth::login(&http, &mcp, false, "ci on build-01", move |url, opened| {
         assert!(!opened, "--no-browser opens nothing");
         *seen_url.lock().unwrap() = url.to_string();
         // Play the browser: follow the authorization to the loopback redirect.
         let u = reqwest::Url::parse(url).unwrap();
         let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+        assert_eq!(
+            q["note"], "ci on build-01",
+            "the consent page's suggested note"
+        );
         let back = format!("{}?code=the-code&state={}", q["redirect_uri"], q["state"]);
         tokio::spawn(async move {
             reqwest::get(&back).await.unwrap();
@@ -139,7 +143,7 @@ async fn a_wrong_state_stores_nothing() {
     let st = serve().await;
     let mcp = format!("{}/api/mcp", st.base.lock().unwrap());
     let http = oauth::http().unwrap();
-    let err = oauth::login(&http, &mcp, false, |url, _| {
+    let err = oauth::login(&http, &mcp, false, "a note", |url, _| {
         let u = reqwest::Url::parse(url).unwrap();
         let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
         let back = format!("{}?code=x&state=forged", q["redirect_uri"]);

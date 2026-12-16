@@ -41,6 +41,7 @@ Options:
 
 - `--with-token`: Paste an API token instead of signing in through the browser
 - `--no-browser`: Print the sign-in URL instead of opening a browser
+- `--note <TEXT>`: What this sign-in is for, suggested on the consent page and shown in OAuth connections (default: "carbon CLI on <host>, <date>")
 - `--no-verify`: Store the credential without checking it against the server
 
 ### `carbon auth logout`

@@ -1788,3 +1788,20 @@ async fn clearance_request_asks_here_or_upstream() {
         json!({ "workspace": "ws-9", "lane": "fix/x", "upstream": true })
     );
 }
+
+#[tokio::test]
+async fn auth_login_note_is_for_a_browser_sign_in_only() {
+    let mock = Mock::builder().start(|_, _| echo()).await;
+    let out = carbon(
+        &mock.url,
+        &["auth", "login", "--with-token", "--note", "x"],
+        &[],
+    )
+    .await;
+    assert_ne!(out.code, 0);
+    assert!(
+        out.stderr.contains("--note") && out.stderr.contains("--with-token"),
+        "{}",
+        out.stderr
+    );
+}

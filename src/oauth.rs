@@ -201,13 +201,79 @@ pub fn challenge(verifier: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-/// The authorization URL the browser opens.
+/// The longest note a sign-in carries, as the server holds it.
+pub const LOGIN_NOTE_MAX: usize = 120;
+
+/// The day, `YYYY-MM-DD` in UTC, of a Unix time in seconds.
+pub fn utc_date(unix_secs: u64) -> String {
+    // Days to civil date (Howard Hinnant's algorithm), for days >= 0.
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// This machine's name: `HOSTNAME` or `COMPUTERNAME`, else `hostname`, else
+/// "this machine".
+pub fn host_name() -> String {
+    let from_env = ["HOSTNAME", "COMPUTERNAME"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty());
+    from_env
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| "this machine".to_string())
+}
+
+/// The note a sign-in suggests when `--note` is not given:
+/// "carbon CLI on <host>, <date>", the host cut so the note fits.
+pub fn default_login_note(host: &str, date: &str) -> String {
+    let fixed = "carbon CLI on ".len() + 2 + date.chars().count();
+    let host: String = host
+        .chars()
+        .take(LOGIN_NOTE_MAX.saturating_sub(fixed))
+        .collect();
+    format!("carbon CLI on {host}, {date}")
+}
+
+/// The note this sign-in suggests to the consent page: `--note` trimmed, or
+/// the default. A blank or over-long `--note` is refused before any request.
+pub fn login_note(given: Option<&str>, host: &str, date: &str) -> Result<String> {
+    match given {
+        None => Ok(default_login_note(host, date)),
+        Some(raw) => {
+            let note = raw.trim();
+            if note.is_empty() || note.chars().count() > LOGIN_NOTE_MAX {
+                bail!("--note says what this sign-in is for: 1 to 120 characters, not only spaces");
+            }
+            Ok(note.to_string())
+        }
+    }
+}
+
+/// The authorization URL the browser opens. `note` is the suggested answer
+/// to the consent page's "What is this for?", which you may change there.
 pub fn authorize_url(
     a: &AuthServer,
     client_id: &str,
     redirect_uri: &str,
     challenge: &str,
     state: &str,
+    note: &str,
 ) -> Result<String> {
     let mut u = Url::parse(&a.authorization_endpoint)
         .with_context(|| format!("{} is not a URL", a.authorization_endpoint))?;
@@ -219,7 +285,8 @@ pub fn authorize_url(
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", state)
         .append_pair("scope", "mcp")
-        .append_pair("resource", &a.resource);
+        .append_pair("resource", &a.resource)
+        .append_pair("note", note);
     Ok(u.to_string())
 }
 
@@ -415,11 +482,13 @@ async fn wait_for_code(listener: tokio::net::TcpListener, state: &str) -> Result
     }
 }
 
-/// Sign in through the browser (ADR-0008 D1). `announce` is shown the URL.
+/// Sign in through the browser (ADR-0008 D1). `announce` is shown the URL;
+/// `note` is the consent page's suggested note.
 pub async fn login(
     http: &reqwest::Client,
     mcp_url: &str,
     open: bool,
+    note: &str,
     announce: impl Fn(&str, bool),
 ) -> Result<Grant> {
     let a = discover(http, mcp_url).await?;
@@ -431,7 +500,7 @@ pub async fn login(
     let client_id = register(http, &a, &redirect_uri).await?;
     let (verifier, chal) = pkce()?;
     let state = random_b64(16)?;
-    let url = authorize_url(&a, &client_id, &redirect_uri, &chal, &state)?;
+    let url = authorize_url(&a, &client_id, &redirect_uri, &chal, &state, note)?;
     let opened = open && open_browser(&url);
     announce(&url, opened);
     let code = tokio::time::timeout(CALLBACK_TIMEOUT, wait_for_code(listener, &state))
@@ -533,7 +602,15 @@ mod tests {
             registration_endpoint: String::new(),
             revocation_endpoint: None,
         };
-        let u = authorize_url(&a, "cid", "http://127.0.0.1:5/callback", "ch", "st").unwrap();
+        let u = authorize_url(
+            &a,
+            "cid",
+            "http://127.0.0.1:5/callback",
+            "ch",
+            "st",
+            "carbon CLI on build-01, 2026-12-16",
+        )
+        .unwrap();
         for part in [
             "response_type=code",
             "client_id=cid",
@@ -542,8 +619,46 @@ mod tests {
             "state=st",
             "scope=mcp",
             "resource=https%3A%2F%2Fcarbonforge.dev%2Fapi%2Fmcp",
+            "note=carbon+CLI+on+build-01%2C+2026-12-16",
         ] {
             assert!(u.contains(part), "{u} lacks {part}");
+        }
+    }
+
+    #[test]
+    fn the_default_note_names_the_cli_the_host_and_the_day() {
+        assert_eq!(
+            default_login_note("build-01", "2026-12-16"),
+            "carbon CLI on build-01, 2026-12-16"
+        );
+        let long = default_login_note(&"h".repeat(300), "2026-12-16");
+        assert_eq!(long.chars().count(), LOGIN_NOTE_MAX);
+        assert!(long.ends_with(", 2026-12-16"), "{long}");
+    }
+
+    #[test]
+    fn utc_dates_come_from_the_epoch_day() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(20_438 * 86_400 + 3_600), "2025-12-16");
+        assert_eq!(utc_date(20_803 * 86_400), "2026-12-16");
+        assert_eq!(utc_date(11_016 * 86_400), "2000-02-29");
+    }
+
+    #[test]
+    fn a_note_is_trimmed_and_refused_when_blank_or_long() {
+        assert_eq!(
+            login_note(Some("  ci on build-01  "), "h", "2026-12-16").unwrap(),
+            "ci on build-01"
+        );
+        assert_eq!(
+            login_note(None, "build-01", "2026-12-16").unwrap(),
+            "carbon CLI on build-01, 2026-12-16"
+        );
+        for bad in ["", "   ", &"n".repeat(121)] {
+            let e = login_note(Some(bad), "h", "2026-12-16")
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("1 to 120 characters"), "{e}");
         }
     }
 }
