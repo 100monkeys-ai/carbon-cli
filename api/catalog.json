@@ -1,6 +1,6 @@
 {
-  "api_version": "1.10.0",
-  "catalog_sha256": "966fe70cd784aeff870bbc3e21faae077dc6ffe262c0e856e2101127f2dd1c72",
+  "api_version": "1.14.0",
+  "catalog_sha256": "69c8a622de7fc47816f33a2e507506238d2de40c63c53d158d75bbca0cfac451",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.10.0"
+    "version": "1.14.0"
   },
   "tools": [
     {
@@ -684,7 +684,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Read one changeset: its intent, actor and time, and every revision it landed — pages, atoms, code trees and library entries — listed whole. `complete` is false when an entry has since been purged with its history. `execution_id` names the AEGIS execution that wrote it, else null. Details: https://carbon-scm.com/docs/api/changesets",
+      "description": "Read one changeset: its intent, actor and time, and every revision it landed — pages, atoms, code trees and library entries — listed whole. `complete` is false when an entry has since been purged with its history. `execution_id` names the AEGIS execution that wrote it, else null; `execution_attested` whether it was attested, null for a person. Details: https://carbon-scm.com/docs/api/changesets",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1941,7 +1941,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "What a lane changes against the trunk, per entity: a page's or atom's sections on each side, a tree's entries added, changed and removed, a library entry's reference on each side; a moved page or atom at its new path with from_path; with the lane's conflicts. By label or lane_id; paged. Details: https://carbon-scm.com/docs/api/lanes",
+      "description": "What a lane would land, per entity: a page's or atom's sections on each side (status created: lane side only, with its title; deleted: trunk side only); a tree's entries added, changed and removed; a library entry's reference on each side; a move at its new path with from_path; conflicts and composition_hash. Paged. Details: https://carbon-scm.com/docs/api/lanes",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -3107,10 +3107,16 @@
         "destructiveHint": false,
         "idempotentHint": false
       },
-      "description": "Mint an execution token: a child of this token for one AEGIS execution: its user, one instance, workspace, tree path and lane (or one candidate it only approves), tools and at most a day's life, each within this token's own, and any gate workflow it runs. Only a token whose owner allowed minting may mint; a child never does. Answers the secret once. Details: https://carbon-scm.com/docs/api/tokens",
+      "description": "Mint a child of this token for one execution: one workspace, tree path and lane (or one candidate it only approves), tools and at most a day's life, within this token's own. Only a child minted with an `attestation` its workspace's linked issuer signed can satisfy a gate. A child never mints. Answers the secret once. Details: https://carbon-scm.com/docs/api/tokens",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "attestation": {
+            "description": "The JWS the workspace's linked execution issuer signed for this run: its execution, workflow id and version, tenant, and the tree path, lane and composition hash (or the candidate). Only an approval through a token minted with one can satisfy a gate.",
+            "maxLength": 8192,
+            "minLength": 1,
+            "type": "string"
+          },
           "candidate": {
             "description": "A prepared candidate (snapshots.prepare) the child exists to check: it writes nothing and approves only this candidate. In place of tree_path and lane_label.",
             "format": "uuid",
@@ -3163,12 +3169,6 @@
           "tree_path": {
             "description": "The file path the child writes at or under, e.g. \"apps/web\". With lane_label; not with candidate.",
             "maxLength": 1024,
-            "minLength": 1,
-            "type": "string"
-          },
-          "workflow": {
-            "description": "The gate workflow the execution runs, as a landing rule's gate names it; its approvals satisfy that gate.",
-            "maxLength": 128,
             "minLength": 1,
             "type": "string"
           },
