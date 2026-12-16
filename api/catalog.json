@@ -1,5 +1,5 @@
 {
-  "api_version": "1.14.0",
+  "api_version": "1.14.1",
   "catalog_sha256": "69c8a622de7fc47816f33a2e507506238d2de40c63c53d158d75bbca0cfac451",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.14.0"
+    "version": "1.14.1"
   },
   "tools": [
     {
