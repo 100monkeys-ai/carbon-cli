@@ -100,6 +100,15 @@ belong to, or leave it off to bind the sign-in to the instance whose host you
 signed in at. Pass `--instance` (or `CARBON_INSTANCE`) to resolve a workspace
 slug within an instance.
 
+A call that names a workspace the credential does not reach is refused with
+"You are not a member of that workspace.", the same words whether you are no
+member of it or the token's reach leaves it out. `carbon` adds a hint: this
+token's permissions don't reach that workspace. The token decides, so the
+fix is on the token: in Carbon Forge, under Settings, API tokens, widen its
+reach (its instances and workspaces, or **Apex** for every instance you
+belong to), or use a credential that already reaches the workspace.
+`carbon auth status --check` shows how you are signed in.
+
 To give the credential to another program, for example a build script that reads
 the record, run it under `carbon exec`. The child gets `CARBON_TOKEN` (with a
 sign-in, a fresh access token, good for an hour),

@@ -200,6 +200,258 @@ async fn ledger_and_tree_lifecycle_are_one_call_each() {
     );
 }
 
+/// A workspace the credential cannot act in is refused by the server in
+/// one sentence, whatever the reason. The CLI adds what to do about it: the
+/// token's permissions decide, so widen them or use another credential.
+#[tokio::test]
+async fn a_refused_workspace_says_the_tokens_permissions_dont_reach_it() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| {
+            handler(|_, _| Reply::Error("You are not a member of that workspace.".into()))
+        })
+        .await;
+    let r = carbon(&mock.url, &["-w", "ws-9", "tree", "get", "x"], &[]).await;
+    assert_ne!(r.code, 0);
+    assert!(
+        r.stderr.contains("You are not a member of that workspace."),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr
+            .contains("hint: this token's permissions don't reach that workspace"),
+        "{}",
+        r.stderr
+    );
+    // Any other refusal carries no such hint.
+    let other = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| handler(|_, _| Reply::Error("Tree not found.".into())))
+        .await;
+    let r = carbon(&other.url, &["-w", "ws-9", "tree", "get", "x"], &[]).await;
+    assert_ne!(r.code, 0);
+    assert!(!r.stderr.contains("don't reach"), "{}", r.stderr);
+}
+
+const GROUNDING_TOOLS: &[&str] = &["workspaces.update_grounding", "cortex.update_grounding"];
+
+const WS: &str = "7b0f6c1e-3a52-4c8e-9d41-2f6a8e5b9c10";
+
+/// `carbon grounding patch` changes part of a grounding document with one
+/// call: find-and-replace edits, never the whole body, so the document does
+/// not pass through the caller.
+#[tokio::test]
+async fn grounding_patch_sends_edits_and_never_a_body() {
+    let mut tools: Vec<&str> = CARBON_TOOLS.to_vec();
+    tools.extend(GROUNDING_TOOLS);
+    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
+    let edits = std::env::temp_dir().join(format!("carbon-test-edits-{}.json", std::process::id()));
+    std::fs::write(
+        &edits,
+        r#"[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d","replace_all":true}]"#,
+    )
+    .unwrap();
+    let edits_path = edits.to_string_lossy().to_string();
+    let runs: Vec<Vec<&str>> = vec![
+        vec![
+            "-w",
+            WS,
+            "grounding",
+            "patch",
+            "--old",
+            "Proposed",
+            "--new",
+            "Implementation",
+        ],
+        vec![
+            "-w",
+            WS,
+            "grounding",
+            "patch",
+            "--old",
+            "x",
+            "--new",
+            "",
+            "--replace-all",
+            "--expected-updated-at",
+            "2026-12-17T05:00:00.000Z",
+            "--dry-run",
+        ],
+        vec!["-w", WS, "grounding", "patch", "--edits", &edits_path],
+        vec![
+            "-w",
+            WS,
+            "grounding",
+            "patch",
+            "--instance-document",
+            "--old",
+            "x",
+            "--new",
+            "y",
+        ],
+    ];
+    for args in &runs {
+        let r = carbon(&mock.url, args, &[]).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let _ = std::fs::remove_file(&edits);
+    let got: Vec<(String, Value)> = mock
+        .tool_calls()
+        .into_iter()
+        .map(|(t, mut a)| {
+            a.as_object_mut().unwrap().remove("workspace");
+            (t, a)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "workspaces.update_grounding".into(),
+                json!({
+                    "workspaceId": WS,
+                    "edits": [{"old_string": "Proposed", "new_string": "Implementation"}]
+                })
+            ),
+            (
+                "workspaces.update_grounding".into(),
+                json!({
+                    "workspaceId": WS,
+                    "edits": [{"old_string": "x", "new_string": "", "replace_all": true}],
+                    "expected_updated_at": "2026-12-17T05:00:00.000Z",
+                    "dry_run": true
+                })
+            ),
+            (
+                "workspaces.update_grounding".into(),
+                json!({
+                    "workspaceId": WS,
+                    "edits": [
+                        {"old_string": "a", "new_string": "b"},
+                        {"old_string": "c", "new_string": "d", "replace_all": true}
+                    ]
+                })
+            ),
+            (
+                "cortex.update_grounding".into(),
+                json!({"edits": [{"old_string": "x", "new_string": "y"}]})
+            ),
+        ]
+    );
+}
+
+/// What the command refuses before any call: no edit, both ways of giving
+/// one, half an edit, an edits file that is not a list, and a workspace
+/// named by slug (the tool takes the workspace's UUID).
+#[tokio::test]
+async fn grounding_patch_refuses_bad_input_before_any_call() {
+    let mut tools: Vec<&str> = CARBON_TOOLS.to_vec();
+    tools.extend(GROUNDING_TOOLS);
+    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
+    let edits =
+        std::env::temp_dir().join(format!("carbon-test-bad-edits-{}.json", std::process::id()));
+    std::fs::write(&edits, r#"{"old_string":"a","new_string":"b"}"#).unwrap();
+    let edits_path = edits.to_string_lossy().to_string();
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec!["-w", WS, "grounding", "patch"],
+            "pass one edit with --old and --new, or a file of edits with --edits",
+        ),
+        (
+            vec!["-w", WS, "grounding", "patch", "--old", "a"],
+            "pass one edit with --old and --new, or a file of edits with --edits",
+        ),
+        (
+            vec![
+                "-w",
+                WS,
+                "grounding",
+                "patch",
+                "--old",
+                "a",
+                "--new",
+                "b",
+                "--edits",
+                &edits_path,
+            ],
+            "pass one edit with --old and --new, or a file of edits with --edits",
+        ),
+        (
+            vec!["-w", WS, "grounding", "patch", "--edits", &edits_path],
+            "--edits holds a JSON list of edits",
+        ),
+        (
+            vec![
+                "-w",
+                "my-workspace",
+                "grounding",
+                "patch",
+                "--old",
+                "a",
+                "--new",
+                "b",
+            ],
+            "needs the workspace's UUID",
+        ),
+    ];
+    for (args, want) in &cases {
+        let r = carbon(&mock.url, args, &[]).await;
+        assert_ne!(r.code, 0, "{args:?}");
+        assert!(r.stderr.contains(want), "{args:?}: {}", r.stderr);
+    }
+    let _ = std::fs::remove_file(&edits);
+    assert!(mock.tool_calls().is_empty());
+}
+
+/// A token whose tool set leaves the grounding write out is told so
+/// plainly, by the tool's name, and no call is sent.
+#[tokio::test]
+async fn grounding_patch_says_when_the_token_lacks_the_tool() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| echo())
+        .await;
+    let r = carbon(
+        &mock.url,
+        &["-w", WS, "grounding", "patch", "--old", "a", "--new", "b"],
+        &[],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+    assert!(
+        r.stderr
+            .contains("the server does not offer the tool `workspaces.update_grounding`"),
+        "{}",
+        r.stderr
+    );
+    assert!(mock.tool_calls().is_empty());
+}
+
+/// The server's refusal reaches the caller word for word: an edit that
+/// matches nothing names itself.
+#[tokio::test]
+async fn grounding_patch_reports_the_servers_refusal() {
+    let mut tools: Vec<&str> = CARBON_TOOLS.to_vec();
+    tools.extend(GROUNDING_TOOLS);
+    let mock = Mock::builder()
+        .tools(&tools)
+        .start(|_, _| handler(|_, _| Reply::Error("Edit 1: old_string was not found.".into())))
+        .await;
+    let r = carbon(
+        &mock.url,
+        &["-w", WS, "grounding", "patch", "--old", "a", "--new", "b"],
+        &[],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+    assert!(
+        r.stderr.contains("Edit 1: old_string was not found."),
+        "{}",
+        r.stderr
+    );
+}
+
 const LIFECYCLE_TOOLS: &[&str] = &[
     "ledgers.archive",
     "ledgers.unarchive",

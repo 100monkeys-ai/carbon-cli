@@ -127,3 +127,32 @@ of a stale copy. Nothing ever diffs or syncs the directory, and
 `carbon seal verify` skips the marker; `--no-marker` leaves it out. `--json`
 prints a receipt (the record's entries, without URLs) you may keep anywhere you
 like.
+
+## Grounding documents
+
+A Carbon Forge workspace and its instance each hold a grounding document, the
+text an agent reads first (`carbon ground`). `carbon grounding patch` changes
+part of one in place, so a one-line change does not send the whole document:
+
+```sh
+carbon -w <workspace uuid> grounding patch --old "Status: Proposed" --new "Status: Implementation"
+```
+
+- **One edit or several.** `--old` and `--new` give one edit. `--edits <file>`
+  gives a JSON list of `{"old_string", "new_string", "replace_all"?}`, applied
+  in order (`-` reads stdin).
+- **Each edit must match exactly once**, unless `--replace-all` (or
+  `replace_all` in the file) is set. If any edit is missing or matches more
+  than once, nothing is written and the error names the edit.
+- **Guard against a concurrent write** with `--expected-updated-at <time>`, the
+  document's `updatedAt` as `carbon ground --json` showed it. The write is
+  refused if the document was written since.
+- **`--dry-run`** answers the size and the replacement counts the write would
+  leave, and writes nothing.
+- **`--instance-document`** patches the instance's document.
+
+The workspace is named by its UUID. Patching needs workspace admin (instance
+admin for the instance's document), and the token's tool set must hold
+`workspaces.update_grounding` (or `cortex.update_grounding`). A token without
+it is told the server does not offer the tool: widen the token's tools in
+Carbon Forge, under Settings, API tokens.

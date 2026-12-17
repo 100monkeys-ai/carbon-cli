@@ -132,7 +132,23 @@ pub enum McpError {
     Incompatible { server: String, client: String },
 }
 
+/// The server's refusal of a workspace the caller cannot act in. It is the
+/// same sentence whether the bearer is no member or the token's reach leaves
+/// the workspace out, so that a refusal never says which.
+const NOT_A_MEMBER: &str = "You are not a member of that workspace.";
+
 impl McpError {
+    /// True when the server refused the workspace the call named: the
+    /// credential's permissions do not reach it.
+    pub fn is_out_of_reach(&self) -> bool {
+        match self {
+            McpError::Rpc { message, .. } | McpError::Tool { message, .. } => {
+                message.contains(NOT_A_MEMBER)
+            }
+            _ => false,
+        }
+    }
+
     /// True when the server refused the credentials.
     pub fn is_auth(&self) -> bool {
         matches!(

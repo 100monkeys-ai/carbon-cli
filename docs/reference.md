@@ -899,6 +899,32 @@ Arguments:
 
 - `<LEDGER>` (required): The ledger, by path or UUID
 
+## `carbon grounding`
+
+Carbon Forge grounding documents: change part of one in place. Grounding is Carbon Forge's own object, not part of the Carbon MCP API; a server without it refuses the call
+
+```text
+carbon grounding [OPTIONS] <COMMAND>
+```
+
+### `carbon grounding patch`
+
+Change part of a grounding document by find and replace (workspaces.update_grounding, or cortex.update_grounding with --instance-document). The edits are applied in order to the stored text, so the document never passes through the caller. Each edit's old text must match exactly once unless it replaces all; if any edit is missing or ambiguous, nothing is written and the error names it. Give one edit with --old and --new, or several with --edits. The workspace is named by UUID. Needs workspace admin, or instance admin for the instance's document
+
+```text
+carbon grounding patch [OPTIONS]
+```
+
+Options:
+
+- `--instance-document`: Patch the instance's grounding document, not the workspace's
+- `--old <TEXT>`: The text to find in the stored document, byte for byte
+- `--new <TEXT>`: The text that replaces it; may be empty
+- `--replace-all`: Replace every occurrence of --old, not exactly one
+- `--edits <FILE>`: A JSON file holding a list of edits, each `{"old_string", "new_string", "replace_all"?}`, applied in order; `-` for stdin
+- `--expected-updated-at <TIME>`: The document's updatedAt as you read it (`carbon ground --json`): the write is refused if the document was written since
+- `--dry-run`: Answer the size and the replacement counts the write would leave; write nothing
+
 ## `carbon import`
 
 Carbon Forge imports: a git repository into this workspace. Imports are Carbon Forge's own tools, not part of the Carbon MCP API; a server without them refuses the call

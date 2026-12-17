@@ -163,6 +163,13 @@ pub enum Command {
         #[command(subcommand)]
         cmd: LedgerCmd,
     },
+    /// Carbon Forge grounding documents: change part of one in place.
+    /// Grounding is Carbon Forge's own object, not part of the Carbon MCP
+    /// API; a server without it refuses the call.
+    Grounding {
+        #[command(subcommand)]
+        cmd: GroundingCmd,
+    },
     /// Carbon Forge imports: a git repository into this workspace. Imports
     /// are Carbon Forge's own tools, not part of the Carbon MCP API; a server
     /// without them refuses the call.
@@ -209,6 +216,48 @@ pub enum LedgerCmd {
     /// Restore a ledger from the trash, by the path or UUID it had
     /// (ledgers.restore). Needs editor.
     Restore(LedgerOneArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GroundingCmd {
+    /// Change part of a grounding document by find and replace
+    /// (workspaces.update_grounding, or cortex.update_grounding with
+    /// --instance-document). The edits are applied in order to the stored
+    /// text, so the document never passes through the caller. Each edit's
+    /// old text must match exactly once unless it replaces all; if any edit
+    /// is missing or ambiguous, nothing is written and the error names it.
+    /// Give one edit with --old and --new, or several with --edits. The
+    /// workspace is named by UUID. Needs workspace admin, or instance admin
+    /// for the instance's document.
+    Patch(GroundingPatchArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct GroundingPatchArgs {
+    /// Patch the instance's grounding document, not the workspace's.
+    #[arg(long = "instance-document")]
+    pub instance_document: bool,
+    /// The text to find in the stored document, byte for byte.
+    #[arg(long, value_name = "TEXT")]
+    pub old: Option<String>,
+    /// The text that replaces it; may be empty.
+    #[arg(long, value_name = "TEXT")]
+    pub new: Option<String>,
+    /// Replace every occurrence of --old, not exactly one.
+    #[arg(long)]
+    pub replace_all: bool,
+    /// A JSON file holding a list of edits, each `{"old_string", "new_string",
+    /// "replace_all"?}`, applied in order; `-` for stdin.
+    #[arg(long, value_name = "FILE")]
+    pub edits: Option<PathBuf>,
+    /// The document's updatedAt as you read it (`carbon ground --json`): the
+    /// write is refused if the document was written since.
+    #[arg(long, value_name = "TIME")]
+    pub expected_updated_at: Option<String>,
+    /// Answer the size and the replacement counts the write would leave;
+    /// write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1143,6 +1192,14 @@ fn report_error(e: &anyhow::Error, as_json: bool) {
             "hint: a credential reaches only what its scope allows; `carbon auth status --check` shows how you are signed in, and `carbon config show` names the server in use"
         );
     }
+    if e.chain().any(|c| {
+        c.downcast_ref::<McpError>()
+            .is_some_and(McpError::is_out_of_reach)
+    }) {
+        eprintln!(
+            "hint: this token's permissions don't reach that workspace; `carbon auth status --check` shows how you are signed in. Widen the token's reach in Carbon Forge (Settings, API tokens), or use a credential that reaches it"
+        );
+    }
 }
 
 /// Run a parsed command line.
@@ -1229,6 +1286,9 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             LedgerCmd::Restore(a) => {
                 ledger_lifecycle(&ctx, "ledgers.restore", &a.ledger, None).await
             }
+        },
+        Command::Grounding { cmd } => match cmd {
+            GroundingCmd::Patch(a) => grounding_patch_cmd(&ctx, a).await,
         },
         Command::Import { cmd } => match cmd {
             ImportCmd::Git(a) => import_git_cmd(&ctx, a).await,
@@ -3005,6 +3065,91 @@ async fn ledger_lifecycle(
     let mut args = Map::new();
     args.insert("ledger".into(), json!(ledger));
     put(&mut args, "note", note.map(|n| json!(n)));
+    let v = s.call(tool, Value::Object(args)).await?;
+    emit(ctx.json, &v, output::summary);
+    ok()
+}
+
+/// Whether `s` has the shape of a UUID: 8-4-4-4-12 hexadecimal digits.
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+/// The edits of `carbon grounding patch`: one from --old and --new, or the
+/// list an --edits file holds.
+fn grounding_edits(a: &GroundingPatchArgs) -> Result<Value> {
+    const HOW: &str = "pass one edit with --old and --new, or a file of edits with --edits";
+    match (&a.old, &a.new, &a.edits) {
+        (Some(old), Some(new), None) => {
+            let mut edit = Map::new();
+            edit.insert("old_string".into(), json!(old));
+            edit.insert("new_string".into(), json!(new));
+            if a.replace_all {
+                edit.insert("replace_all".into(), json!(true));
+            }
+            Ok(json!([Value::Object(edit)]))
+        }
+        (None, None, Some(path)) => {
+            if a.replace_all {
+                bail!(
+                    "--replace-all goes with --old; in an --edits file, set replace_all on the edit"
+                );
+            }
+            let bytes = read_input(path)?;
+            let v: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| anyhow!("--edits holds a JSON list of edits: {e}"))?;
+            if !v.is_array() {
+                bail!("--edits holds a JSON list of edits, not {}", kind_of(&v));
+            }
+            Ok(v)
+        }
+        _ => bail!(HOW),
+    }
+}
+
+/// What a JSON value is, for an error message.
+fn kind_of(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// `carbon grounding patch`: one call carrying the edits, never the body.
+async fn grounding_patch_cmd(ctx: &Ctx, a: GroundingPatchArgs) -> Result<ExitCode> {
+    let edits = grounding_edits(&a)?;
+    let mut args = Map::new();
+    let tool = if a.instance_document {
+        "cortex.update_grounding"
+    } else {
+        let workspace = ctx.workspace()?;
+        if !is_uuid(&workspace) {
+            bail!(
+                "grounding patch needs the workspace's UUID, not its slug: pass --workspace <uuid> (`carbon ground --json` shows it)"
+            );
+        }
+        args.insert("workspaceId".into(), json!(workspace));
+        "workspaces.update_grounding"
+    };
+    args.insert("edits".into(), edits);
+    put(
+        &mut args,
+        "expected_updated_at",
+        a.expected_updated_at.map(|t| json!(t)),
+    );
+    if a.dry_run {
+        args.insert("dry_run".into(), json!(true));
+    }
+    let s = ctx.session().await?;
     let v = s.call(tool, Value::Object(args)).await?;
     emit(ctx.json, &v, output::summary);
     ok()
