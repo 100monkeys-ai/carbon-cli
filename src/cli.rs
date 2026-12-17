@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use crate::auth::{self, TokenSource};
 use crate::catalog;
-use crate::config::{self, Config};
+use crate::config::{self, Config, Settings};
 use crate::deploy::{self, Phase};
 use crate::marker;
 use crate::materialize::{self, MaterializeError, Selector};
@@ -72,9 +72,9 @@ pub struct Cli {
         value_name = "PATH|UUID"
     )]
     pub tree: Option<String>,
-    /// The credential profile: a separate sign-in on the same server, kept
-    /// under its own keychain entry (`carbon auth login --profile release`).
-    /// Without it, the default profile.
+    /// The profile: its own server, workspace, instance and sign-in (`carbon
+    /// config profiles`). Without it, CARBON_PROFILE, then the config's active
+    /// profile, then the default profile.
     #[arg(long, global = true, env = "CARBON_PROFILE", value_name = "NAME", value_parser = parse_profile)]
     pub profile: Option<String>,
     /// Read the token from the first line of stdin.
@@ -100,7 +100,7 @@ pub enum Command {
         #[command(subcommand)]
         cmd: AuthCmd,
     },
-    /// Show or change the per-user defaults: server, workspace, instance.
+    /// Show or change the profiles and their settings: server, workspace, instance.
     Config {
         #[command(subcommand)]
         cmd: ConfigCmd,
@@ -180,8 +180,8 @@ pub enum Command {
     /// Call any tool the server offers: `carbon call <tool> '<json arguments>'`.
     Call(CallArgs),
     /// Run a command with this server's token, server and workspace in its
-    /// environment (CARBON_TOKEN, CARBON_SERVER, CARBON_WORKSPACE,
-    /// CARBON_INSTANCE, CARBON_TREE). The token reaches only the child; carbon
+    /// environment (CARBON_TOKEN, CARBON_SERVER, CARBON_PROFILE,
+    /// CARBON_WORKSPACE, CARBON_INSTANCE, CARBON_TREE). The token reaches only the child; carbon
     /// never prints it. `carbon <name>` runs the extension `carbon-<name>` the same way.
     Exec(ExecArgs),
     /// Print this command-line reference as Markdown (docs/reference.md).
@@ -412,25 +412,61 @@ pub enum AuthCmd {
         #[arg(long)]
         check: bool,
     },
+    /// Every profile, its server and workspace, and how it is signed in, read
+    /// from the OS keychain alone: no server is called and no token is shown.
+    List,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigCmd {
-    /// Print the config.
+    /// Print the chosen profile's settings.
     Show,
     /// Print the config file's path.
     Path,
-    /// Set server, workspace or instance.
+    /// Set the chosen profile's server, workspace or instance.
     Set {
         /// server, workspace or instance.
         key: String,
         /// The value; for server, a URL or a bare host.
         value: String,
     },
-    /// Clear server, workspace or instance.
+    /// Clear the chosen profile's server, workspace or instance.
     Unset {
         /// server, workspace or instance.
         key: String,
+    },
+    /// List, create, activate or delete profiles.
+    Profiles {
+        #[command(subcommand)]
+        cmd: ProfilesCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProfilesCmd {
+    /// Every profile and its settings, the active one marked.
+    List,
+    /// Make a profile, with the --server, --workspace and --instance given on
+    /// the command line (never those from the environment).
+    Create {
+        /// The profile's name: 1 to 32 lowercase letters, digits and dashes.
+        #[arg(value_parser = parse_profile)]
+        name: String,
+        /// Also make it the active profile.
+        #[arg(long)]
+        activate: bool,
+    },
+    /// Make a profile the one used without --profile or CARBON_PROFILE.
+    Activate {
+        /// The profile's name; `default` for the default profile.
+        #[arg(value_parser = parse_profile)]
+        name: String,
+    },
+    /// Sign a profile out as `auth logout` does, and remove it.
+    Delete {
+        /// The profile's name.
+        #[arg(value_parser = parse_profile)]
+        name: String,
     },
 }
 
@@ -1012,9 +1048,13 @@ fn parse_profile(raw: &str) -> std::result::Result<String, String> {
 
 /// The resolved flags and config for one invocation.
 pub struct Ctx {
-    profile: Option<String>,
+    /// The chosen profile (ADR-0011 D3) and its own settings.
+    profile: String,
+    settings: Settings,
     server_flag: Option<String>,
     server_from_cli: bool,
+    workspace_from_cli: bool,
+    instance_from_cli: bool,
     workspace: Option<String>,
     instance: Option<String>,
     tree: Option<String>,
@@ -1031,32 +1071,39 @@ impl Ctx {
         self.server_flag
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| self.config.server.clone())
+            .or_else(|| self.settings.server.clone())
             .map(|s| mcp::normalize_server(&s))
             .unwrap_or_else(|| mcp::DEFAULT_SERVER.to_string())
     }
 
     fn profile(&self) -> Option<&str> {
-        self.profile.as_deref()
+        Some(self.profile.as_str())
     }
 
     fn profile_name(&self) -> &str {
-        self.profile().unwrap_or(auth::DEFAULT_PROFILE)
+        &self.profile
     }
 
     /// " (profile <name>)" for a named profile, empty for the default one.
     fn profile_note(&self) -> String {
-        match self.profile() {
-            Some(p) if p != auth::DEFAULT_PROFILE => format!(" (profile {p})"),
-            _ => String::new(),
+        if self.profile == auth::DEFAULT_PROFILE {
+            String::new()
+        } else {
+            format!(" (profile {})", self.profile)
         }
+    }
+
+    fn config_path(&self) -> Result<PathBuf> {
+        self.config_path
+            .clone()
+            .ok_or_else(|| anyhow!("no config directory on this platform; set CARBON_CONFIG"))
     }
 
     fn workspace(&self) -> Result<String> {
         self.workspace
             .clone()
             .filter(|w| !w.trim().is_empty())
-            .or_else(|| self.config.workspace.clone())
+            .or_else(|| self.settings.workspace.clone())
             .ok_or_else(|| {
                 anyhow!(
                     "no workspace: pass --workspace <uuid|slug>, set CARBON_WORKSPACE, or run `carbon config set workspace <uuid>`; carbon never uses the token's shared current-workspace pointer"
@@ -1067,7 +1114,7 @@ impl Ctx {
     fn instance(&self) -> Option<String> {
         self.instance
             .clone()
-            .or_else(|| self.config.instance.clone())
+            .or_else(|| self.settings.instance.clone())
     }
 
     fn tree(&self, positional: Option<&str>) -> Result<String> {
@@ -1206,10 +1253,31 @@ fn report_error(e: &anyhow::Error, as_json: bool) {
 pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
     let config_path = config::default_path();
     let config = config::load(config_path.as_deref())?;
+    let profile = config.chosen(cli.profile.as_deref());
+    // A profile never made is refused before any request (ADR-0011 D4), but
+    // for the commands that make one or need none.
+    let needs_none = matches!(
+        &cli.command,
+        Command::Auth {
+            cmd: AuthCmd::Login { .. } | AuthCmd::List
+        } | Command::Config {
+            cmd: ConfigCmd::Profiles { .. } | ConfigCmd::Path
+        } | Command::Reference
+            | Command::Version
+    );
+    let settings = match config.settings(&profile) {
+        Some(s) => s,
+        None if needs_none => Settings::default(),
+        None => bail!(config::no_profile(&profile)),
+    };
+    let from_cli = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
     let ctx = Ctx {
-        profile: cli.profile.clone(),
+        profile,
+        settings,
         server_flag: cli.server.clone(),
-        server_from_cli: matches.value_source("server") == Some(ValueSource::CommandLine),
+        server_from_cli: from_cli("server"),
+        workspace_from_cli: from_cli("workspace"),
+        instance_from_cli: from_cli("instance"),
         workspace: cli.workspace.clone(),
         instance: cli.instance.clone(),
         tree: cli.tree.clone(),
@@ -1222,7 +1290,7 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
     };
     match cli.command {
         Command::Auth { cmd } => auth_cmd(&ctx, cmd).await,
-        Command::Config { cmd } => config_cmd(&ctx, cmd),
+        Command::Config { cmd } => config_cmd(&ctx, cmd).await,
         Command::Version => version_cmd(&ctx).await,
         Command::Ground => {
             let s = ctx.session().await?;
@@ -1364,6 +1432,7 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                     })?;
                 }
                 auth::keychain_set_grant(&server, ctx.profile(), &grant).await?;
+                remember_profile(ctx, &server)?;
                 let v = json!({"server": server, "profile": ctx.profile_name(), "stored": true, "verified": !no_verify, "store": "os-keychain", "kind": "oauth", "expires_at": grant.expires_at});
                 emit(ctx.json, &v, |_| {
                     format!(
@@ -1392,6 +1461,7 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                 verified = true;
             }
             auth::keychain_set(&server, ctx.profile(), &token).await?;
+            remember_profile(ctx, &server)?;
             let v = json!({"server": server, "profile": ctx.profile_name(), "stored": true, "verified": verified, "store": "os-keychain"});
             emit(ctx.json, &v, |_| {
                 format!(
@@ -1496,25 +1566,109 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             }
             ok()
         }
+        AuthCmd::List => auth_list(ctx).await,
     }
 }
 
-fn config_cmd(ctx: &Ctx, cmd: ConfigCmd) -> Result<ExitCode> {
-    let path = ctx
-        .config_path
-        .clone()
-        .ok_or_else(|| anyhow!("no config directory on this platform; set CARBON_CONFIG"))?;
+/// `auth login` on a profile never made makes it, with the server it
+/// signed in to (ADR-0011 D4).
+fn remember_profile(ctx: &Ctx, server: &str) -> Result<()> {
+    if ctx.config.exists(&ctx.profile) {
+        return Ok(());
+    }
+    let path = ctx.config_path()?;
+    let mut c = ctx.config.clone();
+    c.create(
+        &ctx.profile,
+        Settings {
+            server: Some(server.to_string()),
+            ..Settings::default()
+        },
+    )?;
+    config::save(&path, &c)
+}
+
+/// A profile's server: its own, else the built-in default.
+fn server_of(s: &Settings) -> String {
+    s.server
+        .as_deref()
+        .map(mcp::normalize_server)
+        .unwrap_or_else(|| mcp::DEFAULT_SERVER.to_string())
+}
+
+/// How a profile is signed in, from the keychain alone: never a token.
+async fn sign_in_of(server: &str, profile: &str) -> Value {
+    if !auth::keychain_enabled() {
+        return json!({"sign_in": "keychain_off"});
+    }
+    match auth::keychain_get(server, Some(profile)).await {
+        Ok(Some(auth::Stored::Oauth(g))) => json!({"sign_in": "oauth", "expires_at": g.expires_at}),
+        Ok(Some(auth::Stored::Token(_))) => json!({"sign_in": "token"}),
+        Ok(None) => json!({"sign_in": "none"}),
+        Err(e) => json!({"sign_in": "error", "error": e.to_string()}),
+    }
+}
+
+async fn auth_list(ctx: &Ctx) -> Result<ExitCode> {
+    let active = ctx.config.active().to_string();
+    let mut rows = Vec::new();
+    for name in ctx.config.names() {
+        let s = ctx.config.settings(&name).unwrap_or_default();
+        let server = server_of(&s);
+        let mut row = json!({
+            "name": name,
+            "active": name == active,
+            "server": server,
+            "workspace": s.workspace,
+            "instance": s.instance,
+        });
+        if let (Value::Object(r), Value::Object(k)) = (&mut row, sign_in_of(&server, &name).await) {
+            r.extend(k);
+        }
+        rows.push(row);
+    }
+    let v = json!({"active": active, "profiles": rows});
+    emit(ctx.json, &v, |v| {
+        let mut out = String::new();
+        for p in v["profiles"].as_array().into_iter().flatten() {
+            let how = match p["sign_in"].as_str().unwrap_or("") {
+                "oauth" => {
+                    let left = p["expires_at"].as_i64().unwrap_or(0) - crate::oauth::now();
+                    format!(
+                        "OAuth sign-in, access token expires in {} min",
+                        (left.max(0) + 59) / 60
+                    )
+                }
+                "token" => "token".to_string(),
+                "none" => "not signed in".to_string(),
+                "keychain_off" => "keychain off (CARBON_KEYRING)".to_string(),
+                _ => format!("keychain error: {}", field(p, "error")),
+            };
+            out.push_str(&format!(
+                "{} {}: {}, workspace {}; {how}\n",
+                if p["active"] == json!(true) { "*" } else { " " },
+                field(p, "name"),
+                field(p, "server"),
+                p["workspace"].as_str().unwrap_or("(none)"),
+            ));
+        }
+        out
+    });
+    ok()
+}
+
+async fn config_cmd(ctx: &Ctx, cmd: ConfigCmd) -> Result<ExitCode> {
+    let path = ctx.config_path()?;
     match cmd {
         ConfigCmd::Show => {
-            let v = serde_json::to_value(&ctx.config)?;
-            emit(ctx.json, &v, |v| {
-                let s = output::summary(v);
-                if s.trim().is_empty() {
-                    format!("(empty) {}", path.display())
-                } else {
-                    s
-                }
+            let v = json!({
+                "profile": ctx.profile,
+                "active": ctx.config.active(),
+                "server": ctx.settings.server,
+                "workspace": ctx.settings.workspace,
+                "instance": ctx.settings.instance,
             });
+            emit(ctx.json, &v, output::summary);
         }
         ConfigCmd::Path => {
             let v = json!({"path": path.display().to_string()});
@@ -1522,19 +1676,126 @@ fn config_cmd(ctx: &Ctx, cmd: ConfigCmd) -> Result<ExitCode> {
         }
         ConfigCmd::Set { key, value } => {
             let mut c = ctx.config.clone();
-            config::set_key(&mut c, &key, Some(value))?;
+            c.set_key(&ctx.profile, &key, Some(value))?;
             config::save(&path, &c)?;
             emit(ctx.json, &serde_json::to_value(&c)?, |_| {
-                format!("{key} set in {}", path.display())
+                format!("{key} set{} in {}", ctx.profile_note(), path.display())
             });
         }
         ConfigCmd::Unset { key } => {
             let mut c = ctx.config.clone();
-            config::set_key(&mut c, &key, None)?;
+            c.set_key(&ctx.profile, &key, None)?;
             config::save(&path, &c)?;
             emit(ctx.json, &serde_json::to_value(&c)?, |_| {
-                format!("{key} cleared in {}", path.display())
+                format!("{key} cleared{} in {}", ctx.profile_note(), path.display())
             });
+        }
+        ConfigCmd::Profiles { cmd } => return profiles_cmd(ctx, cmd, &path).await,
+    }
+    ok()
+}
+
+async fn profiles_cmd(ctx: &Ctx, cmd: ProfilesCmd, path: &std::path::Path) -> Result<ExitCode> {
+    let mut c = ctx.config.clone();
+    match cmd {
+        ProfilesCmd::List => {
+            let active = c.active().to_string();
+            let rows: Vec<Value> = c
+                .names()
+                .into_iter()
+                .map(|name| {
+                    let s = c.settings(&name).unwrap_or_default();
+                    json!({
+                        "name": name,
+                        "active": name == active,
+                        "server": s.server,
+                        "workspace": s.workspace,
+                        "instance": s.instance,
+                    })
+                })
+                .collect();
+            let v = json!({"active": active, "profiles": rows});
+            emit(ctx.json, &v, |v| {
+                let mut out = String::new();
+                for p in v["profiles"].as_array().into_iter().flatten() {
+                    out.push_str(&format!(
+                        "{} {}: server {}, workspace {}\n",
+                        if p["active"] == json!(true) { "*" } else { " " },
+                        field(p, "name"),
+                        p["server"].as_str().unwrap_or("(default)"),
+                        p["workspace"].as_str().unwrap_or("(none)"),
+                    ));
+                }
+                out
+            });
+            return ok();
+        }
+        ProfilesCmd::Create { name, activate } => {
+            let given =
+                |on: bool, v: &Option<String>| v.clone().filter(|v| on && !v.trim().is_empty());
+            let s = Settings {
+                server: given(ctx.server_from_cli, &ctx.server_flag)
+                    .map(|v| mcp::normalize_server(&v)),
+                workspace: given(ctx.workspace_from_cli, &ctx.workspace),
+                instance: given(ctx.instance_from_cli, &ctx.instance),
+            };
+            c.create(&name, s)?;
+            if activate {
+                c.activate(&name)?;
+            }
+            config::save(path, &c)?;
+            emit(
+                ctx.json,
+                &json!({"created": name, "active": c.active()}),
+                |_| {
+                    format!(
+                        "Created the profile {name}{} in {}.",
+                        if activate { " and made it active" } else { "" },
+                        path.display()
+                    )
+                },
+            );
+        }
+        ProfilesCmd::Activate { name } => {
+            c.activate(&name)?;
+            config::save(path, &c)?;
+            emit(ctx.json, &json!({"active": c.active()}), |_| {
+                format!("The active profile is {name}.")
+            });
+        }
+        ProfilesCmd::Delete { name } => {
+            if name == auth::DEFAULT_PROFILE {
+                c.delete(&name)?;
+            }
+            let s = c.require(&name)?;
+            let mut signed_out = false;
+            if auth::keychain_enabled() {
+                let server = server_of(&s);
+                if let Ok(Some(auth::Stored::Oauth(g))) =
+                    auth::keychain_get(&server, Some(name.as_str())).await
+                {
+                    if let Ok(http) = crate::oauth::http() {
+                        crate::oauth::revoke(&http, &g).await;
+                    }
+                }
+                signed_out = auth::keychain_delete(&server, Some(name.as_str())).await?;
+            }
+            c.delete(&name)?;
+            config::save(path, &c)?;
+            emit(
+                ctx.json,
+                &json!({"deleted": name, "signed_out": signed_out, "active": c.active()}),
+                |_| {
+                    format!(
+                        "Deleted the profile {name}{}.",
+                        if signed_out {
+                            " and removed its sign-in from the OS keychain"
+                        } else {
+                            ""
+                        }
+                    )
+                },
+            );
         }
     }
     ok()
@@ -2469,8 +2730,9 @@ fn lane_table(v: &Value) -> String {
 
 /// A child process with the environment `carbon exec` gives (ADR-0008 D4,
 /// ADR-0009 D6): CARBON_TOKEN (a token, or a fresh OAuth access token), which
-/// reaches only the child and is never printed; CARBON_SERVER;
-/// CARBON_WORKSPACE, CARBON_INSTANCE and CARBON_TREE when set.
+/// reaches only the child and is never printed; CARBON_SERVER; CARBON_PROFILE
+/// (carbon-scm ADR-0011 D6); CARBON_WORKSPACE, CARBON_INSTANCE and
+/// CARBON_TREE when set.
 async fn child_with_carbon_env(
     ctx: &Ctx,
     program: &std::ffi::OsStr,
@@ -2484,7 +2746,8 @@ async fn child_with_carbon_env(
     };
     let mut cmd = std::process::Command::new(program);
     cmd.env(auth::TOKEN_ENV, token.expose())
-        .env("CARBON_SERVER", &server);
+        .env("CARBON_SERVER", &server)
+        .env(auth::PROFILE_ENV, &ctx.profile);
     if let Ok(ws) = ctx.workspace() {
         cmd.env("CARBON_WORKSPACE", ws);
     }

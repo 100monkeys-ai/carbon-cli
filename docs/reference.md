@@ -15,7 +15,7 @@ seal, signature, catalog, or an archive in conflict).
 - `-w, --workspace <UUID|SLUG>` (env `CARBON_WORKSPACE`): Workspace (UUID or slug) every call acts in
 - `--instance <SLUG|UUID>` (env `CARBON_INSTANCE`): Instance (slug or UUID) to resolve a workspace slug within (apex tokens)
 - `-t, --tree <PATH|UUID>` (env `CARBON_TREE`): The code tree (path or UUID) for tree, materialize, patch and archive commands
-- `--profile <NAME>` (env `CARBON_PROFILE`): The credential profile: a separate sign-in on the same server, kept under its own keychain entry (`carbon auth login --profile release`). Without it, the default profile
+- `--profile <NAME>` (env `CARBON_PROFILE`): The profile: its own server, workspace, instance and sign-in (`carbon config profiles`). Without it, CARBON_PROFILE, then the config's active profile, then the default profile
 - `--token-stdin`: Read the token from the first line of stdin
 - `--json`: Print JSON
 - `--debug`: Print each request and response to stderr, credentials redacted
@@ -64,9 +64,17 @@ Options:
 
 - `--check`: Also connect, and show the server's Carbon MCP API version
 
+### `carbon auth list`
+
+Every profile, its server and workspace, and how it is signed in, read from the OS keychain alone: no server is called and no token is shown
+
+```text
+carbon auth list [OPTIONS]
+```
+
 ## `carbon config`
 
-Show or change the per-user defaults: server, workspace, instance
+Show or change the profiles and their settings: server, workspace, instance
 
 ```text
 carbon config [OPTIONS] <COMMAND>
@@ -74,7 +82,7 @@ carbon config [OPTIONS] <COMMAND>
 
 ### `carbon config show`
 
-Print the config
+Print the chosen profile's settings
 
 ```text
 carbon config show [OPTIONS]
@@ -90,7 +98,7 @@ carbon config path [OPTIONS]
 
 ### `carbon config set`
 
-Set server, workspace or instance
+Set the chosen profile's server, workspace or instance
 
 ```text
 carbon config set [OPTIONS] <KEY> <VALUE>
@@ -103,7 +111,7 @@ Arguments:
 
 ### `carbon config unset`
 
-Clear server, workspace or instance
+Clear the chosen profile's server, workspace or instance
 
 ```text
 carbon config unset [OPTIONS] <KEY>
@@ -112,6 +120,62 @@ carbon config unset [OPTIONS] <KEY>
 Arguments:
 
 - `<KEY>` (required): server, workspace or instance
+
+### `carbon config profiles`
+
+List, create, activate or delete profiles
+
+```text
+carbon config profiles [OPTIONS] <COMMAND>
+```
+
+#### `carbon config profiles list`
+
+Every profile and its settings, the active one marked
+
+```text
+carbon config profiles list [OPTIONS]
+```
+
+#### `carbon config profiles create`
+
+Make a profile, with the --server, --workspace and --instance given on the command line (never those from the environment)
+
+```text
+carbon config profiles create [OPTIONS] <NAME>
+```
+
+Arguments:
+
+- `<NAME>` (required): The profile's name: 1 to 32 lowercase letters, digits and dashes
+
+Options:
+
+- `--activate`: Also make it the active profile
+
+#### `carbon config profiles activate`
+
+Make a profile the one used without --profile or CARBON_PROFILE
+
+```text
+carbon config profiles activate [OPTIONS] <NAME>
+```
+
+Arguments:
+
+- `<NAME>` (required): The profile's name; `default` for the default profile
+
+#### `carbon config profiles delete`
+
+Sign a profile out as `auth logout` does, and remove it
+
+```text
+carbon config profiles delete [OPTIONS] <NAME>
+```
+
+Arguments:
+
+- `<NAME>` (required): The profile's name
 
 ## `carbon version`
 
@@ -973,7 +1037,7 @@ Options:
 
 ## `carbon exec`
 
-Run a command with this server's token, server and workspace in its environment (CARBON_TOKEN, CARBON_SERVER, CARBON_WORKSPACE, CARBON_INSTANCE, CARBON_TREE). The token reaches only the child; carbon never prints it. `carbon <name>` runs the extension `carbon-<name>` the same way
+Run a command with this server's token, server and workspace in its environment (CARBON_TOKEN, CARBON_SERVER, CARBON_PROFILE, CARBON_WORKSPACE, CARBON_INSTANCE, CARBON_TREE). The token reaches only the child; carbon never prints it. `carbon <name>` runs the extension `carbon-<name>` the same way
 
 ```text
 carbon exec [OPTIONS] <COMMAND>...

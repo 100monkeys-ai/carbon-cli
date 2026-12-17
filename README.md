@@ -60,6 +60,11 @@ carbon config set workspace <workspace-uuid>
 carbon tree get -t repos/app
 ```
 
+Several agents on one machine each get their own profile, with its own
+server, workspace and sign-in:
+`carbon -w <workspace-uuid> config profiles create agent-a --activate`, then
+`carbon auth login` ([Profiles](docs/authentication.md#profiles)).
+
 The crate is `carbon-scm-cli`; the command is `carbon`. Binaries are on
 [GitHub Releases](https://github.com/100monkeys-ai/carbon-cli/releases).
 carbon has its own semantic version, separate from the Carbon MCP API version

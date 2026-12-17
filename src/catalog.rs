@@ -535,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn scm_tools_are_the_60_of_the_specification_once_each() {
+    fn scm_tools_are_the_70_of_the_specification_once_each() {
         let set: std::collections::BTreeSet<&str> = SCM_TOOLS.iter().copied().collect();
         assert_eq!(set.len(), 70);
     }

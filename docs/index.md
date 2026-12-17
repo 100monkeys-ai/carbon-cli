@@ -32,6 +32,8 @@ read-only, to [github.com/100monkeys-ai/carbon-cli](https://github.com/100monkey
 carbon auth login                                   # sign in through your browser
 carbon config set server acme.example.com           # only for a server other than Carbon Forge
 carbon config set workspace <workspace-uuid>
+# or, one profile per agent: its own server, workspace and sign-in
+#   carbon -w <workspace-uuid> config profiles create agent-a --activate && carbon auth login
 carbon version --server                             # both Carbon MCP API versions
 carbon tree get -t repos/app                        # read the record
 carbon lane create fix/typo
@@ -46,8 +48,10 @@ carbon lane land fix/typo --intent "fix: a typo"
 
 | Command | Tool | What it does |
 | --- | --- | --- |
-| `carbon auth login\|logout\|status [--check]` | | store, remove or inspect the token |
-| `carbon config show\|path\|set\|unset` | | per-user defaults |
+| `carbon auth login\|logout\|status [--check]` | | store, remove or inspect the chosen profile's sign-in |
+| `carbon auth list` | | every profile and how it is signed in, never a token |
+| `carbon config show\|path\|set\|unset` | | the chosen profile's server, workspace and instance |
+| `carbon config profiles list\|create\|activate\|delete` | | the profiles, one per agent |
 | `carbon version [--server]` | `initialize` | this client's version; with `--server`, the server's |
 | `carbon ground` | `cortex.ground` | orientation for the workspace |
 | `carbon tools` | `tools/list` | every tool the server offers |

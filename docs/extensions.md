@@ -17,8 +17,10 @@ carbon acme report --since v1.2.0     # runs: carbon-acme report --since v1.2.0
 - **Its arguments, unchanged**: everything after `<name>`, as typed. Options
   written before `<name>` are carbon's own (`carbon -w <workspace> acme ...`).
 - **stdin, stdout and stderr**, inherited.
-- **The environment of `carbon exec`**: `CARBON_SERVER`, `CARBON_WORKSPACE`,
-  `CARBON_INSTANCE` and `CARBON_TREE` when set, and `CARBON_TOKEN`: the token,
+- **The environment of `carbon exec`**: `CARBON_SERVER`, `CARBON_PROFILE` (the
+  profile carbon chose, so a `carbon` inside the extension acts as the same one),
+  `CARBON_WORKSPACE`, `CARBON_INSTANCE` and `CARBON_TREE` when set, and
+  `CARBON_TOKEN`: the token,
   or a fresh OAuth access token, from the same sources `carbon` uses (the
   keychain locally, `CARBON_TOKEN` in CI). The token reaches only the child;
   carbon never prints it. As with `carbon exec`, a sign-in is needed: with no

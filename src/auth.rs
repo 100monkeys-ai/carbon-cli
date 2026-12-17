@@ -134,7 +134,7 @@ pub fn check_profile(name: &str) -> Result<()> {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     if !ok {
         bail!(
-            "the profile {name:?} is not a profile name: 1 to 32 lowercase letters, digits and dashes"
+            "the profile {name:?} is refused. A profile name is 1 to 32 lowercase letters, digits and dashes."
         );
     }
     Ok(())

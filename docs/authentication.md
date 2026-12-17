@@ -1,6 +1,6 @@
 ---
 title: Authentication and configuration
-description: Sign in through the browser with OAuth, or use a token; where carbon keeps either; and the server, workspace and instance defaults.
+description: Sign in through the browser with OAuth, or use a token; where carbon keeps either; and profiles, one per agent, each with its own server, workspace, instance and sign-in.
 ---
 
 ## Sign in
@@ -30,23 +30,44 @@ comes back to `127.0.0.1`; over SSH, use a token.
 
 ### Profiles
 
-One server can hold several sign-ins, each a profile with its own keychain
-entry: for example the narrow credential you use all day, and a second one
-that may push. `--profile <name>` (or `CARBON_PROFILE`) picks the profile for
-any command; without it, carbon uses the default profile, the entry every
-sign-in has always used. A name is 1 to 32 lowercase letters, digits and
-dashes.
+A profile is a name with its own server, workspace and instance in the config
+file, and its own sign-in in the OS keychain (carbon-scm ADR-0011). Several
+agents on one machine each get their own profile: none signs in over another,
+and none acts in another's workspace. A name is 1 to 32 lowercase letters,
+digits and dashes.
 
 ```sh
-carbon auth login                                # the default profile: an SCM agent sign-in for daily work
-carbon --profile release auth login              # a second sign-in on the same server; the default one stays
+# one profile per agent, each with its own workspace and sign-in
+carbon -w <workspace-uuid> config profiles create agent-a
+carbon --profile agent-a auth login
+carbon -w <other-workspace-uuid> config profiles create agent-b
+carbon --profile agent-b auth login
+
+# a release profile, apart from the daily one: the admin role and scm_release
+carbon config profiles create release
+carbon --profile release auth login
 carbon --profile release archive publish --cut api-docs repos/carbon-cli
-carbon --profile release auth logout             # forgets the release sign-in only
+
+carbon auth list                                   # every profile and how it is signed in, never a token
+carbon config profiles list                        # the profiles and their settings, the active one marked
+carbon config profiles activate agent-a            # used when no --profile or CARBON_PROFILE names one
+carbon config profiles delete agent-b              # signs it out and removes it
 ```
 
-Each profile signs in, renews and signs out on its own: logging out of one
-leaves the others. `auth status` names the profile in use. The keychain
-account of a named profile is the server URL followed by `#profile=<name>`.
+The profile a command acts as is, first to last: `--profile`, then
+`CARBON_PROFILE`, then the config's active profile, then `default`. Each
+setting is, first to last: its flag (`--server`, `--workspace`, `--instance`),
+its environment variable, the profile's own value, then the built-in default
+(the server only). **A named profile never reads the default profile's
+settings.** A profile that was never made is refused before any request;
+`config profiles create <name>` and `--profile <name> auth login` make one.
+`config profiles create` records only the `--server`, `--workspace` and
+`--instance` given on its command line, never those from the environment.
+
+Today's config file and sign-in are the profile `default`: nothing moves.
+Each profile signs in, renews and signs out on its own; `auth status` names the
+profile in use. The keychain account of a named profile is the server URL
+followed by `#profile=<name>`.
 
 ### What each command needs
 
@@ -110,10 +131,10 @@ belong to), or use a credential that already reaches the workspace.
 `carbon auth status --check` shows how you are signed in.
 
 To give the credential to another program, for example a build script that reads
-the record, run it under `carbon exec`. The child gets `CARBON_TOKEN` (with a
-sign-in, a fresh access token, good for an hour),
-`CARBON_SERVER`, `CARBON_WORKSPACE` and `CARBON_INSTANCE`, and carbon prints
-none of them:
+the record, run it under `carbon exec`. The child gets the chosen profile's
+`CARBON_TOKEN` (with a sign-in, a fresh access token, good for an hour),
+`CARBON_SERVER`, `CARBON_PROFILE`, `CARBON_WORKSPACE` and `CARBON_INSTANCE`, and
+carbon prints none of them:
 
 ```sh
 carbon exec -- npm run sync-spec
@@ -133,8 +154,22 @@ carbon config show
 ```
 
 The config file (`<user config dir>/carbon/config.toml`, or `CARBON_CONFIG`)
-holds `server`, `workspace` and `instance` defaults only. A file holding a
-`token` key is refused.
+holds the profiles. `config set` and `config unset` change the chosen profile's
+`server`, `workspace` or `instance`. The top-level keys are the profile
+`default`, any other is a `[profiles.<name>]` table, and `active` names the
+active profile:
+
+```toml
+active = "agent-a"
+workspace = "9cdb44d4-8f08-4972-9482-2f1b895ee432"   # the default profile
+
+[profiles.agent-a]
+server = "https://acme.carbonforge.dev/api/mcp"
+workspace = "c8b0fadf-176c-418a-a8a4-a148dcf9fd1d"
+```
+
+A file holding a `token` key anywhere, a `[profiles.default]` table, or an
+`active` that names no profile is refused.
 
 **The workspace is explicit on every call** (ADR-0002 D3): `--workspace`, then
 `CARBON_WORKSPACE`, then the config default. `carbon` passes `workspace` on
@@ -148,6 +183,7 @@ any request is sent.
 | `-w, --workspace <uuid\|slug>` | `CARBON_WORKSPACE` | the workspace every call acts in |
 | `--instance <slug\|uuid>` | `CARBON_INSTANCE` | instance to resolve a workspace slug in (apex tokens) |
 | `-t, --tree <path\|uuid>` | `CARBON_TREE` | the code tree for tree, materialize, patch and archive commands |
+| `--profile <name>` | `CARBON_PROFILE` | the profile (see [Profiles](#profiles)) |
 | `--token-stdin` | `CARBON_TOKEN` | the token (see above) |
 | `--json` | | JSON output, for every command |
 | `--debug` | | print requests and responses to stderr, credentials redacted |
