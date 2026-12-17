@@ -262,6 +262,71 @@ pub async fn keychain_delete(server: &str, profile: Option<&str>) -> Result<bool
     tokio::task::spawn_blocking(move || delete_in(&OsKeychain, &server, profile.as_deref())).await?
 }
 
+/// A token exchanged under a grant-backed profile's seat grant (Carbon Forge
+/// ADR-0227 D5), held with its expiry (Unix seconds). It is never a refresh
+/// token: when it nears its expiry the profile exchanges again.
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub token: Token,
+    pub expires_at: i64,
+}
+
+impl Held {
+    /// Still good for a call: more than a minute left.
+    pub fn fresh(&self, now: i64) -> bool {
+        self.expires_at - now > 60
+    }
+}
+
+/// The keychain account a grant-backed profile keeps its held token under.
+pub fn held_account(server: &str, profile: &str) -> String {
+    format!("{}#exchanged", account(server, Some(profile)))
+}
+
+/// The token a grant-backed profile holds, if the keychain has one. A
+/// keychain that is off, unreadable or holding something else holds none:
+/// the profile then exchanges.
+pub async fn held_get(server: &str, profile: &str) -> Option<Held> {
+    if !keychain_enabled() {
+        return None;
+    }
+    let acct = held_account(server, profile);
+    let raw = tokio::task::spawn_blocking(move || OsKeychain.get(&acct))
+        .await
+        .ok()?
+        .ok()??;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    Some(Held {
+        token: Token::new(v.get("access_token")?.as_str()?).ok()?,
+        expires_at: v.get("expires_at")?.as_i64()?,
+    })
+}
+
+/// Keep a grant-backed profile's exchanged token; a keychain that is off or
+/// refuses it keeps nothing, and the next invocation exchanges again.
+pub async fn held_set(server: &str, profile: &str, held: &Held) {
+    if !keychain_enabled() {
+        return;
+    }
+    let acct = held_account(server, profile);
+    let secret =
+        serde_json::json!({"access_token": held.token.expose(), "expires_at": held.expires_at})
+            .to_string();
+    let _ = tokio::task::spawn_blocking(move || OsKeychain.set(&acct, &secret)).await;
+}
+
+/// Drop a grant-backed profile's held token; answers whether one was there.
+pub async fn held_delete(server: &str, profile: &str) -> bool {
+    if !keychain_enabled() {
+        return false;
+    }
+    let acct = held_account(server, profile);
+    matches!(
+        tokio::task::spawn_blocking(move || OsKeychain.delete(&acct)).await,
+        Ok(Ok(true))
+    )
+}
+
 /// Resolve the token for one invocation: `--token-stdin`, then
 /// `CARBON_TOKEN`, then the keychain.
 pub async fn resolve(server: &str, profile: Option<&str>, token_stdin: bool) -> Result<Resolved> {
@@ -336,6 +401,20 @@ pub fn prompt_token(server: &str) -> Result<Token> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_held_token_has_its_own_account_and_a_minute_of_margin() {
+        assert_eq!(
+            super::held_account("https://h.example/api/mcp/", "worker-5"),
+            "https://h.example/api/mcp#profile=worker-5#exchanged"
+        );
+        let held = super::Held {
+            token: super::Token::new("t").unwrap(),
+            expires_at: 1000,
+        };
+        assert!(held.fresh(939));
+        assert!(!held.fresh(940));
+    }
+
     use super::*;
 
     #[test]

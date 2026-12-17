@@ -1,7 +1,9 @@
 //! The per-user config file: the profiles, each a server, workspace and
 //! instance, and the active one (carbon-scm ADR-0011). The top-level keys
-//! are the `default` profile; any other lives in `[profiles.<name>]`. A token
-//! never goes in it (ADR-0002 D4); a file that tries is refused.
+//! are the `default` profile; any other lives in `[profiles.<name>]`. A
+//! grant-backed profile also names its seat grant and its via profile
+//! (Carbon Forge ADR-0227 D5; spec R13.14). A token never goes in it
+//! (ADR-0002 D4); a file that tries is refused.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,6 +26,31 @@ pub struct Settings {
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
+    /// A grant-backed profile's seat grant: it acts on tokens exchanged under
+    /// it, and holds no credential of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
+    /// The profile whose credential a grant-backed profile exchanges with;
+    /// `default` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+}
+
+impl Settings {
+    /// The via profile of a grant-backed profile.
+    pub fn via(&self) -> &str {
+        self.via.as_deref().unwrap_or(DEFAULT_PROFILE)
+    }
+}
+
+/// A seat grant's id: a UUID in its 8-4-4-4-12 hex form.
+pub fn is_grant_id(raw: &str) -> bool {
+    let parts: Vec<&str> = raw.split('-').collect();
+    parts.len() == 5
+        && parts
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(p, n)| p.len() == n && p.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +109,7 @@ impl Config {
                 server: self.server.clone(),
                 workspace: self.workspace.clone(),
                 instance: self.instance.clone(),
+                ..Settings::default()
             })
         } else {
             self.profiles.get(name).cloned()
@@ -110,7 +138,7 @@ impl Config {
             bail!("the profile `{name}` already exists");
         }
         self.profiles.insert(name.to_string(), s);
-        Ok(())
+        self.check()
     }
 
     /// Make a profile the active one; `default` clears `active`.
@@ -124,6 +152,13 @@ impl Config {
     pub fn delete(&mut self, name: &str) -> Result<()> {
         if name == DEFAULT_PROFILE {
             bail!("The default profile cannot be deleted; sign it out with `carbon auth logout`.");
+        }
+        if let Some((other, _)) = self
+            .profiles
+            .iter()
+            .find(|(_, s)| s.grant.is_some() && s.via() == name)
+        {
+            bail!("the profile `{name}` is the via profile of `{other}`; delete `{other}` first");
         }
         if self.profiles.remove(name).is_none() {
             bail!(no_profile(name));
@@ -141,15 +176,22 @@ impl Config {
             "server" => s.server = value.map(|v| crate::mcp::normalize_server(&v)),
             "workspace" => s.workspace = value,
             "instance" => s.instance = value,
+            "grant" | "via" if profile == DEFAULT_PROFILE => bail!(
+                "the default profile is never backed by a grant; make one with `carbon config profiles create <name> --grant <grant>`"
+            ),
+            "grant" => s.grant = value,
+            "via" => s.via = value.filter(|v| v != DEFAULT_PROFILE),
             "token" => bail!(
                 "a token is never written to the config file; use `carbon auth login` or CARBON_TOKEN"
             ),
             other => {
-                bail!("unknown config key `{other}`; the keys are server, workspace and instance")
+                bail!(
+                    "unknown config key `{other}`; the keys are server, workspace, instance, grant and via"
+                )
             }
         }
         self.put(profile, s);
-        Ok(())
+        self.check()
     }
 
     fn check(&self) -> Result<()> {
@@ -160,6 +202,28 @@ impl Config {
                 );
             }
             check_profile(name).with_context(|| format!("in `[profiles.{name}]`"))?;
+        }
+        for (name, s) in &self.profiles {
+            if let Some(g) = s.grant.as_deref().filter(|g| !is_grant_id(g)) {
+                bail!("`grant = \"{g}\"` in `[profiles.{name}]` is not a seat grant's UUID");
+            }
+            let Some(v) = s.via.as_deref() else { continue };
+            if s.grant.is_none() {
+                bail!(
+                    "`via` without `grant` in `[profiles.{name}]`: only a grant-backed profile has a via profile"
+                );
+            }
+            if v == name {
+                bail!("`via = \"{v}\"` in `[profiles.{name}]` names the profile itself");
+            }
+            if !self.exists(v) {
+                bail!("`via = \"{v}\"` in `[profiles.{name}]` names no profile");
+            }
+            if self.profiles.get(v).is_some_and(|p| p.grant.is_some()) {
+                bail!(
+                    "`via = \"{v}\"` in `[profiles.{name}]` is itself backed by a grant; a via profile signs in on its own"
+                );
+            }
         }
         if let Some(a) = self.active.as_deref().filter(|a| !self.exists(a)) {
             bail!("`active = \"{a}\"` names no profile; add `[profiles.{a}]` or remove `active`");
@@ -182,7 +246,7 @@ pub fn default_path() -> Option<PathBuf> {
 pub fn parse(text: &str) -> Result<Config> {
     let c: Config = toml::from_str(text).map_err(|e| {
         anyhow!(
-            "{e}\nThe config holds `active`, `server`, `workspace`, `instance` and `[profiles.<name>]` tables of `server`, `workspace` and `instance` only; a token never goes in a file (use `carbon auth login` or CARBON_TOKEN)."
+            "{e}\nThe config holds `active`, `server`, `workspace`, `instance` and `[profiles.<name>]` tables of `server`, `workspace`, `instance`, `grant` and `via` only; a token never goes in a file (use `carbon auth login` or CARBON_TOKEN)."
         )
     })?;
     c.check()?;
@@ -308,6 +372,62 @@ mod tests {
             "No profile `ghost`. Create it with `carbon config profiles create ghost`, or sign in with `carbon --profile ghost auth login`."
         );
         assert!(c.require("default").is_ok());
+    }
+
+    #[test]
+    fn a_grant_backed_profile_names_its_grant_and_via() {
+        let g = "6f1c2a3b-0000-4000-8000-0000000000a1";
+        let c = parse(&format!(
+            "[profiles.w5]\ngrant = \"{g}\"\n\n[profiles.w6]\ngrant = \"{g}\"\nvia = \"me\"\n\n[profiles.me]\n"
+        ))
+        .unwrap();
+        assert_eq!(c.settings("w5").unwrap().via(), "default");
+        assert_eq!(c.settings("w6").unwrap().via(), "me");
+        assert_eq!(c.settings("default").unwrap().grant, None);
+        for (text, says) in [
+            (format!("grant = \"{g}\"\n"), "unknown field `grant`"),
+            (
+                "[profiles.w]\ngrant = \"nope\"\n".to_string(),
+                "not a seat grant's UUID",
+            ),
+            (
+                "[profiles.w]\nvia = \"default\"\n".to_string(),
+                "`via` without `grant`",
+            ),
+            (
+                format!("[profiles.w]\ngrant = \"{g}\"\nvia = \"w\"\n"),
+                "names the profile itself",
+            ),
+            (
+                format!("[profiles.w]\ngrant = \"{g}\"\nvia = \"x\"\n"),
+                "names no profile",
+            ),
+            (
+                format!(
+                    "[profiles.a]\ngrant = \"{g}\"\n\n[profiles.b]\ngrant = \"{g}\"\nvia = \"a\"\n"
+                ),
+                "is itself backed by a grant",
+            ),
+        ] {
+            let e = format!("{:#}", parse(&text).unwrap_err());
+            assert!(e.contains(says), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_via_profile_outlives_no_grant_profile_and_the_default_takes_no_grant() {
+        let g = "6f1c2a3b-0000-4000-8000-0000000000a1";
+        let mut c = parse(&format!(
+            "[profiles.me]\n\n[profiles.w5]\ngrant = \"{g}\"\nvia = \"me\"\n"
+        ))
+        .unwrap();
+        let e = c.delete("me").unwrap_err().to_string();
+        assert!(e.contains("the via profile of `w5`"), "{e}");
+        assert!(c.set_key("default", "grant", Some(g.into())).is_err());
+        assert!(c.set_key("w5", "via", Some("w5".into())).is_err());
+        c.set_key("w5", "via", Some("default".into())).unwrap();
+        assert_eq!(c.settings("w5").unwrap().via, None);
+        c.delete("me").unwrap();
     }
 
     #[test]

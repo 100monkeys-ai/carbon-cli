@@ -69,6 +69,41 @@ Each profile signs in, renews and signs out on its own; `auth status` names the
 profile in use. The keychain account of a named profile is the server URL
 followed by `#profile=<name>`.
 
+### Grant-backed profiles
+
+A seat grant (Carbon Forge ADR-0227) lets an agent act in a seat you set up
+under Settings › Agent grants, with tokens that expire, without holding your
+sign-in. A grant-backed profile names the grant and holds no credential of its
+own: on each use it exchanges your credential for a token under the grant
+(`tokens.exchange`), and acts with that token.
+
+```sh
+carbon -w <workspace-uuid> config profiles create worker-5 --grant <grant-uuid>
+carbon --profile worker-5 lane list                 # exchanges, then acts as the seat
+carbon -w <workspace-uuid> config profiles create worker-6 --grant <grant-uuid> --via me
+```
+
+The credential it exchanges with is found as any is: `--token-stdin`, then
+`CARBON_TOKEN`, then the keychain sign-in of its **via** profile, `default`
+unless `--via` names another. The via profile signs in as usual (`carbon
+--profile default auth login`); `auth login` on a grant-backed profile is
+refused. A via profile cannot itself be grant-backed, and cannot be deleted
+while a grant-backed profile names it.
+
+The exchanged token is kept in the OS keychain, under the profile's account
+followed by `#exchanged`, with its expiry; it is used while more than a
+minute is left, and exchanged again after. Nothing renews it: there is no
+refresh token. A held token the server refuses is dropped and exchanged for
+once. `auth logout` on a grant-backed profile drops the held token and leaves
+the via profile signed in.
+
+A refused exchange stops the command and names the grant: it was revoked, has
+expired, or is not yours on that server. `carbon` never falls back to acting
+with your own credential. Set another grant with `carbon --profile worker-5
+config set grant <grant-uuid>`. `carbon exec` under a grant-backed profile
+hands the child the exchanged token as `CARBON_TOKEN` and no `CARBON_PROFILE`,
+so a `carbon` run there acts with that token as it is.
+
 ### What each command needs
 
 A credential reaches a tool only when the workspace role and the token's tool

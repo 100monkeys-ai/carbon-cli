@@ -423,16 +423,16 @@ pub enum ConfigCmd {
     Show,
     /// Print the config file's path.
     Path,
-    /// Set the chosen profile's server, workspace or instance.
+    /// Set the chosen profile's server, workspace, instance, grant or via.
     Set {
-        /// server, workspace or instance.
+        /// server, workspace, instance, grant or via.
         key: String,
         /// The value; for server, a URL or a bare host.
         value: String,
     },
-    /// Clear the chosen profile's server, workspace or instance.
+    /// Clear the chosen profile's server, workspace, instance, grant or via.
     Unset {
-        /// server, workspace or instance.
+        /// server, workspace, instance, grant or via.
         key: String,
     },
     /// List, create, activate or delete profiles.
@@ -447,7 +447,9 @@ pub enum ProfilesCmd {
     /// Every profile and its settings, the active one marked.
     List,
     /// Make a profile, with the --server, --workspace and --instance given on
-    /// the command line (never those from the environment).
+    /// the command line (never those from the environment). With --grant it
+    /// is grant-backed: it holds no credential, and acts with tokens
+    /// exchanged under that seat grant with its via profile's credential.
     Create {
         /// The profile's name: 1 to 32 lowercase letters, digits and dashes.
         #[arg(value_parser = parse_profile)]
@@ -455,6 +457,14 @@ pub enum ProfilesCmd {
         /// Also make it the active profile.
         #[arg(long)]
         activate: bool,
+        /// The seat grant (its UUID, from Settings › Agent grants) the profile
+        /// acts under.
+        #[arg(long, value_name = "GRANT", value_parser = parse_grant)]
+        grant: Option<String>,
+        /// The profile whose credential exchanges under the grant; `default`
+        /// when not given.
+        #[arg(long, value_name = "NAME", requires = "grant", value_parser = parse_profile)]
+        via: Option<String>,
     },
     /// Make a profile the one used without --profile or CARBON_PROFILE.
     Activate {
@@ -1040,6 +1050,14 @@ pub struct CallArgs {
     pub args_file: Option<PathBuf>,
 }
 
+fn parse_grant(raw: &str) -> std::result::Result<String, String> {
+    if config::is_grant_id(raw) {
+        Ok(raw.to_string())
+    } else {
+        Err("a seat grant is named by its UUID (Settings › Agent grants)".to_string())
+    }
+}
+
 fn parse_profile(raw: &str) -> std::result::Result<String, String> {
     auth::check_profile(raw)
         .map(|()| raw.to_string())
@@ -1126,6 +1144,9 @@ impl Ctx {
 
     async fn client(&self) -> Result<McpClient> {
         let server = self.server();
+        if let Some(grant) = self.settings.grant.as_deref() {
+            return Ok(self.grant_client(&server, grant).await?.0);
+        }
         let resolved = auth::resolve(&server, self.profile(), self.token_stdin).await?;
         if self.debug {
             eprintln!("# server {server}; token from {}", resolved.source);
@@ -1139,6 +1160,41 @@ impl Ctx {
             debug: self.debug,
             ignore_version: self.ignore_version,
         })?)
+    }
+
+    /// A grant-backed profile's client and the token it acts with (carbon-scm
+    /// spec R13.16, R13.17): the token it holds while more than a minute is
+    /// left, else one exchanged now. A held token the server refuses is
+    /// dropped and exchanged for once.
+    async fn grant_client(&self, server: &str, grant: &str) -> Result<(McpClient, auth::Token)> {
+        let make = |token: auth::Token| -> Result<(McpClient, auth::Token)> {
+            let client = McpClient::new(ClientOptions {
+                endpoint: server.to_string(),
+                token: Some(token.clone()),
+                debug: self.debug,
+                ignore_version: self.ignore_version,
+            })?;
+            Ok((client, token))
+        };
+        if let Some(held) = auth::held_get(server, &self.profile)
+            .await
+            .filter(|h| h.fresh(crate::oauth::now()))
+        {
+            if self.debug {
+                eprintln!("# server {server}; the token held under seat grant {grant}");
+            }
+            let (client, token) = make(held.token)?;
+            let checked = client.initialize().await.map(|_| ());
+            match checked {
+                Ok(()) => return Ok((client, token)),
+                Err(e) if e.is_auth() => {
+                    auth::held_delete(server, &self.profile).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let held = exchange(self, server, grant).await?;
+        make(held.token)
     }
 
     async fn session_in(&self, workspace: String) -> Result<Session> {
@@ -1398,6 +1454,13 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             note,
             no_verify,
         } => {
+            if ctx.settings.grant.is_some() {
+                bail!(
+                    "The profile `{}` signs in through its grant; sign in to its via profile with `carbon --profile {} auth login`.",
+                    ctx.profile,
+                    ctx.settings.via()
+                );
+            }
             use std::io::IsTerminal as _;
             if !with_token && std::io::stdin().is_terminal() {
                 let now = std::time::SystemTime::now()
@@ -1476,6 +1539,19 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             });
             ok()
         }
+        AuthCmd::Logout if ctx.settings.grant.is_some() => {
+            let removed = auth::held_delete(&server, &ctx.profile).await;
+            let v = json!({"server": server, "profile": ctx.profile_name(), "removed": removed});
+            emit(ctx.json, &v, |_| {
+                format!(
+                    "{} the token held for {server}{}; its via profile `{}` stays signed in.",
+                    if removed { "Dropped" } else { "There was no" },
+                    ctx.profile_note(),
+                    ctx.settings.via()
+                )
+            });
+            ok()
+        }
         AuthCmd::Logout => {
             if let Ok(Some(auth::Stored::Oauth(g))) =
                 auth::keychain_get(&server, ctx.profile()).await
@@ -1502,7 +1578,13 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             ok()
         }
         AuthCmd::Status { check } => {
-            let resolved = auth::resolve(&server, ctx.profile(), ctx.token_stdin).await?;
+            // A grant-backed profile's credential is its via profile's.
+            let grant = ctx.settings.grant.clone();
+            let as_profile = match &grant {
+                Some(_) => ctx.settings.via(),
+                None => ctx.profile_name(),
+            };
+            let resolved = auth::resolve(&server, Some(as_profile), ctx.token_stdin).await?;
             let mut v = json!({
                 "server": server,
                 "profile": ctx.profile_name(),
@@ -1513,13 +1595,20 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                 "carbon": env!("CARGO_PKG_VERSION"),
                 "mcp_api": mcp::MCP_API_VERSION,
             });
+            if let Some(g) = &grant {
+                v["grant"] = json!(g);
+                v["via"] = json!(ctx.settings.via());
+            }
             if check {
-                let client = McpClient::new(ClientOptions {
-                    endpoint: server.clone(),
-                    token: resolved.token.clone(),
-                    debug: ctx.debug,
-                    ignore_version: ctx.ignore_version,
-                })?;
+                let client = match &grant {
+                    Some(g) => ctx.grant_client(&server, g).await?.0,
+                    None => McpClient::new(ClientOptions {
+                        endpoint: server.clone(),
+                        token: resolved.token.clone(),
+                        debug: ctx.debug,
+                        ignore_version: ctx.ignore_version,
+                    })?,
+                };
                 let (server_version, verdict) = client.version_check().await?;
                 let tools = client.list_tools().await?.len();
                 v["server_mcp_api"] = json!(server_version);
@@ -1538,6 +1627,12 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                 );
                 if let Some(e) = &resolved.keychain_error {
                     s.push_str(&format!("keychain: {e}\n"));
+                }
+                if let Some(g) = &grant {
+                    s.push_str(&format!(
+                        "seat grant: {g}, exchanged with the credential of `{}`\n",
+                        ctx.settings.via()
+                    ));
                 }
                 if let Some(t) = resolved.oauth_expires_at {
                     let left = t - crate::oauth::now();
@@ -1622,7 +1717,11 @@ async fn auth_list(ctx: &Ctx) -> Result<ExitCode> {
             "workspace": s.workspace,
             "instance": s.instance,
         });
-        if let (Value::Object(r), Value::Object(k)) = (&mut row, sign_in_of(&server, &name).await) {
+        let sign_in = match &s.grant {
+            Some(g) => json!({"sign_in": "grant", "grant": g, "via": s.via()}),
+            None => sign_in_of(&server, &name).await,
+        };
+        if let (Value::Object(r), Value::Object(k)) = (&mut row, sign_in) {
             r.extend(k);
         }
         rows.push(row);
@@ -1640,6 +1739,11 @@ async fn auth_list(ctx: &Ctx) -> Result<ExitCode> {
                     )
                 }
                 "token" => "token".to_string(),
+                "grant" => format!(
+                    "seat grant {}, exchanged with the credential of `{}`",
+                    field(p, "grant"),
+                    field(p, "via")
+                ),
                 "none" => "not signed in".to_string(),
                 "keychain_off" => "keychain off (CARBON_KEYRING)".to_string(),
                 _ => format!("keychain error: {}", field(p, "error")),
@@ -1667,6 +1771,8 @@ async fn config_cmd(ctx: &Ctx, cmd: ConfigCmd) -> Result<ExitCode> {
                 "server": ctx.settings.server,
                 "workspace": ctx.settings.workspace,
                 "instance": ctx.settings.instance,
+                "grant": ctx.settings.grant,
+                "via": ctx.settings.grant.as_ref().map(|_| ctx.settings.via()),
             });
             emit(ctx.json, &v, output::summary);
         }
@@ -1711,6 +1817,8 @@ async fn profiles_cmd(ctx: &Ctx, cmd: ProfilesCmd, path: &std::path::Path) -> Re
                         "server": s.server,
                         "workspace": s.workspace,
                         "instance": s.instance,
+                        "grant": s.grant,
+                        "via": s.grant.as_ref().map(|_| s.via()),
                     })
                 })
                 .collect();
@@ -1719,18 +1827,27 @@ async fn profiles_cmd(ctx: &Ctx, cmd: ProfilesCmd, path: &std::path::Path) -> Re
                 let mut out = String::new();
                 for p in v["profiles"].as_array().into_iter().flatten() {
                     out.push_str(&format!(
-                        "{} {}: server {}, workspace {}\n",
+                        "{} {}: server {}, workspace {}{}\n",
                         if p["active"] == json!(true) { "*" } else { " " },
                         field(p, "name"),
                         p["server"].as_str().unwrap_or("(default)"),
                         p["workspace"].as_str().unwrap_or("(none)"),
+                        match p["grant"].as_str() {
+                            Some(g) => format!(", seat grant {g} via {}", field(p, "via")),
+                            None => String::new(),
+                        },
                     ));
                 }
                 out
             });
             return ok();
         }
-        ProfilesCmd::Create { name, activate } => {
+        ProfilesCmd::Create {
+            name,
+            activate,
+            grant,
+            via,
+        } => {
             let given =
                 |on: bool, v: &Option<String>| v.clone().filter(|v| on && !v.trim().is_empty());
             let s = Settings {
@@ -1738,7 +1855,10 @@ async fn profiles_cmd(ctx: &Ctx, cmd: ProfilesCmd, path: &std::path::Path) -> Re
                     .map(|v| mcp::normalize_server(&v)),
                 workspace: given(ctx.workspace_from_cli, &ctx.workspace),
                 instance: given(ctx.instance_from_cli, &ctx.instance),
+                via: via.filter(|v| v != auth::DEFAULT_PROFILE),
+                grant,
             };
+            let backed = s.grant.clone();
             c.create(&name, s)?;
             if activate {
                 c.activate(&name)?;
@@ -1746,10 +1866,14 @@ async fn profiles_cmd(ctx: &Ctx, cmd: ProfilesCmd, path: &std::path::Path) -> Re
             config::save(path, &c)?;
             emit(
                 ctx.json,
-                &json!({"created": name, "active": c.active()}),
+                &json!({"created": name, "active": c.active(), "grant": backed}),
                 |_| {
                     format!(
-                        "Created the profile {name}{} in {}.",
+                        "Created the profile {name}{}{} in {}.",
+                        match &backed {
+                            Some(g) => format!(", backed by seat grant {g}"),
+                            None => String::new(),
+                        },
                         if activate { " and made it active" } else { "" },
                         path.display()
                     )
@@ -1769,7 +1893,9 @@ async fn profiles_cmd(ctx: &Ctx, cmd: ProfilesCmd, path: &std::path::Path) -> Re
             }
             let s = c.require(&name)?;
             let mut signed_out = false;
-            if auth::keychain_enabled() {
+            if s.grant.is_some() {
+                signed_out = auth::held_delete(&server_of(&s), &name).await;
+            } else if auth::keychain_enabled() {
                 let server = server_of(&s);
                 if let Ok(Some(auth::Stored::Oauth(g))) =
                     auth::keychain_get(&server, Some(name.as_str())).await
@@ -2732,12 +2858,29 @@ fn lane_table(v: &Value) -> String {
 /// ADR-0009 D6): CARBON_TOKEN (a token, or a fresh OAuth access token), which
 /// reaches only the child and is never printed; CARBON_SERVER; CARBON_PROFILE
 /// (carbon-scm ADR-0011 D6); CARBON_WORKSPACE, CARBON_INSTANCE and
-/// CARBON_TREE when set.
+/// CARBON_TREE when set. A grant-backed profile hands its exchanged token
+/// and no CARBON_PROFILE, so a carbon run there acts with that token as it
+/// is (carbon-scm spec R13.19).
 async fn child_with_carbon_env(
     ctx: &Ctx,
     program: &std::ffi::OsStr,
 ) -> Result<std::process::Command> {
     let server = ctx.server();
+    if let Some(grant) = ctx.settings.grant.as_deref() {
+        let (_, token) = ctx.grant_client(&server, grant).await?;
+        let mut cmd = std::process::Command::new(program);
+        cmd.env(auth::TOKEN_ENV, token.expose())
+            .env("CARBON_SERVER", &server)
+            .env_remove(auth::PROFILE_ENV);
+        carbon_scope_env(ctx, &mut cmd);
+        if ctx.debug {
+            eprintln!(
+                "# run {} with the token exchanged under seat grant {grant}",
+                program.to_string_lossy()
+            );
+        }
+        return Ok(cmd);
+    }
     let resolved = auth::resolve(&server, ctx.profile(), ctx.token_stdin).await?;
     let Some(token) = resolved.token else {
         bail!(
@@ -2748,6 +2891,19 @@ async fn child_with_carbon_env(
     cmd.env(auth::TOKEN_ENV, token.expose())
         .env("CARBON_SERVER", &server)
         .env(auth::PROFILE_ENV, &ctx.profile);
+    carbon_scope_env(ctx, &mut cmd);
+    if ctx.debug {
+        eprintln!(
+            "# run {} with the token from {}",
+            program.to_string_lossy(),
+            resolved.source
+        );
+    }
+    Ok(cmd)
+}
+
+/// CARBON_WORKSPACE, CARBON_INSTANCE and CARBON_TREE, when set.
+fn carbon_scope_env(ctx: &Ctx, cmd: &mut std::process::Command) {
     if let Ok(ws) = ctx.workspace() {
         cmd.env("CARBON_WORKSPACE", ws);
     }
@@ -2757,14 +2913,104 @@ async fn child_with_carbon_env(
     if let Some(t) = &ctx.tree {
         cmd.env("CARBON_TREE", t);
     }
+}
+
+// ------------------------------------------------------------ seat grants
+
+/// Exchange the person's credential for a token under the profile's seat
+/// grant (`tokens.exchange`; Carbon Forge ADR-0227 D2, D5). The credential is
+/// found in R13.8's order with the via profile's store entry last. The
+/// exchange is never traced, since its answer holds the token; a refusal is
+/// never answered by acting with the person's credential.
+async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
+    let via = ctx.settings.via();
+    let person = auth::resolve(server, Some(via), ctx.token_stdin).await?;
+    let Some(token) = person.token else {
+        bail!(
+            "The profile `{}` cannot act: its via profile `{via}` is not signed in to {server}; run `carbon --profile {via} auth login`.",
+            ctx.profile
+        );
+    };
     if ctx.debug {
         eprintln!(
-            "# run {} with the token from {}",
-            program.to_string_lossy(),
-            resolved.source
+            "# server {server}; exchanging under seat grant {grant} with the credential from {}",
+            person.source
         );
     }
-    Ok(cmd)
+    let client = McpClient::new(ClientOptions {
+        endpoint: server.to_string(),
+        token: Some(token),
+        debug: false,
+        ignore_version: ctx.ignore_version,
+    })?;
+    let v = client
+        .call_tool(
+            "tokens.exchange",
+            json!({"grant": grant, "session_label": ctx.profile.as_str()}),
+        )
+        .await
+        .map_err(|e| exchange_refusal(&ctx.profile, grant, server, e))?;
+    let access = v
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("tokens.exchange answered no access_token"))?;
+    let expires_in = v
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| anyhow!("tokens.exchange answered no expires_in"))?;
+    let held = auth::Held {
+        token: auth::Token::new(access)?,
+        expires_at: crate::oauth::now() + expires_in,
+    };
+    auth::held_set(server, &ctx.profile, &held).await;
+    Ok(held)
+}
+
+/// A refused exchange, in a sentence that names the profile and its grant.
+fn exchange_refusal(profile: &str, grant: &str, server: &str, e: McpError) -> anyhow::Error {
+    let cannot = format!("The profile `{profile}` cannot act:");
+    let listed = "Settings › Agent grants on the server lists your seat grants";
+    let fix = format!("set another with `carbon --profile {profile} config set grant <grant>`");
+    if let McpError::Rpc {
+        code,
+        message,
+        data,
+    } = &e
+    {
+        let field = |k: &str| {
+            data.as_ref()
+                .and_then(|d| d["fields"][k].as_str())
+                .map(str::to_owned)
+        };
+        let sentence = match (
+            *code,
+            field("grant").as_deref(),
+            field("lifetime_seconds").as_deref(),
+        ) {
+            (-32003, _, _) => Some(format!(
+                "{cannot} no seat grant {grant} is yours on {server}. {listed}; {fix}."
+            )),
+            (-32002, Some("grant_revoked"), _) => Some(format!(
+                "{cannot} its seat grant {grant} was revoked. {listed}; {fix}."
+            )),
+            (-32002, Some("grant_expired"), _) => Some(format!(
+                "{cannot} its seat grant {grant} has expired. {listed}; {fix}."
+            )),
+            (-32002, _, Some("beyond_grant")) => Some(format!(
+                "{cannot} the token life asked for is beyond seat grant {grant}."
+            )),
+            (-32002, _, _) => Some(format!(
+                "{cannot} the server refused to exchange under seat grant {grant}: {message}"
+            )),
+            _ => None,
+        };
+        if let Some(sentence) = sentence {
+            return anyhow!(sentence);
+        }
+    }
+    anyhow!(e).context(format!(
+        "{cannot} the exchange under seat grant {grant} failed"
+    ))
 }
 
 /// Run a child to its end; its exit code is carbon's.

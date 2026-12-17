@@ -98,7 +98,7 @@ carbon config path [OPTIONS]
 
 ### `carbon config set`
 
-Set the chosen profile's server, workspace or instance
+Set the chosen profile's server, workspace, instance, grant or via
 
 ```text
 carbon config set [OPTIONS] <KEY> <VALUE>
@@ -106,12 +106,12 @@ carbon config set [OPTIONS] <KEY> <VALUE>
 
 Arguments:
 
-- `<KEY>` (required): server, workspace or instance
+- `<KEY>` (required): server, workspace, instance, grant or via
 - `<VALUE>` (required): The value; for server, a URL or a bare host
 
 ### `carbon config unset`
 
-Clear the chosen profile's server, workspace or instance
+Clear the chosen profile's server, workspace, instance, grant or via
 
 ```text
 carbon config unset [OPTIONS] <KEY>
@@ -119,7 +119,7 @@ carbon config unset [OPTIONS] <KEY>
 
 Arguments:
 
-- `<KEY>` (required): server, workspace or instance
+- `<KEY>` (required): server, workspace, instance, grant or via
 
 ### `carbon config profiles`
 
@@ -139,7 +139,7 @@ carbon config profiles list [OPTIONS]
 
 #### `carbon config profiles create`
 
-Make a profile, with the --server, --workspace and --instance given on the command line (never those from the environment)
+Make a profile, with the --server, --workspace and --instance given on the command line (never those from the environment). With --grant it is grant-backed: it holds no credential, and acts with tokens exchanged under that seat grant with its via profile's credential
 
 ```text
 carbon config profiles create [OPTIONS] <NAME>
@@ -152,6 +152,8 @@ Arguments:
 Options:
 
 - `--activate`: Also make it the active profile
+- `--grant <GRANT>`: The seat grant (its UUID, from Settings › Agent grants) the profile acts under
+- `--via <NAME>`: The profile whose credential exchanges under the grant; `default` when not given
 
 #### `carbon config profiles activate`
 
