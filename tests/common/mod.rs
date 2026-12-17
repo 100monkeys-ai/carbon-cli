@@ -21,6 +21,9 @@ pub const TOKEN: &str = "tok_SECRET_value_123";
 pub enum Reply {
     Json(Value),
     Error(String),
+    /// A JSON-RPC error: code, message and `data`, as a server's refusal
+    /// travels (Carbon Forge maps `forbidden` to -32002, `not_found` to -32003).
+    Rpc(i64, String, Value),
 }
 
 pub type Handler = Arc<dyn Fn(&str, &Value) -> Reply + Send + Sync>;
@@ -43,6 +46,7 @@ struct St {
     sse: bool,
     server_version: Option<String>,
     blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    accepted: Arc<Vec<String>>,
 }
 
 pub struct Mock {
@@ -58,6 +62,7 @@ pub struct Builder {
     marked: Vec<String>,
     sse: bool,
     server_version: Option<String>,
+    accepted: Vec<String>,
 }
 
 impl Default for Builder {
@@ -68,6 +73,7 @@ impl Default for Builder {
             marked: Vec::new(),
             sse: false,
             server_version: Some(carbon_cli::mcp::MCP_API_VERSION.to_string()),
+            accepted: Vec::new(),
         }
     }
 }
@@ -88,6 +94,12 @@ impl Builder {
     /// with `_meta["carbon-scm.com/api"]` set to the server's version.
     pub fn marked(mut self, tools: &[&str]) -> Self {
         self.marked = tools.iter().map(|t| t.to_string()).collect();
+        self
+    }
+
+    /// Bearer tokens the server takes besides `TOKEN`, such as one it minted.
+    pub fn accept(mut self, tokens: &[&str]) -> Self {
+        self.accepted = tokens.iter().map(|t| t.to_string()).collect();
         self
     }
 
@@ -120,6 +132,7 @@ impl Builder {
             sse: self.sse,
             server_version: self.server_version,
             blobs: blobs.clone(),
+            accepted: Arc::new(self.accepted),
         };
         let app = Router::new()
             .route("/api/mcp", post(mcp))
@@ -233,7 +246,11 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
         body: msg.clone(),
         headers: hdrs.clone(),
     });
-    if hdrs.get("authorization").map(String::as_str) != Some(&format!("Bearer {TOKEN}")) {
+    let bearer = hdrs
+        .get("authorization")
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if bearer != TOKEN && !st.accepted.iter().any(|t| t == bearer) {
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
     }
     let id = msg.get("id").cloned();
@@ -296,6 +313,13 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
                 Reply::Json(v) => json!({"content": [{"type": "text", "text": v.to_string()}]}),
                 Reply::Error(m) => {
                     json!({"content": [{"type": "text", "text": m}], "isError": true})
+                }
+                Reply::Rpc(code, message, data) => {
+                    return reply(
+                        &st,
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": data}}),
+                        None,
+                    );
                 }
             };
             reply(

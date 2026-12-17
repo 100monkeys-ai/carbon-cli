@@ -1812,6 +1812,284 @@ async fn exec_tells_the_child_its_profile() {
     assert!(!r.stdout.contains(TOKEN) && !r.stderr.contains(TOKEN));
 }
 
+// ------------------------------------------------ grant-backed profiles (Carbon Forge ADR-0227 D5)
+
+const GRANT: &str = "6f1c2a3b-0000-4000-8000-0000000000a1";
+/// The token the mock mints under the grant.
+const MINTED: &str = "exch_MINTED_value_456";
+
+/// A server that offers `tokens.exchange`: it mints `MINTED` under `GRANT`,
+/// or answers `refusal` (a JSON-RPC code, message and data) in its place.
+async fn grant_server(refusal: Option<(i64, &'static str, Value)>) -> Mock {
+    let mut tools = CARBON_TOOLS.to_vec();
+    tools.push("tokens.exchange");
+    Mock::builder()
+        .tools(&tools)
+        .accept(&[MINTED])
+        .start(move |_, _| {
+            handler(move |name, args| match (name, &refusal) {
+                ("tokens.exchange", Some((code, message, data))) => {
+                    Reply::Rpc(*code, message.to_string(), data.clone())
+                }
+                ("tokens.exchange", None) => Reply::Json(json!({
+                    "access_token": MINTED,
+                    "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "token_id": "6f1c2a3b-0000-4000-8000-0000000000b2",
+                    "grant": {
+                        "id": GRANT,
+                        "seat": "worker-5",
+                        "instance_id": "6f1c2a3b-0000-4000-8000-0000000000c3",
+                        "workspace_ids": ["w-5"],
+                        "role_cap": "editor",
+                        "tools": ["lanes.get"],
+                        "expires_at": "2099-01-08T00:00:00Z"
+                    },
+                    "session": {"id": "6f1c2a3b-0000-4000-8000-0000000000d4", "label": args["session_label"]}
+                })),
+                _ => Reply::Json(json!({"tool": name, "arguments": args})),
+            })
+        })
+        .await
+}
+
+/// A config with the grant-backed profile `worker-5` on `url`.
+fn grant_config(url: &str) -> (tempfile::TempDir, String) {
+    config_with(&format!(
+        "[profiles.worker-5]\nserver = \"{url}\"\nworkspace = \"w-5\"\ngrant = \"{GRANT}\"\n"
+    ))
+}
+
+/// The bearer token of each tools/call, by tool name.
+fn bearers(mock: &Mock) -> Vec<(String, String)> {
+    mock.requests()
+        .into_iter()
+        .filter(|s| s.method == "tools/call")
+        .map(|s| {
+            (
+                s.body["params"]["name"].as_str().unwrap_or("").to_string(),
+                s.headers.get("authorization").cloned().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_grant_profile_exchanges_and_acts_with_the_minted_token() {
+    let mock = grant_server(None).await;
+    let (_tmp, cfg) = grant_config(&mock.url);
+    let r = carbon(
+        "unused",
+        &["--profile", "worker-5", "lane", "get", "x"],
+        &[("CARBON_CONFIG", cfg.as_str()), ("CARBON_SERVER", "")],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0].0, "tokens.exchange");
+    // The grant and the profile's name as the session label, nothing else:
+    // no refresh token is ever asked for.
+    assert_eq!(
+        calls[0].1,
+        json!({"grant": GRANT, "session_label": "worker-5"})
+    );
+    assert_eq!(calls[1].0, "lanes.get");
+    assert_eq!(calls[1].1["workspace"], "w-5");
+    // The person's credential only exchanges; the call acts with the minted token.
+    assert_eq!(
+        bearers(&mock),
+        vec![
+            ("tokens.exchange".to_string(), format!("Bearer {TOKEN}")),
+            ("lanes.get".to_string(), format!("Bearer {MINTED}")),
+        ]
+    );
+    for out in [&r.stdout, &r.stderr] {
+        assert!(!out.contains(TOKEN) && !out.contains(MINTED), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_exchange_names_the_grant_and_never_falls_back() {
+    let revoked = grant_server(Some((
+        -32002,
+        "That seat grant is revoked.",
+        json!({"requestId": "r-1", "fields": {"grant": "grant_revoked"}}),
+    )))
+    .await;
+    let (_tmp, cfg) = grant_config(&revoked.url);
+    let env = [("CARBON_CONFIG", cfg.as_str()), ("CARBON_SERVER", "")];
+    let r = carbon(
+        "unused",
+        &["--profile", "worker-5", "lane", "get", "x"],
+        &env,
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr.contains(&format!(
+            "The profile `worker-5` cannot act: its seat grant {GRANT} was revoked."
+        )),
+        "{}",
+        r.stderr
+    );
+    // Only the exchange was called: the person's credential never acts.
+    let names: Vec<String> = revoked.tool_calls().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["tokens.exchange"]);
+
+    let missing = grant_server(Some((
+        -32003,
+        "No seat grant with that id is yours.",
+        json!({"requestId": "r-2"}),
+    )))
+    .await;
+    let (_tmp2, cfg2) = grant_config(&missing.url);
+    let r = carbon(
+        "unused",
+        &["--profile", "worker-5", "lane", "get", "x"],
+        &[("CARBON_CONFIG", cfg2.as_str()), ("CARBON_SERVER", "")],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr.contains(&format!(
+            "The profile `worker-5` cannot act: no seat grant {GRANT} is yours on {}.",
+            missing.url
+        )),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(missing.tool_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn a_grant_profile_is_made_with_no_request_and_never_signs_in_itself() {
+    let mock = echo_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("config.toml").display().to_string();
+    let env = [("CARBON_CONFIG", cfg.as_str())];
+    let made = carbon(
+        &mock.url,
+        &[
+            "--server", &mock.url, "-w", "w-5", "config", "profiles", "create", "worker-5",
+            "--grant", GRANT,
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(made.code, 0, "{}", made.stderr);
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains(&format!("grant = \"{GRANT}\"")), "{text}");
+    assert!(
+        !text.contains("via"),
+        "the default via is not written: {text}"
+    );
+
+    let login = carbon(&mock.url, &["--profile", "worker-5", "auth", "login"], &env).await;
+    assert_eq!(login.code, 1, "{}", login.stderr);
+    assert!(
+        login.stderr.contains(
+            "The profile `worker-5` signs in through its grant; sign in to its via profile with `carbon --profile default auth login`."
+        ),
+        "{}",
+        login.stderr
+    );
+
+    let no_grant = carbon(
+        &mock.url,
+        &[
+            "config", "profiles", "create", "worker-6", "--via", "default",
+        ],
+        &env,
+    )
+    .await;
+    assert_ne!(no_grant.code, 0, "--via without --grant was taken");
+    assert!(mock.requests().is_empty(), "a request was sent");
+
+    for (text, says) in [
+        (format!("grant = \"{GRANT}\"\n"), "grant"),
+        (
+            format!("[profiles.w]\ngrant = \"{GRANT}\"\nvia = \"w\"\n"),
+            "names the profile itself",
+        ),
+        (
+            "[profiles.w]\nvia = \"default\"\n".to_string(),
+            "`via` without `grant`",
+        ),
+        (
+            format!("[profiles.w]\ngrant = \"{GRANT}\"\nvia = \"ghost\"\n"),
+            "names no profile",
+        ),
+        (
+            format!(
+                "[profiles.a]\ngrant = \"{GRANT}\"\n\n[profiles.b]\ngrant = \"{GRANT}\"\nvia = \"a\"\n"
+            ),
+            "is itself backed by a grant",
+        ),
+    ] {
+        let (_t, bad) = config_with(&text);
+        let r = carbon(
+            &mock.url,
+            &["config", "profiles", "list"],
+            &[("CARBON_CONFIG", bad.as_str())],
+        )
+        .await;
+        assert_eq!(r.code, 1, "{text}");
+        assert!(r.stderr.contains(says), "{text}: {}", r.stderr);
+    }
+}
+
+#[tokio::test]
+async fn auth_list_shows_a_grant_profile_and_its_via() {
+    let mock = echo_server().await;
+    let (_tmp, cfg) = grant_config(&mock.url);
+    let r = carbon(
+        &mock.url,
+        &["auth", "list", "--json"],
+        &[("CARBON_CONFIG", cfg.as_str())],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    let p = &v["profiles"][1];
+    assert_eq!(p["name"], "worker-5");
+    assert_eq!(p["sign_in"], "grant");
+    assert_eq!(p["grant"], GRANT);
+    assert_eq!(p["via"], "default");
+    assert!(mock.requests().is_empty(), "auth list called a server");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_hands_a_grant_profile_as_its_minted_token_and_no_profile() {
+    let mock = grant_server(None).await;
+    let (_tmp, cfg) = grant_config(&mock.url);
+    let r = carbon(
+        "unused",
+        &[
+            "exec",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "[ \"$CARBON_TOKEN\" = \"{MINTED}\" ] && echo minted; echo \"profile=${{CARBON_PROFILE-unset}} ws=$CARBON_WORKSPACE\""
+            ),
+        ],
+        &[
+            ("CARBON_CONFIG", cfg.as_str()),
+            ("CARBON_SERVER", ""),
+            ("CARBON_PROFILE", "worker-5"),
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stdout.contains("minted"), "{}", r.stdout);
+    assert!(r.stdout.contains("profile=unset ws=w-5"), "{}", r.stdout);
+    assert!(!r.stdout.contains(MINTED) && !r.stderr.contains(MINTED));
+}
+
 // ------------------------------------------------------------ extensions (ADR-0009 D6)
 
 /// A directory holding an executable `carbon-<name>` shell script.
