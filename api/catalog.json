@@ -1,6 +1,6 @@
 {
-  "api_version": "1.16.0",
-  "catalog_sha256": "8d9c764a412abc4de545ee0854fe1f6f15f3aebaebfa529a89c498aade701d7c",
+  "api_version": "1.17.0",
+  "catalog_sha256": "a9d6e8fac5c61df27e64375a99e16f704ccd26386bb4399c6835acba6d69b34e",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.16.0"
+    "version": "1.17.0"
   },
   "tools": [
     {
@@ -1752,7 +1752,7 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Approve an open lane (`lane`: id or label) as yourself at its composition hash now, with a `conclusion` (success, the default, or failure) and an optional `note`; a `composition_hash` the lane is no longer at is refused. lanes.land under .landing-rules needs a live success from each matched rule's approvers, gate and check (<owner user id>:<label>). Audited as lane.approved.",
+      "description": "Approve an open lane (`lane`: id or label) as yourself at its composition hash now, with a `conclusion` (success, the default, or failure) and an optional `note`; a stale `composition_hash` is refused. lanes.land under .landing-rules needs live success from each matched rule's approvers (k of a quorum, none failing), gate and check (<owner user id>:<label>). Audited as lane.approved.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

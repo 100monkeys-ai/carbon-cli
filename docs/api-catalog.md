@@ -47,7 +47,7 @@ another set of tools, and is captured as it marks them.
 
 ```json
 {
-  "api_version": "1.16.0",
+  "api_version": "1.17.0",
   "catalog_sha256": "…",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
