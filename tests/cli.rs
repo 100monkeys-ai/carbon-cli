@@ -1510,32 +1510,306 @@ async fn api_catalog_captures_another_major_version_as_it_is() {
     assert_eq!(v["api_version"], "99.0.0");
 }
 
+// ------------------------------------------------------------ profiles (carbon-scm ADR-0011)
+
+/// A config file holding `text`, and its path; the directory lives as long
+/// as the returned guard.
+fn config_with(text: &str) -> (tempfile::TempDir, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    std::fs::write(&path, text).unwrap();
+    let s = path.display().to_string();
+    (tmp, s)
+}
+
 #[tokio::test]
 async fn auth_status_names_the_profile_and_refuses_a_bad_name() {
     let mock = Mock::builder().start(|_, _| echo()).await;
+    let (_tmp, cfg) = config_with("[profiles.release]\n\n[profiles.ci]\n");
+    let env = [("CARBON_CONFIG", cfg.as_str())];
     let named = carbon(
         &mock.url,
         &["--profile", "release", "auth", "status", "--json"],
-        &[],
+        &env,
     )
     .await;
     assert_eq!(named.code, 0, "{}", named.stderr);
     let v: Value = serde_json::from_str(&named.stdout).unwrap();
     assert_eq!(v["profile"], "release");
-    let plain = carbon(&mock.url, &["auth", "status", "--json"], &[]).await;
+    let plain = carbon(&mock.url, &["auth", "status", "--json"], &env).await;
     let v: Value = serde_json::from_str(&plain.stdout).unwrap();
     assert_eq!(v["profile"], "default");
-    let env = carbon(
+    let by_env = carbon(
         &mock.url,
         &["auth", "status", "--json"],
-        &[("CARBON_PROFILE", "ci")],
+        &[("CARBON_CONFIG", cfg.as_str()), ("CARBON_PROFILE", "ci")],
     )
     .await;
-    let v: Value = serde_json::from_str(&env.stdout).unwrap();
+    let v: Value = serde_json::from_str(&by_env.stdout).unwrap();
     assert_eq!(v["profile"], "ci");
-    let bad = carbon(&mock.url, &["--profile", "Rel ease", "auth", "status"], &[]).await;
+    let bad = carbon(
+        &mock.url,
+        &["--profile", "Rel ease", "auth", "status"],
+        &env,
+    )
+    .await;
     assert_ne!(bad.code, 0);
-    assert!(bad.stderr.contains("profile"), "{}", bad.stderr);
+    assert!(
+        bad.stderr
+            .contains("A profile name is 1 to 32 lowercase letters, digits and dashes."),
+        "{}",
+        bad.stderr
+    );
+}
+
+#[tokio::test]
+async fn a_profile_never_made_is_refused_before_any_request() {
+    let mock = echo_server().await;
+    let r = carbon(
+        &mock.url,
+        &["--profile", "ghost", "-w", "ws", "lane", "get", "x"],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr.contains(
+            "No profile `ghost`. Create it with `carbon config profiles create ghost`, or sign in with `carbon --profile ghost auth login`."
+        ),
+        "{}",
+        r.stderr
+    );
+    assert!(mock.requests().is_empty(), "a request was sent");
+}
+
+#[tokio::test]
+async fn each_profile_keeps_its_own_server_and_workspace() {
+    let mock = echo_server().await;
+    let (_tmp, cfg) = config_with(&format!(
+        "server = \"https://default.invalid/api/mcp\"\nworkspace = \"w-default\"\n\n[profiles.agent-a]\nserver = \"{url}\"\nworkspace = \"w-a\"\n\n[profiles.agent-b]\nserver = \"{url}\"\n",
+        url = mock.url
+    ));
+    let env = [("CARBON_CONFIG", cfg.as_str()), ("CARBON_SERVER", "")];
+    let r = carbon(
+        "unused",
+        &["--profile", "agent-a", "lane", "get", "x"],
+        &env,
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(mock.tool_calls()[0].1["workspace"], "w-a");
+    // agent-b has its own server and no workspace: it never borrows the
+    // default profile's.
+    let r = carbon(
+        "unused",
+        &["--profile", "agent-b", "lane", "get", "x"],
+        &env,
+    )
+    .await;
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("no workspace"), "{}", r.stderr);
+    assert_eq!(mock.tool_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn the_flag_then_the_environment_then_the_active_profile_choose() {
+    let mock = echo_server().await;
+    let (_tmp, cfg) = config_with(&format!(
+        "active = \"agent-a\"\nserver = \"{url}\"\nworkspace = \"w-default\"\n\n[profiles.agent-a]\nserver = \"{url}\"\nworkspace = \"w-a\"\n",
+        url = mock.url
+    ));
+    let cfg_env = ("CARBON_CONFIG", cfg.as_str());
+    let active = carbon(
+        "unused",
+        &["lane", "get", "x"],
+        &[cfg_env, ("CARBON_SERVER", "")],
+    )
+    .await;
+    assert_eq!(active.code, 0, "{}", active.stderr);
+    let by_env = carbon(
+        "unused",
+        &["lane", "get", "x"],
+        &[
+            cfg_env,
+            ("CARBON_SERVER", ""),
+            ("CARBON_PROFILE", "default"),
+        ],
+    )
+    .await;
+    assert_eq!(by_env.code, 0, "{}", by_env.stderr);
+    let by_flag = carbon(
+        "unused",
+        &["--profile", "agent-a", "lane", "get", "x"],
+        &[
+            cfg_env,
+            ("CARBON_SERVER", ""),
+            ("CARBON_PROFILE", "default"),
+        ],
+    )
+    .await;
+    assert_eq!(by_flag.code, 0, "{}", by_flag.stderr);
+    let seen: Vec<Value> = mock
+        .tool_calls()
+        .into_iter()
+        .map(|(_, a)| a["workspace"].clone())
+        .collect();
+    assert_eq!(seen, vec![json!("w-a"), json!("w-default"), json!("w-a")]);
+}
+
+#[tokio::test]
+async fn config_profiles_create_activate_list_and_delete() {
+    let mock = echo_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("config.toml").display().to_string();
+    let env = [("CARBON_CONFIG", cfg.as_str())];
+    let made = carbon(
+        &mock.url,
+        &[
+            "--server",
+            &mock.url,
+            "-w",
+            "w-a",
+            "config",
+            "profiles",
+            "create",
+            "agent-a",
+            "--activate",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(made.code, 0, "{}", made.stderr);
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("active = \"agent-a\""), "{text}");
+    assert!(text.contains("[profiles.agent-a]"), "{text}");
+    assert!(text.contains("workspace = \"w-a\""), "{text}");
+    // A setting that comes only from the environment is not written.
+    let env_only = carbon(
+        &mock.url,
+        &["config", "profiles", "create", "agent-b"],
+        &env,
+    )
+    .await;
+    assert_eq!(env_only.code, 0, "{}", env_only.stderr);
+    let again = carbon(
+        &mock.url,
+        &["config", "profiles", "create", "agent-a"],
+        &env,
+    )
+    .await;
+    assert_eq!(again.code, 1);
+    assert!(again.stderr.contains("already exists"), "{}", again.stderr);
+
+    let list = carbon(&mock.url, &["config", "profiles", "list", "--json"], &env).await;
+    assert_eq!(list.code, 0, "{}", list.stderr);
+    let v: Value = serde_json::from_str(&list.stdout).unwrap();
+    assert_eq!(v["active"], "agent-a");
+    let names: Vec<&str> = v["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["default", "agent-a", "agent-b"]);
+    assert_eq!(v["profiles"][1]["server"], json!(mock.url));
+    assert_eq!(v["profiles"][1]["workspace"], "w-a");
+    assert_eq!(v["profiles"][2]["server"], Value::Null);
+
+    let back = carbon(
+        &mock.url,
+        &["config", "profiles", "activate", "default"],
+        &env,
+    )
+    .await;
+    assert_eq!(back.code, 0, "{}", back.stderr);
+    assert!(!std::fs::read_to_string(&cfg).unwrap().contains("active"));
+
+    let keep = carbon(
+        &mock.url,
+        &["config", "profiles", "delete", "default"],
+        &env,
+    )
+    .await;
+    assert_eq!(keep.code, 1);
+    assert!(
+        keep.stderr.contains(
+            "The default profile cannot be deleted; sign it out with `carbon auth logout`."
+        ),
+        "{}",
+        keep.stderr
+    );
+    let gone = carbon(
+        &mock.url,
+        &["config", "profiles", "delete", "agent-a"],
+        &env,
+    )
+    .await;
+    assert_eq!(gone.code, 0, "{}", gone.stderr);
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(!text.contains("agent-a"), "{text}");
+    assert!(text.contains("[profiles.agent-b]"), "{text}");
+    assert!(mock.requests().is_empty(), "a request was sent");
+}
+
+#[tokio::test]
+async fn auth_list_shows_every_profile_and_never_a_token() {
+    let mock = echo_server().await;
+    let (_tmp, cfg) = config_with(&format!(
+        "active = \"agent-a\"\nworkspace = \"w-default\"\n\n[profiles.agent-a]\nserver = \"{url}\"\nworkspace = \"w-a\"\n",
+        url = mock.url
+    ));
+    let r = carbon(
+        &mock.url,
+        &["auth", "list", "--json"],
+        &[("CARBON_CONFIG", cfg.as_str())],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(!r.stdout.contains(TOKEN) && !r.stderr.contains(TOKEN));
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    let p = v["profiles"].as_array().unwrap();
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0]["name"], "default");
+    assert_eq!(p[0]["active"], false);
+    assert_eq!(p[0]["workspace"], "w-default");
+    assert_eq!(p[1]["name"], "agent-a");
+    assert_eq!(p[1]["active"], true);
+    assert_eq!(p[1]["server"], json!(mock.url));
+    // The tests run with the keychain off.
+    assert_eq!(p[1]["sign_in"], "keychain_off");
+    assert!(mock.requests().is_empty(), "auth list called a server");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_tells_the_child_its_profile() {
+    let mock = echo_server().await;
+    let (_tmp, cfg) = config_with(&format!(
+        "[profiles.agent-a]\nserver = \"{url}\"\nworkspace = \"w-a\"\n",
+        url = mock.url
+    ));
+    let r = carbon(
+        "unused",
+        &[
+            "--profile",
+            "agent-a",
+            "exec",
+            "--",
+            "sh",
+            "-c",
+            "echo \"profile=$CARBON_PROFILE ws=$CARBON_WORKSPACE server=$CARBON_SERVER\"",
+        ],
+        &[("CARBON_CONFIG", cfg.as_str()), ("CARBON_SERVER", "")],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout
+            .contains(&format!("profile=agent-a ws=w-a server={}", mock.url)),
+        "{}",
+        r.stdout
+    );
+    assert!(!r.stdout.contains(TOKEN) && !r.stderr.contains(TOKEN));
 }
 
 // ------------------------------------------------------------ extensions (ADR-0009 D6)
