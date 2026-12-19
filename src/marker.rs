@@ -39,6 +39,23 @@ pub struct Marker {
     pub path_prefix: Option<String>,
     /// Entry path to the SHA-256 of its bytes as read (or as this CLI last wrote it).
     pub entries: BTreeMap<String, String>,
+    /// Entry path to the submodule link (mode 160000) read there, or written
+    /// by this CLI since (ADR-0197 O3). A link has no bytes to hash, so it is
+    /// kept apart from `entries`; a path is in at most one of the two.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub submodules: BTreeMap<String, Submodule>,
+}
+
+/// A submodule link as the marker remembers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submodule {
+    /// The commit the link names, when it is known (the server answers none
+    /// for a link this CLI wrote by reference).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// `tree:<workspace>/<tree>@<cut>`, when the link references a tree.
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 /// What the marker says about an entry.
@@ -48,6 +65,9 @@ pub enum Expected {
     Hash(String),
     /// The entry was absent.
     Absent,
+    /// The entry was a submodule link. The server's view holds no hash for a
+    /// link, so `expected_entries` names it as null, as it names an absence.
+    Link,
     /// The marker cannot say (a partial read that did not cover the path).
     Unknown,
 }
@@ -63,6 +83,9 @@ impl Marker {
         if let Some(h) = self.entries.get(entry) {
             return Expected::Hash(h.clone());
         }
+        if self.submodules.contains_key(entry) {
+            return Expected::Link;
+        }
         if !self.partial {
             return Expected::Absent;
         }
@@ -74,6 +97,7 @@ impl Marker {
 
     /// Record a write this CLI made: `Some(hash)` sets the entry, `None` drops it.
     pub fn record(&mut self, entry: &str, hash: Option<&str>) {
+        self.submodules.remove(entry);
         match hash {
             Some(h) => {
                 self.entries
@@ -85,10 +109,26 @@ impl Marker {
         }
     }
 
+    /// Record a submodule link this CLI wrote at `entry`.
+    pub fn record_submodule(&mut self, entry: &str, commit: Option<&str>, reference: Option<&str>) {
+        self.entries.remove(entry);
+        self.submodules.insert(
+            entry.to_string(),
+            Submodule {
+                commit: commit.map(str::to_ascii_lowercase),
+                reference: reference.map(str::to_owned),
+            },
+        );
+    }
+
     /// Record a move this CLI made.
     pub fn record_move(&mut self, from: &str, to: &str) {
         if let Some(h) = self.entries.remove(from) {
+            self.submodules.remove(to);
             self.entries.insert(to.to_string(), h);
+        } else if let Some(link) = self.submodules.remove(from) {
+            self.entries.remove(to);
+            self.submodules.insert(to.to_string(), link);
         }
     }
 }
@@ -158,6 +198,7 @@ mod tests {
             partial,
             path_prefix: prefix.map(str::to_owned),
             entries: BTreeMap::from([("src/a.rs".to_string(), "aa".repeat(32))]),
+            submodules: BTreeMap::new(),
         }
     }
 
@@ -188,5 +229,35 @@ mod tests {
         assert_eq!(back.expected("src/c.rs"), Expected::Hash("aa".repeat(32)));
         assert_eq!(back.expected("src/a.rs"), Expected::Absent);
         assert!(is_marker_path(".carbon/materialized.json") && !is_marker_path(".carbonrc"));
+    }
+
+    #[test]
+    fn submodule_links_are_remembered_and_follow_writes() {
+        let mut m = marker(false, None);
+        m.record_submodule("vendor/lib", None, Some("tree:ws/repos/lib@v1"));
+        assert_eq!(m.expected("vendor/lib"), Expected::Link);
+        // A file written over the link replaces it, and back.
+        m.record("vendor/lib", Some(&"cc".repeat(32)));
+        assert_eq!(m.expected("vendor/lib"), Expected::Hash("cc".repeat(32)));
+        assert!(m.submodules.is_empty());
+        m.record_submodule("vendor/lib", None, Some("tree:ws/repos/lib@v2"));
+        assert_eq!(m.expected("vendor/lib"), Expected::Link);
+        assert!(!m.entries.contains_key("vendor/lib"));
+        m.record_move("vendor/lib", "third_party/lib");
+        assert_eq!(m.expected("vendor/lib"), Expected::Absent);
+        assert_eq!(
+            m.submodules["third_party/lib"].reference.as_deref(),
+            Some("tree:ws/repos/lib@v2")
+        );
+        m.record("third_party/lib", None);
+        assert_eq!(m.expected("third_party/lib"), Expected::Absent);
+        // A marker written before submodule links were recorded still reads.
+        let old: Marker = serde_json::from_value(serde_json::json!({
+            "format": FORMAT, "workspace": "ws", "tree": "repos/app", "tree_id": null,
+            "lane": null, "revision_id": 1, "snapshot": null, "partial": false,
+            "path_prefix": null, "entries": {}
+        }))
+        .unwrap();
+        assert!(old.submodules.is_empty());
     }
 }

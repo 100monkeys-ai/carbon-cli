@@ -732,6 +732,160 @@ async fn patch_sends_expected_hashes_from_the_materialize_marker() {
     assert!(r.stderr.contains("never uploaded"), "{}", r.stderr);
 }
 
+/// A submodule link (mode 160000) referencing another tree at a cut
+/// (ADR-0197 O3) is one `--submodule <path>=tree:<ws>/<tree>@<cut>`
+/// operation, guarded like every whole-entry write: the materialize marker
+/// records the link it read, so the patch names it in `expected_entries`
+/// (null, which is what the server's view holds for a link), and records the
+/// new reference once the server accepts it.
+#[tokio::test]
+async fn patch_writes_a_submodule_link_guarded_by_the_marker() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .schema(
+            "trees.apply_patch",
+            json!({"type": "object", "properties": {"expected_entries": {"type": "object"}}}),
+        )
+        .start(move |_, _| {
+            handler(move |name, args| {
+                Reply::Json(json!({"tool": name, "arguments": args,
+                    "results": [{"index": 0, "op": "upsert", "sha256": null},
+                                {"index": 1, "op": "upsert", "sha256": null}]}))
+            })
+        })
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let old_ref = "tree:aegis-architecture/repos/aegis-proto@migrate-1-aegis-proto";
+    let new_ref = "tree:aegis-architecture/repos/aegis-proto@v2";
+    let marker = json!({
+        "format": "carbon-materialized/1",
+        "workspace": "ws",
+        "tree": "repos/x",
+        "tree_id": null,
+        "lane": null,
+        "revision_id": 3,
+        "snapshot": null,
+        "partial": false,
+        "path_prefix": null,
+        "entries": {"src/a.rs": "aa".repeat(32)},
+        "submodules": {"vendor/aegis-proto": {
+            "commit": "0123456789abcdef0123456789abcdef01234567", "ref": old_ref}}
+    });
+    std::fs::create_dir_all(tmp.path().join(".carbon")).unwrap();
+    std::fs::write(
+        tmp.path().join(".carbon/materialized.json"),
+        marker.to_string(),
+    )
+    .unwrap();
+    let repoint = format!("vendor/aegis-proto={new_ref}");
+    let added = format!("vendor/other={new_ref}");
+    let tmp_path = tmp.path().to_path_buf();
+    let url = mock.url.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_carbon"))
+            .current_dir(&tmp_path)
+            .args([
+                "-w",
+                "ws",
+                "-t",
+                "repos/x",
+                "patch",
+                "--lane",
+                "l",
+                "--intent",
+                "i",
+                "--submodule",
+                &repoint,
+                "--submodule",
+                &added,
+            ])
+            .env_remove("CARBON_WORKSPACE")
+            .env_remove("CARBON_TREE")
+            .env_remove("CARBON_INSTANCE")
+            .env("CARBON_SERVER", &url)
+            .env("CARBON_TOKEN", TOKEN)
+            .env("CARBON_KEYRING", "off")
+            .env("CARBON_CONFIG", tmp_path.join("no-config.toml"))
+            .env("CARBON_CACHE_DIR", fresh_cache_dir())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&r.stderr);
+    assert!(r.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("not checked for a stale copy"),
+        "the marker covers both paths: {stderr}"
+    );
+    let (tool, sent) = &mock.tool_calls()[0];
+    assert_eq!(tool, "trees.apply_patch");
+    assert_eq!(
+        sent["operations"],
+        json!([
+            {"op": "upsert", "entry_path": "vendor/aegis-proto", "mode": "160000", "ref": new_ref},
+            {"op": "upsert", "entry_path": "vendor/other", "mode": "160000", "ref": new_ref}
+        ])
+    );
+    assert_eq!(
+        sent["expected_entries"],
+        json!({"vendor/aegis-proto": null, "vendor/other": null})
+    );
+    let after: Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join(".carbon/materialized.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        after["submodules"]["vendor/aegis-proto"]["ref"], new_ref,
+        "the marker keeps the reference the patch wrote"
+    );
+    assert_eq!(after["submodules"]["vendor/other"]["ref"], new_ref);
+    assert_eq!(after["entries"]["src/a.rs"], "aa".repeat(32));
+}
+
+/// A `--submodule` whose reference is not `tree:<workspace>/<tree>@<cut>`
+/// is refused before any call.
+#[tokio::test]
+async fn patch_refuses_a_malformed_submodule_reference() {
+    let mock = echo_server().await;
+    for bad in [
+        "vendor/x",
+        "=tree:ws/repos/y@v1",
+        "vendor/x=0123456789abcdef0123456789abcdef01234567",
+        "vendor/x=tree:ws@v1",
+        "vendor/x=tree:ws/repos/y",
+        "vendor/x=tree:ws/repos/y@",
+        "vendor/x=tree:/repos/y@v1",
+    ] {
+        let r = carbon(
+            &mock.url,
+            &[
+                "-w",
+                "ws",
+                "-t",
+                "repos/x",
+                "patch",
+                "--lane",
+                "l",
+                "--intent",
+                "i",
+                "--submodule",
+                bad,
+            ],
+            &[],
+        )
+        .await;
+        assert_ne!(r.code, 0, "{bad} was accepted");
+        assert!(
+            r.stderr
+                .contains("--submodule takes <entry_path>=tree:<workspace>/<tree>@<cut>"),
+            "{bad}: {}",
+            r.stderr
+        );
+    }
+    assert!(mock.tool_calls().is_empty());
+}
+
 /// A server whose trees.apply_patch takes no expected_entries: none is sent.
 #[tokio::test]
 async fn patch_sends_no_expected_hashes_to_an_older_server() {

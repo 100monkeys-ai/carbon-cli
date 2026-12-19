@@ -536,7 +536,8 @@ pub async fn materialize(
 }
 
 /// Write `.carbon/materialized.json` into the staged directory: the tree,
-/// what was read, and every top-level file's SHA-256. A tree that itself
+/// what was read, every top-level file's SHA-256 and every submodule link's
+/// commit and reference. A tree that itself
 /// holds `.carbon/` gets no marker, with a note.
 fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Report) -> Result<()> {
     if report
@@ -558,6 +559,20 @@ fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Repo
                 .map(|h| (e.path.clone(), h.to_ascii_lowercase()))
         })
         .collect();
+    let submodules = report
+        .entries
+        .iter()
+        .filter(|e| e.mode == "160000")
+        .map(|e| {
+            (
+                e.path.clone(),
+                crate::marker::Submodule {
+                    commit: e.commit.as_ref().map(|c| c.to_ascii_lowercase()),
+                    reference: e.reference.clone(),
+                },
+            )
+        })
+        .collect();
     let m = crate::marker::Marker {
         format: crate::marker::FORMAT.into(),
         workspace: session.workspace().to_string(),
@@ -572,6 +587,7 @@ fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Repo
         partial: report.partial,
         path_prefix: req.path_prefix.clone(),
         entries,
+        submodules,
     };
     crate::marker::write(root, &m)?;
     report.marker = Some(

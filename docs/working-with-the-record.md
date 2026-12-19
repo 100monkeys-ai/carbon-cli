@@ -81,6 +81,16 @@ position. Text is sent inline; binary content is first stored with
 `trees.apply_patch`'s own operation objects instead. `--lane` and `--intent`
 are required: every change is a call on a lane.
 
+A submodule link (mode `160000`) references another tree at a cut
+(`tree:<workspace>/<tree>@<cut>`, same instance). `--submodule` writes one, or
+points an existing one at another cut; the server resolves the reference and
+refuses one you cannot read:
+
+```sh
+carbon patch -t repos/app --lane feat/proto --intent "vendor aegis-proto at v2" \
+  --submodule vendor/aegis-proto=tree:aegis-architecture/repos/aegis-proto@v2
+```
+
 ### Uploading a stale copy is refused
 
 `--replace` is anchored and safe whenever you send it. A whole-file `--upsert`,
@@ -102,7 +112,10 @@ carbon patch ... --overwrite                              # no check: replace wh
 ```
 
 After a patch is accepted, the marker records what was written, so editing and
-uploading again from the same copy keeps working. A file with no marker is sent
+uploading again from the same copy keeps working. The marker keeps each
+submodule link's commit and reference apart from the files' hashes; the
+server's view holds no hash for a link, so a link is named as null, like an
+absence, and `--expect <path>=absent` names either. A file with no marker is sent
 unchecked, with a note. A workspace can require the check
 (`require_expected_entries`).
 
@@ -122,7 +135,8 @@ target (written last); a `160000` submodule link is skipped with a note unless
 it verified; on any mismatch nothing is placed and the exit status is `3`. A
 non-empty `<dir>` is refused unless `--replace`. It writes one marker,
 `.carbon/materialized.json` (with a `.carbon/.gitignore` of `*`): the tree, what
-was read, and each file's SHA-256, so that `carbon patch` can refuse an upload
+was read, each file's SHA-256 and each submodule link's commit and reference,
+so that `carbon patch` can refuse an upload
 of a stale copy. Nothing ever diffs or syncs the directory, and
 `carbon seal verify` skips the marker; `--no-marker` leaves it out. `--json`
 prints a receipt (the record's entries, without URLs) you may keep anywhere you

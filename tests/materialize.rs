@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 struct Fixture {
     files: Vec<(&'static str, &'static str, Vec<u8>)>,
     symlinks: Vec<(&'static str, &'static str)>,
-    submodules: Vec<(&'static str, &'static str)>,
+    submodules: Vec<(&'static str, &'static str, Option<&'static str>)>,
     /// Serve these bytes instead of the named ones for a path.
     corrupt: Option<(&'static str, Vec<u8>)>,
     /// Claim this manifest digest instead of the true one.
@@ -32,7 +32,11 @@ impl Fixture {
                 ("src/lib.rs", "100644", b"pub fn x() {}\n".to_vec()),
             ],
             symlinks: vec![("current", "README.md")],
-            submodules: vec![("vendor/lib", "0123456789abcdef0123456789abcdef01234567")],
+            submodules: vec![(
+                "vendor/lib",
+                "0123456789abcdef0123456789abcdef01234567",
+                Some("tree:ws/repos/lib@v1"),
+            )],
             corrupt: None,
             wrong_manifest: false,
         }
@@ -56,8 +60,8 @@ impl Fixture {
                 t.len() as u64,
             ));
         }
-        for (p, c) in &self.submodules {
-            out.push(ManifestEntry::submodule(p, c, None));
+        for (p, c, r) in &self.submodules {
+            out.push(ManifestEntry::submodule(p, c, *r));
         }
         out.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
         out
@@ -209,6 +213,15 @@ async fn writes_a_verified_tree_and_nothing_else() {
     assert_eq!(marker["format"], "carbon-materialized/1");
     assert_eq!(marker["lane"], "cli/initial");
     assert_eq!(marker["entries"].as_object().unwrap().len(), 4);
+    // A submodule link has no bytes to hash; the marker keeps its commit and
+    // reference, so a patch from this copy knows the link was there.
+    assert_eq!(
+        marker["submodules"],
+        json!({"vendor/lib": {
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "ref": "tree:ws/repos/lib@v1"
+        }})
+    );
     assert_eq!(
         std::fs::read_to_string(dir.join(".carbon/.gitignore")).unwrap(),
         "*\n"

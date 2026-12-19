@@ -494,6 +494,7 @@ Options:
 - `--old <old>`: The text --replace finds; it must occur once
 - `--new <new>`: The text --replace writes
 - `--mode <PATH=MODE>`: The mode of an upserted entry: <entry_path>=<100644|100755|120000>
+- `--submodule <PATH=tree:WS/TREE@CUT>`: Write a submodule link (mode 160000) to another tree at a cut: <entry_path>=tree:<workspace>/<tree>@<cut> (repeatable). Guarded like --upsert, by the materialize marker or --expect; the server holds no hash for a link, so --expect PATH=absent names a link and an absence alike
 - `--ops <OPS>`: Operations in trees.apply_patch's own JSON shape, from a file
 - `--dry-run`: Predict each operation; write nothing
 - `--expected-revision <EXPECTED_REVISION>`: Refuse unless the tree's current revision is this one

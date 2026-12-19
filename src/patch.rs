@@ -31,6 +31,11 @@ pub enum PlannedOp {
         old: String,
         new: String,
     },
+    /// A submodule link (mode 160000) to another tree at a cut (ADR-0197 O3).
+    Submodule {
+        path: String,
+        reference: String,
+    },
 }
 
 /// `<entry_path>=@<file>`.
@@ -52,6 +57,23 @@ pub fn parse_move(spec: &str) -> Result<(String, String)> {
         }
         _ => bail!("--move takes <from>=<to>, not `{spec}`"),
     }
+}
+
+/// `<entry_path>=tree:<workspace>/<tree>@<cut>` for `--submodule`: the
+/// reference form the server resolves (ADR-0197 O3). The server checks that
+/// the workspace, tree and cut exist and that the caller can read them; this
+/// only refuses what cannot be a reference at all, before any call.
+pub fn parse_submodule(spec: &str) -> Result<(String, String)> {
+    let refused =
+        || anyhow!("--submodule takes <entry_path>=tree:<workspace>/<tree>@<cut>, not `{spec}`");
+    let (path, reference) = spec.split_once('=').ok_or_else(refused)?;
+    let body = reference.strip_prefix("tree:").ok_or_else(refused)?;
+    let (location, cut) = body.rsplit_once('@').ok_or_else(refused)?;
+    let (workspace, tree) = location.split_once('/').ok_or_else(refused)?;
+    if path.is_empty() || workspace.is_empty() || tree.is_empty() || cut.is_empty() {
+        return Err(refused());
+    }
+    Ok((path.to_string(), reference.to_string()))
 }
 
 /// `<entry_path>=<mode>` for `--mode`.
@@ -96,6 +118,10 @@ pub fn ops_from_matches(m: &ArgMatches) -> Result<Vec<PlannedOp>> {
     for (i, spec) in values_with_indices(m, "move") {
         let (from, to) = parse_move(spec)?;
         ops.push((i, PlannedOp::Move { from, to }));
+    }
+    for (i, spec) in values_with_indices(m, "submodule") {
+        let (path, reference) = parse_submodule(spec)?;
+        ops.push((i, PlannedOp::Submodule { path, reference }));
     }
     let replaces = values_with_indices(m, "replace");
     let olds = values_with_indices(m, "old");
@@ -203,6 +229,9 @@ pub fn op_json(op: &PlannedOp, content: Option<&Content>, blob: Option<&str>) ->
         PlannedOp::Replace { path, old, new } => {
             json!({"op": "patch", "entry_path": path, "old_string": old, "new_string": new})
         }
+        PlannedOp::Submodule { path, reference } => {
+            json!({"op": "upsert", "entry_path": path, "mode": "160000", "ref": reference})
+        }
     }
 }
 
@@ -222,6 +251,15 @@ mod tests {
         assert!(parse_move("a=").is_err());
         assert!(parse_mode("bin/x=100755").is_ok());
         assert!(parse_mode("bin/x=777").is_err());
+        assert_eq!(
+            parse_submodule("vendor/p=tree:aegis-architecture/repos/aegis-proto@v1").unwrap(),
+            (
+                "vendor/p".into(),
+                "tree:aegis-architecture/repos/aegis-proto@v1".into()
+            )
+        );
+        assert!(parse_submodule("vendor/p=tree:ws/repos/p").is_err());
+        assert!(parse_submodule("vendor/p=ws/repos/p@v1").is_err());
     }
 
     #[test]
@@ -258,6 +296,14 @@ mod tests {
         assert_eq!(
             op_json(&rep, None, None),
             json!({"op":"patch","entry_path":"p","old_string":"o","new_string":"n"})
+        );
+        let link = PlannedOp::Submodule {
+            path: "vendor/p".into(),
+            reference: "tree:ws/repos/p@v1".into(),
+        };
+        assert_eq!(
+            op_json(&link, None, None),
+            json!({"op":"upsert","entry_path":"vendor/p","mode":"160000","ref":"tree:ws/repos/p@v1"})
         );
     }
 }

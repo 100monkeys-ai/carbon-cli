@@ -688,8 +688,19 @@ pub struct PatchArgs {
     /// The mode of an upserted entry: <entry_path>=<100644|100755|120000>.
     #[arg(long = "mode", id = "mode", value_name = "PATH=MODE")]
     pub mode: Vec<String>,
+    /// Write a submodule link (mode 160000) to another tree at a cut:
+    /// <entry_path>=tree:<workspace>/<tree>@<cut> (repeatable). Guarded like
+    /// --upsert, by the materialize marker or --expect; the server holds no
+    /// hash for a link, so --expect PATH=absent names a link and an absence
+    /// alike.
+    #[arg(
+        long = "submodule",
+        id = "submodule",
+        value_name = "PATH=tree:WS/TREE@CUT"
+    )]
+    pub submodule: Vec<String>,
     /// Operations in trees.apply_patch's own JSON shape, from a file.
-    #[arg(long, conflicts_with_all = ["upsert", "remove", "move", "replace", "mode"])]
+    #[arg(long, conflicts_with_all = ["upsert", "remove", "move", "replace", "mode", "submodule"])]
     pub ops: Option<PathBuf>,
     /// Predict each operation; write nothing.
     #[arg(long)]
@@ -2486,7 +2497,7 @@ pub async fn prepare_patch(
     } else {
         let planned = patch::ops_from_matches(m)?;
         if planned.is_empty() {
-            bail!("no operation: pass --upsert, --remove, --move, --replace or --ops");
+            bail!("no operation: pass --upsert, --remove, --move, --replace, --submodule or --ops");
         }
         let mut out = Vec::with_capacity(planned.len());
         for op in &planned {
@@ -2548,7 +2559,7 @@ pub async fn prepare_patch(
                 Some(marker::Expected::Hash(h)) => {
                     expected.entry(p.to_string()).or_insert(Some(h));
                 }
-                Some(marker::Expected::Absent) => {
+                Some(marker::Expected::Absent | marker::Expected::Link) => {
                     expected.entry(p.to_string()).or_insert(None);
                 }
                 _ => unchecked.push(p.to_string()),
@@ -2634,7 +2645,13 @@ fn record_patch(p: &mut PreparedPatch, reply: &Value) -> Result<()> {
             .find(|r| r.get("index").and_then(Value::as_u64) == Some(i as u64))
             .and_then(|r| r.get("sha256"))
             .and_then(Value::as_str);
+        let link = op.get("mode").and_then(Value::as_str) == Some("160000");
         match op.get("op").and_then(Value::as_str) {
+            Some("upsert") if link => mk.record_submodule(
+                entry,
+                op.get("commit").and_then(Value::as_str),
+                op.get("ref").and_then(Value::as_str),
+            ),
             Some("upsert" | "patch") => match sha {
                 Some(h) => mk.record(entry, Some(h)),
                 None => continue,
