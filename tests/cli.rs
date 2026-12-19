@@ -2846,3 +2846,194 @@ async fn lane_land_override_waives_rows_with_a_reason() {
     assert!(bare.stderr.contains("--override-reason"), "{}", bare.stderr);
     assert_eq!(mock.tool_calls().len(), before);
 }
+
+// ------------------------------------------------ grant requests (Carbon Forge ADR-0230 D4)
+
+/// A server that offers the proposal tools: `proposals.create` answers
+/// PROP-7, and `proposals.get` answers `status`, with the grant made once
+/// accepted.
+async fn proposal_server(status: &'static str) -> Mock {
+    let mut tools = CARBON_TOOLS.to_vec();
+    tools.extend(["proposals.create", "proposals.get"]);
+    Mock::builder()
+        .tools(&tools)
+        .start(move |_, _| {
+            handler(move |name, args| match name {
+                "proposals.create" => Reply::Json(json!({
+                    "proposal": {"key": "PROP-7", "kind": "seat_grant.create", "status": "waiting"},
+                    "replayed": false
+                })),
+                "proposals.get" => Reply::Json(json!({"proposal": {
+                    "key": args["proposal"],
+                    "kind": "seat_grant.create",
+                    "status": status,
+                    "result": if status == "accepted" { json!({"grant": GRANT, "seat": "zaru-fleet"}) } else { Value::Null }
+                }})),
+                _ => Reply::Json(json!({"tool": name, "arguments": args})),
+            })
+        })
+        .await
+}
+
+#[tokio::test]
+async fn grant_request_proposes_waits_and_makes_the_grant_backed_profile() {
+    let mock = proposal_server("accepted").await;
+    let (tmp, cfg) = config_with("");
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "council",
+            "--json",
+            "grant",
+            "request",
+            "--seat",
+            "zaru-fleet",
+            "--profile",
+            "fleet",
+            "--source",
+            "Jeshua, 2026-12-19",
+        ],
+        &[("CARBON_CONFIG", cfg.as_str())],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    assert_eq!(calls[0].0, "proposals.create");
+    assert_eq!(
+        calls[0].1,
+        json!({
+            "workspace": "council",
+            "kind": "seat_grant.create",
+            "target": "zaru-fleet",
+            "act": {"tools": {"preset": "record_writer"}, "role_cap": "inherit"},
+            "source": "Jeshua, 2026-12-19"
+        })
+    );
+    assert_eq!(calls[1].0, "proposals.get");
+    assert_eq!(
+        calls[1].1,
+        json!({"workspace": "council", "proposal": "PROP-7"})
+    );
+    let out: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(
+        out,
+        json!({"proposal": "PROP-7", "grant": GRANT, "created": "fleet", "via": "default"})
+    );
+    let text = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+    assert!(text.contains("[profiles.fleet]"), "{text}");
+    assert!(text.contains(&format!("grant = \"{GRANT}\"")), "{text}");
+    assert!(text.contains("workspace = \"council\""), "{text}");
+    // No secret is printed or written: the profile holds the grant's id only.
+    for out in [&r.stdout, &r.stderr, &text] {
+        assert!(!out.contains(TOKEN), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn grant_request_names_the_profile_after_the_seat_and_resumes_a_proposal() {
+    let mock = proposal_server("accepted").await;
+    let (tmp, cfg) = config_with("");
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "council",
+            "grant",
+            "request",
+            "--seat",
+            "zaru-fleet",
+            "--proposal",
+            "PROP-3",
+        ],
+        &[("CARBON_CONFIG", cfg.as_str())],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "proposals.get");
+    assert_eq!(calls[0].1["proposal"], "PROP-3");
+    let text = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+    assert!(text.contains("[profiles.zaru-fleet]"), "{text}");
+    assert!(r.stdout.contains("PROP-3 was accepted"), "{}", r.stdout);
+}
+
+#[tokio::test]
+async fn grant_request_makes_no_profile_when_rejected_or_still_waiting() {
+    let rejected = proposal_server("rejected").await;
+    let (tmp, cfg) = config_with("");
+    let r = carbon(
+        &rejected.url,
+        &["-w", "council", "grant", "request", "--seat", "zaru-fleet"],
+        &[("CARBON_CONFIG", cfg.as_str())],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+    assert!(
+        r.stderr
+            .contains("PROP-7 was rejected, so no profile was made"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        !tmp.path().join("config.toml").exists()
+            || !std::fs::read_to_string(tmp.path().join("config.toml"))
+                .unwrap()
+                .contains("zaru-fleet")
+    );
+
+    let waiting = proposal_server("waiting").await;
+    let (_tmp2, cfg2) = config_with("");
+    let r = carbon(
+        &waiting.url,
+        &[
+            "-w",
+            "council",
+            "grant",
+            "request",
+            "--seat",
+            "zaru-fleet",
+            "--wait",
+            "0",
+        ],
+        &[("CARBON_CONFIG", cfg2.as_str())],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+    assert!(
+        r.stderr.contains(
+            "PROP-7 still waits for its decision; run `carbon grant request --seat zaru-fleet --profile zaru-fleet --proposal PROP-7` to keep waiting."
+        ),
+        "{}",
+        r.stderr
+    );
+}
+
+#[tokio::test]
+async fn grant_request_refuses_a_profile_that_exists_before_proposing() {
+    let mock = proposal_server("accepted").await;
+    let (_tmp, cfg) = config_with("[profiles.fleet]\n");
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "council",
+            "grant",
+            "request",
+            "--seat",
+            "zaru-fleet",
+            "--profile",
+            "fleet",
+        ],
+        &[("CARBON_CONFIG", cfg.as_str())],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+    assert!(
+        r.stderr.contains("the profile `fleet` already exists"),
+        "{}",
+        r.stderr
+    );
+    assert!(mock.tool_calls().is_empty());
+}

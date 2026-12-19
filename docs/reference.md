@@ -1023,6 +1023,35 @@ Options:
 - `--cut-from-tag`: Take a cut named after the newest tag at the end, when it names the tip
 - `--no-wait`: Print the import's id and return without waiting for it
 
+## `carbon grant`
+
+Carbon Forge seat grants: ask for one from the command line, without opening Settings › Agent grants. Seat grants and proposals are Carbon Forge's own tools, not part of the Carbon MCP API; a server without them refuses the call
+
+```text
+carbon grant [OPTIONS] <COMMAND>
+```
+
+### `carbon grant request`
+
+Ask for a seat grant (Carbon Forge ADR-0230 D4; carbon-scm DEC-11): propose `seat_grant.create` for the seat with the credential of the --via profile, wait for its owner to accept it under Waiting for you, then make the grant-backed profile named by --profile (the seat's label when not given). The new profile holds no credential and nothing secret is printed: it exchanges the via profile's credential under the grant on use. A rejected or withdrawn proposal makes no profile; one still waiting when --wait runs out is resumed with --proposal
+
+```text
+carbon grant request [OPTIONS] --seat <LABEL>
+```
+
+Options:
+
+- `--seat <LABEL>` (required): The seat to be granted, by label, key or id
+- `--via <NAME>`: The signed-in profile that proposes, and whose credential the new profile exchanges with; `default` when not given
+- `--tools <PRESET>` (default `record_writer`): The tool preset the grant's tokens get; the person may change it before accepting
+- `--reach <UUID>`: The workspaces the grant reaches, by UUID; repeat for more. Without it the grant follows the seat's scope: every workspace of the instance for an instance-scoped seat, the seat's own otherwise
+- `--read-only`: Ask for a read-only grant
+- `--days <DAYS>`: Days until the grant expires (1 to 30; the server's default is 7)
+- `--source <TEXT>`: Where the request comes from, as the person who decides reads it
+- `--proposal <KEY>`: Wait on a proposal already made (its key, PROP-n) instead of making one
+- `--wait <SECONDS>` (default `900`): Seconds to wait for the decision before giving up (the proposal keeps waiting; resume with --proposal)
+- `--interval <SECONDS>` (default `5`): Seconds between reads of the proposal
+
 ## `carbon call`
 
 Call any tool the server offers: `carbon call <tool> '<json arguments>'`

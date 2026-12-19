@@ -177,6 +177,14 @@ pub enum Command {
         #[command(subcommand)]
         cmd: ImportCmd,
     },
+    /// Carbon Forge seat grants: ask for one from the command line, without
+    /// opening Settings › Agent grants. Seat grants and proposals are Carbon
+    /// Forge's own tools, not part of the Carbon MCP API; a server without
+    /// them refuses the call.
+    Grant {
+        #[command(subcommand)]
+        cmd: GrantCmd,
+    },
     /// Call any tool the server offers: `carbon call <tool> '<json arguments>'`.
     Call(CallArgs),
     /// Run a command with this server's token, server and workspace in its
@@ -290,6 +298,59 @@ pub struct TreeArchiveArgs {
     /// Why, kept with the audit record.
     #[arg(long)]
     pub note: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GrantCmd {
+    /// Ask for a seat grant (Carbon Forge ADR-0230 D4; carbon-scm DEC-11):
+    /// propose `seat_grant.create` for the seat with the credential of the
+    /// --via profile, wait for its owner to accept it under Waiting for you,
+    /// then make the grant-backed profile named by --profile (the seat's
+    /// label when not given). The new profile holds no credential and
+    /// nothing secret is printed: it exchanges the via profile's credential
+    /// under the grant on use. A rejected or withdrawn proposal makes no
+    /// profile; one still waiting when --wait runs out is resumed with
+    /// --proposal.
+    Request(GrantRequestArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct GrantRequestArgs {
+    /// The seat to be granted, by label, key or id.
+    #[arg(long, value_name = "LABEL")]
+    pub seat: String,
+    /// The signed-in profile that proposes, and whose credential the new
+    /// profile exchanges with; `default` when not given.
+    #[arg(long, value_name = "NAME", value_parser = parse_profile)]
+    pub via: Option<String>,
+    /// The tool preset the grant's tokens get; the person may change it
+    /// before accepting.
+    #[arg(long, value_name = "PRESET", default_value = "record_writer")]
+    pub tools: String,
+    /// The workspaces the grant reaches, by UUID; repeat for more. Without
+    /// it the grant follows the seat's scope: every workspace of the
+    /// instance for an instance-scoped seat, the seat's own otherwise.
+    #[arg(long = "reach", value_name = "UUID")]
+    pub reach: Vec<String>,
+    /// Ask for a read-only grant.
+    #[arg(long)]
+    pub read_only: bool,
+    /// Days until the grant expires (1 to 30; the server's default is 7).
+    #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=30))]
+    pub days: Option<u32>,
+    /// Where the request comes from, as the person who decides reads it.
+    #[arg(long, value_name = "TEXT")]
+    pub source: Option<String>,
+    /// Wait on a proposal already made (its key, PROP-n) instead of making one.
+    #[arg(long, value_name = "KEY")]
+    pub proposal: Option<String>,
+    /// Seconds to wait for the decision before giving up (the proposal
+    /// keeps waiting; resume with --proposal).
+    #[arg(long, value_name = "SECONDS", default_value_t = 900)]
+    pub wait: u64,
+    /// Seconds between reads of the proposal.
+    #[arg(long, value_name = "SECONDS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
+    pub interval: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1329,7 +1390,28 @@ fn report_error(e: &anyhow::Error, as_json: bool) {
 pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
     let config_path = config::default_path();
     let config = config::load(config_path.as_deref())?;
-    let profile = config.chosen(cli.profile.as_deref());
+    // `grant request` acts with its --via profile's credential; its
+    // --profile names the profile it makes, which does not exist yet.
+    let profile = match &cli.command {
+        Command::Grant {
+            cmd: GrantCmd::Request(a),
+        } => a
+            .via
+            .clone()
+            .unwrap_or_else(|| auth::DEFAULT_PROFILE.to_string()),
+        _ => config.chosen(cli.profile.as_deref()),
+    };
+    let grant_profile = match &cli.command {
+        Command::Grant {
+            cmd: GrantCmd::Request(a),
+        } => Some(
+            cli.profile
+                .clone()
+                .filter(|_| matches.value_source("profile") == Some(ValueSource::CommandLine))
+                .unwrap_or_else(|| a.seat.clone()),
+        ),
+        _ => None,
+    };
     // A profile never made is refused before any request (ADR-0011 D4), but
     // for the commands that make one or need none.
     let needs_none = matches!(
@@ -1436,6 +1518,12 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         },
         Command::Import { cmd } => match cmd {
             ImportCmd::Git(a) => import_git_cmd(&ctx, a).await,
+        },
+        Command::Grant { cmd } => match cmd {
+            GrantCmd::Request(a) => {
+                let name = grant_profile.expect("a grant request names its profile");
+                grant_request_cmd(&ctx, a, name).await
+            }
         },
         Command::Call(a) => call_cmd(&ctx, a).await,
         Command::Exec(a) => exec_cmd(&ctx, a).await,
@@ -2963,6 +3051,112 @@ fn carbon_scope_env(ctx: &Ctx, cmd: &mut std::process::Command) {
 }
 
 // ------------------------------------------------------------ seat grants
+
+/// `carbon grant request` (Carbon Forge ADR-0230 D4): propose a seat grant
+/// with the via profile's credential, wait for the person to decide it, and
+/// on acceptance make the grant-backed profile. Nothing it prints is secret:
+/// the proposal, the grant's id and the profile's name.
+async fn grant_request_cmd(ctx: &Ctx, a: GrantRequestArgs, name: String) -> Result<ExitCode> {
+    if ctx.settings.grant.is_some() {
+        bail!(
+            "The profile `{}` is itself backed by a grant; ask for a grant with a profile that signs in on its own (--via).",
+            ctx.profile
+        );
+    }
+    auth::check_profile(&name).map_err(|e| {
+        anyhow!("{e}; the seat's label is not a profile name, so name the new profile with --profile <name>")
+    })?;
+    let path = ctx.config_path()?;
+    if ctx.config.exists(&name) {
+        bail!("the profile `{name}` already exists; name another with --profile <name>");
+    }
+    let s = ctx.session().await?;
+    let key = match a.proposal.clone() {
+        Some(k) => k,
+        None => {
+            let mut act = json!({
+                "tools": {"preset": a.tools},
+                "role_cap": if a.read_only { "viewer" } else { "inherit" },
+            });
+            if !a.reach.is_empty() {
+                act["workspace_ids"] = json!(a.reach);
+            }
+            if let Some(d) = a.days {
+                act["days"] = json!(d);
+            }
+            let source = a.source.clone().unwrap_or_else(|| {
+                format!(
+                    "carbon grant request, for the profile `{name}` exchanging with `{}`",
+                    ctx.profile
+                )
+            });
+            let v = s
+                .call(
+                    "proposals.create",
+                    json!({"kind": "seat_grant.create", "target": a.seat, "act": act, "source": source}),
+                )
+                .await?;
+            v["proposal"]["key"]
+                .as_str()
+                .ok_or_else(|| anyhow!("proposals.create answered no proposal key"))?
+                .to_string()
+        }
+    };
+    let resume = format!(
+        "carbon grant request --seat {} --profile {name} --proposal {key}",
+        a.seat
+    );
+    if !ctx.json {
+        eprintln!("Proposed {key}; waiting for its acceptance under Waiting for you.");
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(a.wait);
+    let proposal = loop {
+        let v = s.call("proposals.get", json!({"proposal": key})).await?;
+        let p = v["proposal"].clone();
+        if p["status"].as_str() != Some("waiting") {
+            break p;
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!("{key} still waits for its decision; run `{resume}` to keep waiting.");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(a.interval)).await;
+    };
+    let status = proposal["status"].as_str().unwrap_or("");
+    if status != "accepted" {
+        bail!(
+            "{key} was {status}, so no profile was made; `carbon call proposals.history` shows why."
+        );
+    }
+    let grant = proposal["result"]["grant"]
+        .as_str()
+        .filter(|g| config::is_grant_id(g))
+        .ok_or_else(|| anyhow!("{key} was accepted, but its result names no seat grant"))?
+        .to_string();
+    let mut c = ctx.config.clone();
+    c.create(
+        &name,
+        Settings {
+            server: Some(ctx.server()),
+            workspace: Some(s.workspace().to_string()),
+            instance: ctx.instance(),
+            grant: Some(grant.clone()),
+            via: Some(ctx.profile.clone()).filter(|v| v != auth::DEFAULT_PROFILE),
+        },
+    )?;
+    config::save(&path, &c)?;
+    emit(
+        ctx.json,
+        &json!({"proposal": key, "grant": grant, "created": name, "via": ctx.profile}),
+        |_| {
+            format!(
+                "{key} was accepted: seat grant {grant}. Created the profile {name}, backed by it and exchanging with the credential of `{}`, in {}.",
+                ctx.profile,
+                path.display()
+            )
+        },
+    );
+    ok()
+}
 
 /// Exchange the person's credential for a token under the profile's seat
 /// grant (`tokens.exchange`; Carbon Forge ADR-0227 D2, D5). The credential is

@@ -104,6 +104,31 @@ config set grant <grant-uuid>`. `carbon exec` under a grant-backed profile
 hands the child the exchanged token as `CARBON_TOKEN` and no `CARBON_PROFILE`,
 so a `carbon` run there acts with that token as it is.
 
+#### Asking for a grant from the command line
+
+`carbon grant request` asks for the grant instead of you making it in
+Settings › Agent grants (Carbon Forge ADR-0230 D4). It proposes
+`seat_grant.create` for the seat with the credential of the `--via` profile
+(`default` when not given), whether or not that credential holds a seat. The
+proposal waits under Waiting for you for the person the credential belongs
+to, and counts against their five waiting proposals. Once they accept it,
+`carbon` makes the grant-backed profile named by `--profile` (the seat's
+label when not given), exchanging with the via profile's credential:
+
+```sh
+carbon -w council grant request --seat zaru-fleet --profile fleet
+```
+
+Nothing secret is printed: the proposal's key, the grant's id and the
+profile's name. `--tools`, `--read-only`, `--days` and `--reach` set the
+terms asked for, which the person may change before accepting. Without
+`--reach` the grant follows the seat's scope: every workspace of the
+instance you can reach for an instance-scoped seat, the seat's own workspace
+otherwise. A rejected or withdrawn proposal makes no profile. If the
+proposal is still waiting when `--wait` (900 seconds) runs out, it keeps
+waiting, and `--proposal PROP-n` resumes. Seat grants and proposals are
+Carbon Forge's own tools, not part of the Carbon MCP API.
+
 ### What each command needs
 
 A credential reaches a tool only when the workspace role and the token's tool
