@@ -129,6 +129,66 @@ proposal is still waiting when `--wait` (900 seconds) runs out, it keeps
 waiting, and `--proposal PROP-n` resumes. Seat grants and proposals are
 Carbon Forge's own tools, not part of the Carbon MCP API.
 
+### Spawning a child
+
+A grant whose holder allows spawning (Settings › Agent grants: "Spawn
+children", with the most live at once) lets a session under it start
+**children**: each one a child seat under the session's seat and a child token
+narrowed from the session's (Carbon Forge ADR-0234). `carbon spawn` runs a
+harness command as a child:
+
+```sh
+carbon --profile coord spawn --seat worker-a -- claude
+carbon --profile coord spawn --seat worker-b --tools lanes.get,lanes.create,trees.apply_patch \
+  --reach <workspace-uuid>:apps/web:fix/login -- codex
+```
+
+Under a grant-backed profile, it mints the child (`tokens.spawn`), makes a
+directory of the child's own (mode 0700), and writes there a CLI config whose
+one profile is the child's and an MCP client config (`.mcp.json`). It runs the
+command with `CARBON_PROFILE`, `CARBON_CONFIG`, `CARBON_MCP_CONFIG`,
+`CARBON_SEAT`, `CARBON_SERVER` and `CARBON_WORKSPACE` in its environment, and
+no `CARBON_TOKEN`. When the command exits, it ends the child
+(`tokens.end_spawn`: its seat retired, its token revoked) and removes the
+directory. Its exit code is the command's.
+
+While the command runs, `carbon spawn` is the child's **token broker**. It
+holds the child's token, answers it on a Unix socket in the child's directory
+(`broker.sock`, mode 0600), and renews it through `tokens.spawn` with `renew`
+before it expires, in the later half of its life and at least five minutes
+before its end. A renewed token keeps the child's seat, session, history and
+claims; the old one is revoked. When the session's own token nears its end,
+`carbon` exchanges it again first. That is a handover to a new session of the
+same seat, which the child carries over to, so a child is not held to any one
+token's life. `carbon` also renews both seats' leases every five minutes.
+
+The child's token is in no environment variable and no file:
+
+- The child's CLI profile is **broker-backed**. It names the socket, and every
+  `carbon` call under it asks the socket for the current token. `carbon exec`
+  and `auth login` are refused under it.
+- The child's `.mcp.json` names one stdio MCP server, `carbon --profile <child>
+  mcp proxy`. It forwards each message to the Carbon MCP endpoint with the
+  broker's current token, so no harness holds the secret.
+- When the broker exits, the socket goes, and every call the child makes fails
+  closed, naming the broker. No other credential is ever tried.
+
+This is how "the MCP config holds only the child's own token" is met: the
+config reaches the child's own token through its broker, and no other
+credential, yours or the session's, is written or passed anywhere the child
+reads. `carbon spawn` never prints a secret, `--debug` included.
+
+`--reach` narrows the child to a workspace, and optionally to one tree path and
+one lane in it (`<uuid>:<tree_path>:<lane>`). `--tools`, `--role-cap viewer`
+and `--lifetime` narrow it further. A child never holds `tokens.spawn`,
+`tokens.exchange` or `tokens.mint_execution`. A spawn past the grant's cap is
+refused before anything runs, naming the cap and the live children.
+
+A child spawned this way is **not isolated**. It runs as you, where your other
+credentials can be read, and the broker's socket is guarded only by your own
+file permissions, so its narrowing is not a security boundary. `carbon spawn`
+needs a Unix socket: Linux or macOS.
+
 ### What each command needs
 
 A credential reaches a tool only when the workspace role and the token's tool
@@ -143,7 +203,7 @@ preset both allow it. The Carbon MCP API names the role each tool needs
 | `lane land` | `lanes.land` | editor | `scm_agent` or `scm_release` |
 | `cut`, `cut prepare`, `archive render` | `snapshots.cut`, `snapshots.prepare`, `archives.render` | editor | `scm_agent` or `scm_release` |
 | `archive push`, `archive publish` | `archives.push` | admin | `scm_release` |
-| `api catalog`, `api diff` | `tools/list` with every SCM tool | any | `full` (no SCM preset holds all 71) |
+| `api catalog`, `api diff` | `tools/list` with every SCM tool | any | `full` (no SCM preset holds all 73) |
 
 So an agent that writes lanes signs in with the editor role and `scm_agent`,
 and a separate `release` profile with the admin role and `scm_release` cuts

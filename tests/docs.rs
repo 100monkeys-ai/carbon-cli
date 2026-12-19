@@ -34,7 +34,7 @@ fn the_catalog_is_canonical_and_this_carbons() {
 }
 
 #[test]
-fn the_catalog_is_exactly_the_71_scm_tools() {
+fn the_catalog_is_exactly_the_73_scm_tools() {
     // ADR-0009 D1, D4: the Carbon MCP API is the SCM tools of specification
     // chapter 8.2, with no resource and no prompt.
     let v: serde_json::Value =
@@ -62,20 +62,33 @@ fn the_catalog_is_exactly_the_71_scm_tools() {
     );
 }
 
-/// Carbon MCP API 2.0.0 (zaru ITEM-846): the catalog this carbon carries is
-/// the one nuclear-notes trunk 7741 serves, pinned by its hash, in which
+/// Carbon MCP API 2.1.0 (Carbon Forge ADR-0234 D1, D2): the catalog this
+/// carbon carries is the one nuclear-notes serves with child seats, pinned by
+/// its hash: `tokens.spawn` and `tokens.end_spawn` added to 2.0.0, in which
 /// `lanes.resolve` requires `computed_against`, the trunk revision a
 /// resolution was computed from.
 #[test]
-fn the_catalog_is_api_2_0_0_whose_resolve_requires_computed_against() {
+fn the_catalog_is_api_2_1_0_with_spawn_whose_resolve_requires_computed_against() {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root().join("api/catalog.json")).unwrap())
             .unwrap();
-    assert_eq!(v["api_version"], "2.0.0");
+    assert_eq!(v["api_version"], "2.1.0");
     assert_eq!(
         v["catalog_sha256"],
-        "5cefd82af6924753ff86ea0ac239ce3a10e0fdd543802c2210f7bffa7f1736ee"
+        "eed389f42ae18699bd2b10aa7b08951d646b0af573646cf53383888c5ce5d98c"
     );
+    let spawn = v["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "tokens.spawn")
+        .unwrap();
+    for arg in ["label", "renew", "workspaces", "tools", "lifetime_seconds"] {
+        assert!(
+            spawn["inputSchema"]["properties"].get(arg).is_some(),
+            "tokens.spawn takes {arg}"
+        );
+    }
     let resolve = v["tools"]
         .as_array()
         .unwrap()

@@ -34,6 +34,12 @@ pub struct Settings {
     /// `default` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// A broker-backed profile's token broker: the Unix socket of the
+    /// `carbon spawn` that started this child (Carbon Forge ADR-0234 D4.1).
+    /// Each call asks it for the child's current token; the profile holds
+    /// no credential of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<String>,
 }
 
 impl Settings {
@@ -206,6 +212,11 @@ impl Config {
         for (name, s) in &self.profiles {
             if let Some(g) = s.grant.as_deref().filter(|g| !is_grant_id(g)) {
                 bail!("`grant = \"{g}\"` in `[profiles.{name}]` is not a seat grant's UUID");
+            }
+            if s.broker.is_some() && s.grant.is_some() {
+                bail!(
+                    "`broker` and `grant` in `[profiles.{name}]`: a spawned child's profile is backed by its broker alone"
+                );
             }
             let Some(v) = s.via.as_deref() else { continue };
             if s.grant.is_none() {

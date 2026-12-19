@@ -113,7 +113,7 @@ pub enum Command {
     Tools,
     /// The Carbon MCP API catalog as canonical JSON: capture it, check a file
     /// offline, or compare a file with the server (ADR-0004 D6). The API is
-    /// the 71 SCM tools a server marks in tools/list (ADR-0009).
+    /// the 73 SCM tools a server marks in tools/list (ADR-0009).
     Api {
         #[command(subcommand)]
         cmd: ApiCmd,
@@ -192,6 +192,23 @@ pub enum Command {
     /// CARBON_WORKSPACE, CARBON_INSTANCE, CARBON_TREE). The token reaches only the child; carbon
     /// never prints it. `carbon <name>` runs the extension `carbon-<name>` the same way.
     Exec(ExecArgs),
+    /// Spawn a child of this session and run a harness as it (Carbon Forge
+    /// ADR-0234 D4.1): under a profile backed by a seat grant that allows
+    /// spawning, mint a child seat and a narrowed child token
+    /// (`tokens.spawn`), write the child's CLI profile and MCP client config
+    /// into a private directory of its own, run the command with them, and
+    /// end the child (`tokens.end_spawn`) and remove the directory when it
+    /// exits. While the command runs, carbon is the child's token broker: it
+    /// renews the child's token before it expires and answers it on a Unix
+    /// socket in that directory, so the token is in no environment and no
+    /// file, and carbon never prints it. Not isolated: the child runs as this
+    /// user, where this user's credentials can be read.
+    Spawn(SpawnArgs),
+    /// MCP for a spawned child's harness.
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
     /// Print this command-line reference as Markdown (docs/reference.md).
     #[command(hide = true)]
     Reference,
@@ -420,7 +437,7 @@ pub enum ApiCmd {
         out: Option<PathBuf>,
     },
     /// Check a catalog file offline: its format, its canonical form, its
-    /// catalog_sha256, that it holds exactly the 71 SCM tools, and that its
+    /// catalog_sha256, that it holds exactly the 73 SCM tools, and that its
     /// api_version is this carbon's. Exit 3 when any check fails.
     Verify {
         /// The catalog file.
@@ -437,6 +454,57 @@ pub enum ApiCmd {
 #[derive(Debug, Args)]
 pub struct ExecArgs {
     /// The command and its arguments, after `--`.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        required = true,
+        value_name = "COMMAND"
+    )]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpCmd {
+    /// An MCP server on stdio that forwards to this server's Carbon MCP
+    /// endpoint with the token a spawned child's broker holds, asked for on
+    /// each request, so the harness never holds the secret (Carbon Forge
+    /// ADR-0234 D6). Runs under a child's profile; the `.mcp.json` that
+    /// `carbon spawn` writes runs it.
+    Proxy,
+}
+
+#[derive(Debug, Args)]
+pub struct SpawnArgs {
+    /// The child seat's label, unique among the workspace's live seats; also
+    /// the name of the child's CLI profile (1 to 32 lowercase letters, digits
+    /// and dashes).
+    #[arg(long, value_name = "LABEL", value_parser = parse_profile)]
+    pub seat: String,
+    /// A workspace the child reaches (UUID), optionally held to one tree path
+    /// and one lane there: `<uuid>` or `<uuid>:<tree_path>:<lane>`. Repeat
+    /// for each; default: every workspace this session's token reaches.
+    #[arg(long = "reach", value_name = "UUID[:TREE_PATH:LANE]")]
+    pub reach: Vec<String>,
+    /// The child's tools, comma-separated or repeated; each one this
+    /// session's token holds. Default: this token's, but none that mints,
+    /// exchanges or spawns.
+    #[arg(long, value_name = "TOOL", value_delimiter = ',')]
+    pub tools: Vec<String>,
+    /// The child's role cap: `viewer`, or this token's own (the default).
+    #[arg(long, value_name = "inherit|viewer")]
+    pub role_cap: Option<String>,
+    /// Seconds the child's token lives; default and most: this session's
+    /// token's remaining life.
+    #[arg(long, value_name = "SECONDS")]
+    pub lifetime: Option<u64>,
+    /// The harness the child runs, recorded on its session (default: the
+    /// command's file name).
+    #[arg(long, value_name = "NAME")]
+    pub harness: Option<String>,
+    /// The model the child runs, recorded on its session.
+    #[arg(long, value_name = "NAME")]
+    pub model: Option<String>,
+    /// The harness command and its arguments, after `--`.
     #[arg(
         trailing_var_arg = true,
         allow_hyphen_values = true,
@@ -1228,6 +1296,20 @@ impl Ctx {
         if let Some(grant) = self.settings.grant.as_deref() {
             return Ok(self.grant_client(&server, grant).await?.0);
         }
+        // A spawned child's profile: the token its broker holds now, and
+        // never any other credential (Carbon Forge ADR-0234 D4.1).
+        if let Some(socket) = self.settings.broker.as_deref() {
+            let token = crate::broker::fetch(std::path::Path::new(socket)).await?;
+            if self.debug {
+                eprintln!("# server {server}; token from the child's broker at {socket}");
+            }
+            return Ok(McpClient::new(ClientOptions {
+                endpoint: server,
+                token: Some(token),
+                debug: self.debug,
+                ignore_version: self.ignore_version,
+            })?);
+        }
         let resolved = auth::resolve(&server, self.profile(), self.token_stdin).await?;
         if self.debug {
             eprintln!("# server {server}; token from {}", resolved.source);
@@ -1527,6 +1609,10 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         },
         Command::Call(a) => call_cmd(&ctx, a).await,
         Command::Exec(a) => exec_cmd(&ctx, a).await,
+        Command::Spawn(a) => spawn_cmd(&ctx, a).await,
+        Command::Mcp { cmd } => match cmd {
+            McpCmd::Proxy => mcp_proxy_cmd(&ctx).await,
+        },
         Command::External(args) => extension_cmd(&ctx, args).await,
     }
 }
@@ -1562,6 +1648,12 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             note,
             no_verify,
         } => {
+            if ctx.settings.broker.is_some() {
+                bail!(
+                    "The profile `{}` is a spawned child's, which acts with the token its broker holds; it never signs in.",
+                    ctx.profile
+                );
+            }
             if ctx.settings.grant.is_some() {
                 bail!(
                     "The profile `{}` signs in through its grant; sign in to its via profile with `carbon --profile {} auth login`.",
@@ -1965,6 +2057,7 @@ async fn profiles_cmd(ctx: &Ctx, cmd: ProfilesCmd, path: &std::path::Path) -> Re
                 instance: given(ctx.instance_from_cli, &ctx.instance),
                 via: via.filter(|v| v != auth::DEFAULT_PROFILE),
                 grant,
+                broker: None,
             };
             let backed = s.grant.clone();
             c.create(&name, s)?;
@@ -3001,6 +3094,12 @@ async fn child_with_carbon_env(
     program: &std::ffi::OsStr,
 ) -> Result<std::process::Command> {
     let server = ctx.server();
+    if ctx.settings.broker.is_some() {
+        bail!(
+            "The profile `{}` is a spawned child's: its token stays with its broker and is never handed to a command's environment. Run the command directly; `carbon` there acts as the child.",
+            ctx.profile
+        );
+    }
     if let Some(grant) = ctx.settings.grant.as_deref() {
         let (_, token) = ctx.grant_client(&server, grant).await?;
         let mut cmd = std::process::Command::new(program);
@@ -3141,6 +3240,7 @@ async fn grant_request_cmd(ctx: &Ctx, a: GrantRequestArgs, name: String) -> Resu
             instance: ctx.instance(),
             grant: Some(grant.clone()),
             via: Some(ctx.profile.clone()).filter(|v| v != auth::DEFAULT_PROFILE),
+            broker: None,
         },
     )?;
     config::save(&path, &c)?;
@@ -3274,6 +3374,418 @@ async fn exec_cmd(ctx: &Ctx, a: ExecArgs) -> Result<ExitCode> {
     let mut cmd = child_with_carbon_env(ctx, program.as_ref()).await?;
     cmd.args(args);
     run_child(cmd, program)
+}
+
+// ------------------------------------------------------------ child seats
+
+/// How often a spawn renews the parent's and the child's seat leases while
+/// the child runs: well inside the server's 30-minute lease.
+const SPAWN_HEARTBEAT: u64 = 300;
+
+/// The environment variable naming the child's MCP client config.
+pub const MCP_CONFIG_ENV: &str = "CARBON_MCP_CONFIG";
+
+/// `<uuid>` or `<uuid>:<tree_path>:<lane>`, as `tokens.spawn` takes a workspace.
+fn reach_arg(raw: &str) -> Result<Value> {
+    let mut parts = raw.splitn(3, ':');
+    let ws = parts.next().unwrap_or("").trim();
+    if ws.is_empty() {
+        bail!("--reach {raw:?}: name a workspace UUID");
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => Ok(json!({"workspace_id": ws})),
+        (Some(path), Some(lane)) if !path.is_empty() && !lane.is_empty() => {
+            Ok(json!({"workspace_id": ws, "tree_path": path, "lane_label": lane}))
+        }
+        _ => bail!("--reach {raw:?}: name <uuid>, or <uuid>:<tree_path>:<lane>"),
+    }
+}
+
+/// The child's own directory: private to this user (0700), named at random
+/// under the temporary directory.
+fn spawn_dir(label: &str) -> Result<PathBuf> {
+    let mut rnd = [0u8; 8];
+    getrandom::getrandom(&mut rnd)
+        .map_err(|e| anyhow!("no randomness for the child's directory: {e}"))?;
+    let dir = std::env::temp_dir().join(format!("carbon-spawn-{label}-{}", hex::encode(rnd)));
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        b.mode(0o700);
+    }
+    b.create(&dir)
+        .with_context(|| format!("cannot create the child's directory {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// The child's files: a CLI config whose one profile is the child's, backed
+/// by the broker's socket, and an MCP client config whose one server is
+/// `carbon mcp proxy` under that profile. Neither holds a secret, and the
+/// only credential either reaches is the child's own (Carbon Forge ADR-0234
+/// D3, D6, as amended 2026-12-19).
+fn write_child_files(
+    dir: &std::path::Path,
+    label: &str,
+    server: &str,
+    workspace: Option<&str>,
+    instance: Option<&str>,
+    socket: &std::path::Path,
+) -> Result<(PathBuf, PathBuf)> {
+    let mut cfg = Config::default();
+    cfg.create(
+        label,
+        Settings {
+            server: Some(server.to_string()),
+            workspace: workspace.map(str::to_owned),
+            instance: instance.map(str::to_owned),
+            broker: Some(socket.display().to_string()),
+            ..Settings::default()
+        },
+    )?;
+    cfg.activate(label)?;
+    let config_path = dir.join("config.toml");
+    config::save(&config_path, &cfg)?;
+    let exe =
+        std::env::current_exe().context("cannot name this carbon for the child's MCP config")?;
+    let mcp = json!({
+        "mcpServers": {
+            "carbon": {
+                "type": "stdio",
+                "command": exe.display().to_string(),
+                "args": ["--profile", label, "mcp", "proxy"],
+                "env": {"CARBON_CONFIG": config_path.display().to_string()}
+            }
+        }
+    });
+    let mcp_path = dir.join(".mcp.json");
+    std::fs::write(
+        &mcp_path,
+        format!("{}\n", serde_json::to_string_pretty(&mcp)?),
+    )
+    .with_context(|| format!("cannot write {}", mcp_path.display()))?;
+    Ok((config_path, mcp_path))
+}
+
+/// A client that never traces: its answers hold a secret.
+fn quiet_client(ctx: &Ctx, server: &str, token: auth::Token) -> Result<McpClient> {
+    Ok(McpClient::new(ClientOptions {
+        endpoint: server.to_string(),
+        token: Some(token),
+        debug: false,
+        ignore_version: ctx.ignore_version,
+    })?)
+}
+
+/// The session's token that spawns and renews the child, with its expiry
+/// (unix seconds): the one the profile holds while it is fresh, else one
+/// exchanged now. `force` exchanges now whatever is held: a handover to a
+/// new session of the same seat, to which the server carries the session's
+/// live children (ADR-0234 D2, amended 2026-12-19).
+async fn parent_token(ctx: &Ctx, server: &str, grant: &str, force: bool) -> Result<auth::Held> {
+    if !force {
+        if let Some(h) = auth::held_get(server, &ctx.profile)
+            .await
+            .filter(|h| h.fresh(crate::oauth::now()))
+        {
+            return Ok(h);
+        }
+    }
+    exchange(ctx, server, grant).await
+}
+
+/// A call with the session's token, untraced. A token the server no longer
+/// takes is exchanged again once.
+async fn parent_call(
+    ctx: &Ctx,
+    server: &str,
+    grant: &str,
+    parent: &tokio::sync::Mutex<auth::Held>,
+    tool: &str,
+    args: Value,
+) -> Result<Value> {
+    let mut held = parent.lock().await;
+    match quiet_client(ctx, server, held.token.clone())?
+        .call_tool(tool, args.clone())
+        .await
+    {
+        Err(e) if e.is_auth() => {
+            *held = parent_token(ctx, server, grant, true).await?;
+            Ok(quiet_client(ctx, server, held.token.clone())?
+                .call_tool(tool, args)
+                .await?)
+        }
+        other => Ok(other?),
+    }
+}
+
+/// When to renew a token expiring `expires_in` seconds after `from`: at the
+/// later half of its life, and at least five minutes before its end.
+fn renew_at(from: i64, expires_in: i64) -> i64 {
+    from + expires_in - std::cmp::min(300, expires_in / 2)
+}
+
+/// The child's token and when it ends, from a `tokens.spawn` answer.
+fn spawned_token(v: &Value) -> Result<(auth::Token, i64)> {
+    let secret = auth::Token::new(
+        v.get("secret")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("tokens.spawn answered no secret"))?,
+    )?;
+    let expires_in = v
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| anyhow!("tokens.spawn answered no expires_in"))?;
+    Ok((secret, expires_in))
+}
+
+/// `carbon spawn --seat <label> … -- <command>` (Carbon Forge ADR-0234 D4.1,
+/// amended 2026-12-19): mint the child, run the command as it, broker and
+/// renew its token while it runs, and end it when the command exits.
+#[cfg(unix)]
+async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
+    let server = ctx.server();
+    let Some(grant) = ctx.settings.grant.clone() else {
+        bail!(
+            "carbon spawn runs under a profile backed by a seat grant that allows spawning; the profile `{}` names no grant (`carbon --profile <name> config set grant <grant>`).",
+            ctx.profile
+        );
+    };
+    let (program, rest) = a.command.split_first().ok_or_else(|| {
+        anyhow!("no command: `carbon spawn --seat <label> -- <command> [args...]`")
+    })?;
+    let harness = a.harness.clone().unwrap_or_else(|| {
+        std::path::Path::new(program)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| program.clone())
+    });
+    let mut args = Map::new();
+    args.insert("label".into(), json!(a.seat));
+    args.insert("harness".into(), json!(harness));
+    args.insert(
+        "client".into(),
+        json!(format!("carbon-cli {}", env!("CARGO_PKG_VERSION"))),
+    );
+    if !a.reach.is_empty() {
+        let reach = a
+            .reach
+            .iter()
+            .map(|r| reach_arg(r))
+            .collect::<Result<Vec<_>>>()?;
+        args.insert("workspaces".into(), Value::Array(reach));
+    }
+    if !a.tools.is_empty() {
+        args.insert("tools".into(), json!(a.tools));
+    }
+    if let Some(r) = &a.role_cap {
+        args.insert("role_cap".into(), json!(r));
+    }
+    if let Some(l) = a.lifetime {
+        args.insert("lifetime_seconds".into(), json!(l));
+    }
+    if let Some(m) = &a.model {
+        args.insert("model".into(), json!(m));
+    }
+
+    // The session's token mints the child; no answer is ever traced.
+    let parent = tokio::sync::Mutex::new(parent_token(ctx, &server, &grant, false).await?);
+    let v = parent_call(
+        ctx,
+        &server,
+        &grant,
+        &parent,
+        "tokens.spawn",
+        Value::Object(args),
+    )
+    .await
+    .map_err(|e| e.context(format!("the spawn of {} was refused", a.seat)))?;
+    let (secret, expires_in) = spawned_token(&v)?;
+    let token_id = v["token_id"].as_str().unwrap_or_default().to_string();
+    let seat_key = v["seat"]["key"].as_str().unwrap_or_default().to_string();
+    let parent_seat = v["parent_seat"]["label"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let workspace = ctx.workspace().ok();
+    let instance = ctx.instance();
+    let run = async {
+        let dir = spawn_dir(&a.seat)?;
+        let out = async {
+            let socket = dir.join(crate::broker::SOCKET);
+            let broker = crate::broker::Broker::start(&socket, secret)?;
+            let (config_path, mcp_path) = write_child_files(
+                &dir,
+                &a.seat,
+                &server,
+                workspace.as_deref(),
+                instance.as_deref(),
+                &socket,
+            )?;
+            eprintln!(
+                "carbon spawn: child seat {} ({seat_key}) under {parent_seat}, token {token_id}; profile {} in {}",
+                a.seat,
+                a.seat,
+                dir.display()
+            );
+            // The child's environment names its profile and files; no
+            // credential, the person's, the session's or its own, is in it.
+            let mut cmd = tokio::process::Command::new(program);
+            cmd.args(rest)
+                .env_remove(auth::TOKEN_ENV)
+                .env("CARBON_SERVER", &server)
+                .env(auth::PROFILE_ENV, &a.seat)
+                .env(config::CONFIG_ENV, &config_path)
+                .env(MCP_CONFIG_ENV, &mcp_path)
+                .env("CARBON_SPAWN_DIR", &dir)
+                .env("CARBON_SEAT", &a.seat)
+                .env_remove("CARBON_TREE");
+            match &workspace {
+                Some(w) => cmd.env("CARBON_WORKSPACE", w),
+                None => cmd.env_remove("CARBON_WORKSPACE"),
+            };
+            match &instance {
+                Some(i) => cmd.env("CARBON_INSTANCE", i),
+                None => cmd.env_remove("CARBON_INSTANCE"),
+            };
+            if let Some(t) = &ctx.tree {
+                cmd.env("CARBON_TREE", t);
+            }
+            let mut child = cmd
+                .spawn()
+                .with_context(|| format!("cannot run {program}"))?;
+            let now = crate::oauth::now();
+            let mut renew = renew_at(now, expires_in);
+            let mut beat = now + SPAWN_HEARTBEAT as i64;
+            let status = loop {
+                let next = std::cmp::max(std::cmp::min(renew, beat) - crate::oauth::now(), 0);
+                tokio::select! {
+                    s = child.wait() => break s.with_context(|| format!("cannot wait for {program}"))?,
+                    // Ctrl-C reaches the child too; carbon waits for it to
+                    // end, then ends the child seat.
+                    _ = tokio::signal::ctrl_c() => continue,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(next as u64)) => {}
+                }
+                let now = crate::oauth::now();
+                if now >= renew {
+                    renew = match renew_child(ctx, &server, &grant, &parent, &a.seat, &broker).await {
+                        Ok(at) => at,
+                        Err(e) => {
+                            eprintln!("carbon spawn: could not renew the token of child seat {}: {e:#}; retrying in a minute", a.seat);
+                            now + 60
+                        }
+                    };
+                }
+                if now >= beat {
+                    let ws = workspace.as_deref();
+                    let args = ws.map_or_else(|| json!({}), |w| json!({"workspace": w}));
+                    let _ = parent_call(ctx, &server, &grant, &parent, "cortex.ground", args.clone()).await;
+                    let current = broker.current.read().await.clone();
+                    if let Ok(c) = quiet_client(ctx, &server, current) {
+                        let _ = c.call_tool("cortex.ground", args).await;
+                    }
+                    beat = now + SPAWN_HEARTBEAT as i64;
+                }
+            };
+            broker.stop();
+            Ok::<_, anyhow::Error>(status)
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+    .await;
+
+    // The child ends with its command, whatever its exit: its seat is
+    // retired, its session closed and its token revoked.
+    let ended = parent_call(
+        ctx,
+        &server,
+        &grant,
+        &parent,
+        "tokens.end_spawn",
+        json!({"token_id": token_id}),
+    )
+    .await;
+    match &ended {
+        Ok(_) => eprintln!(
+            "carbon spawn: child seat {} ({seat_key}) ended; its token is revoked",
+            a.seat
+        ),
+        Err(e) => eprintln!(
+            "carbon spawn: could not end child seat {} ({seat_key}): {e:#}. Its token is no longer served; end it with `carbon call tokens.end_spawn '{{\"token_id\":\"{token_id}\"}}'`.",
+            a.seat
+        ),
+    }
+    let status = run?;
+    Ok(match status.code() {
+        Some(0) if ended.is_ok() => ExitCode::SUCCESS,
+        Some(0) => ExitCode::from(EXIT_ERROR),
+        Some(c) => ExitCode::from(u8::try_from(c).unwrap_or(EXIT_ERROR)),
+        None => ExitCode::from(EXIT_ERROR),
+    })
+}
+
+#[cfg(not(unix))]
+async fn spawn_cmd(_ctx: &Ctx, _a: SpawnArgs) -> Result<ExitCode> {
+    bail!(
+        "carbon spawn needs a Unix socket for the child's token broker, which this platform has not"
+    )
+}
+
+/// Renew the child's token (`tokens.spawn` with `renew`): the server mints a
+/// fresh one for the same child seat and session, expiring no later than the
+/// session's current token, and revokes the old one. When the session's
+/// token is near its own end, it is exchanged again first, so the child's
+/// life is never held to it. Answers when to renew next.
+#[cfg(unix)]
+async fn renew_child(
+    ctx: &Ctx,
+    server: &str,
+    grant: &str,
+    parent: &tokio::sync::Mutex<auth::Held>,
+    seat: &str,
+    broker: &crate::broker::Broker,
+) -> Result<i64> {
+    {
+        let mut held = parent.lock().await;
+        let left = held.expires_at - crate::oauth::now();
+        if left < 600 {
+            *held = parent_token(ctx, server, grant, true).await?;
+        }
+    }
+    let v = parent_call(
+        ctx,
+        server,
+        grant,
+        parent,
+        "tokens.spawn",
+        json!({"renew": seat}),
+    )
+    .await?;
+    let (secret, expires_in) = spawned_token(&v)?;
+    broker.replace(secret).await;
+    if ctx.debug {
+        eprintln!(
+            "# renewed the token of child seat {seat}: {} for {expires_in} seconds",
+            v["token_id"].as_str().unwrap_or("?")
+        );
+    }
+    Ok(renew_at(crate::oauth::now(), expires_in))
+}
+
+/// `carbon mcp proxy` under a broker-backed profile (ADR-0234 D6, amended
+/// 2026-12-19).
+async fn mcp_proxy_cmd(ctx: &Ctx) -> Result<ExitCode> {
+    let Some(socket) = ctx.settings.broker.clone() else {
+        bail!(
+            "carbon mcp proxy runs under a spawned child's profile, whose token broker it asks; the profile `{}` has none.",
+            ctx.profile
+        );
+    };
+    crate::broker::proxy(&ctx.server(), std::path::Path::new(&socket)).await?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `carbon <name> [args...]`: run the extension `carbon-<name>` (ADR-0009 D6).

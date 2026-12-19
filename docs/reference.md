@@ -205,7 +205,7 @@ carbon tools [OPTIONS]
 
 ## `carbon api`
 
-The Carbon MCP API catalog as canonical JSON: capture it, check a file offline, or compare a file with the server (ADR-0004 D6). The API is the 71 SCM tools a server marks in tools/list (ADR-0009)
+The Carbon MCP API catalog as canonical JSON: capture it, check a file offline, or compare a file with the server (ADR-0004 D6). The API is the 73 SCM tools a server marks in tools/list (ADR-0009)
 
 ```text
 carbon api [OPTIONS] <COMMAND>
@@ -225,7 +225,7 @@ Options:
 
 ### `carbon api verify`
 
-Check a catalog file offline: its format, its canonical form, its catalog_sha256, that it holds exactly the 71 SCM tools, and that its api_version is this carbon's. Exit 3 when any check fails
+Check a catalog file offline: its format, its canonical form, its catalog_sha256, that it holds exactly the 73 SCM tools, and that its api_version is this carbon's. Exit 3 when any check fails
 
 ```text
 carbon api verify [OPTIONS] <FILE>
@@ -1080,3 +1080,41 @@ carbon exec [OPTIONS] <COMMAND>...
 Arguments:
 
 - `<COMMAND>...` (required): The command and its arguments, after `--`
+
+## `carbon spawn`
+
+Spawn a child of this session and run a harness as it (Carbon Forge ADR-0234 D4.1): under a profile backed by a seat grant that allows spawning, mint a child seat and a narrowed child token (`tokens.spawn`), write the child's CLI profile and MCP client config into a private directory of its own, run the command with them, and end the child (`tokens.end_spawn`) and remove the directory when it exits. While the command runs, carbon is the child's token broker: it renews the child's token before it expires and answers it on a Unix socket in that directory, so the token is in no environment and no file, and carbon never prints it. Not isolated: the child runs as this user, where this user's credentials can be read
+
+```text
+carbon spawn [OPTIONS] --seat <LABEL> <COMMAND>...
+```
+
+Arguments:
+
+- `<COMMAND>...` (required): The harness command and its arguments, after `--`
+
+Options:
+
+- `--seat <LABEL>` (required): The child seat's label, unique among the workspace's live seats; also the name of the child's CLI profile (1 to 32 lowercase letters, digits and dashes)
+- `--reach <UUID[:TREE_PATH:LANE]>`: A workspace the child reaches (UUID), optionally held to one tree path and one lane there: `<uuid>` or `<uuid>:<tree_path>:<lane>`. Repeat for each; default: every workspace this session's token reaches
+- `--tools <TOOL>`: The child's tools, comma-separated or repeated; each one this session's token holds. Default: this token's, but none that mints, exchanges or spawns
+- `--role-cap <inherit|viewer>`: The child's role cap: `viewer`, or this token's own (the default)
+- `--lifetime <SECONDS>`: Seconds the child's token lives; default and most: this session's token's remaining life
+- `--harness <NAME>`: The harness the child runs, recorded on its session (default: the command's file name)
+- `--model <NAME>`: The model the child runs, recorded on its session
+
+## `carbon mcp`
+
+MCP for a spawned child's harness
+
+```text
+carbon mcp [OPTIONS] <COMMAND>
+```
+
+### `carbon mcp proxy`
+
+An MCP server on stdio that forwards to this server's Carbon MCP endpoint with the token a spawned child's broker holds, asked for on each request, so the harness never holds the secret (Carbon Forge ADR-0234 D6). Runs under a child's profile; the `.mcp.json` that `carbon spawn` writes runs it
+
+```text
+carbon mcp proxy [OPTIONS]
+```

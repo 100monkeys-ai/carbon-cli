@@ -47,6 +47,7 @@ struct St {
     server_version: Option<String>,
     blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     accepted: Arc<Vec<String>>,
+    revoked: Arc<Mutex<Vec<String>>>,
 }
 
 pub struct Mock {
@@ -63,6 +64,7 @@ pub struct Builder {
     sse: bool,
     server_version: Option<String>,
     accepted: Vec<String>,
+    revoked: Arc<Mutex<Vec<String>>>,
 }
 
 impl Default for Builder {
@@ -74,6 +76,7 @@ impl Default for Builder {
             sse: false,
             server_version: Some(carbon_cli::mcp::MCP_API_VERSION.to_string()),
             accepted: Vec::new(),
+            revoked: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -103,6 +106,12 @@ impl Builder {
         self
     }
 
+    /// Tokens the server refuses from now on, as revoked: a handler may add
+    /// to the list while the server runs.
+    pub fn revoked(mut self, revoked: Arc<Mutex<Vec<String>>>) -> Self {
+        self.revoked = revoked;
+        self
+    }
     pub fn sse(mut self, sse: bool) -> Self {
         self.sse = sse;
         self
@@ -133,6 +142,7 @@ impl Builder {
             server_version: self.server_version,
             blobs: blobs.clone(),
             accepted: Arc::new(self.accepted),
+            revoked: self.revoked,
         };
         let app = Router::new()
             .route("/api/mcp", post(mcp))
@@ -250,7 +260,9 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
         .get("authorization")
         .and_then(|h| h.strip_prefix("Bearer "))
         .unwrap_or("");
-    if bearer != TOKEN && !st.accepted.iter().any(|t| t == bearer) {
+    if (bearer != TOKEN && !st.accepted.iter().any(|t| t == bearer))
+        || st.revoked.lock().unwrap().iter().any(|t| t == bearer)
+    {
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
     }
     let id = msg.get("id").cloned();

@@ -1,6 +1,6 @@
 {
-  "api_version": "2.0.0",
-  "catalog_sha256": "5cefd82af6924753ff86ea0ac239ce3a10e0fdd543802c2210f7bffa7f1736ee",
+  "api_version": "2.1.0",
+  "catalog_sha256": "eed389f42ae18699bd2b10aa7b08951d646b0af573646cf53383888c5ce5d98c",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "2.0.0"
+    "version": "2.1.0"
   },
   "tools": [
     {
@@ -3214,6 +3214,30 @@
     },
     {
       "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "laneless": true
+      },
+      "description": "End a child: this token, or a child spawned under this token's seat grant. Its seat ends and stays in the record, its session closes and its token is revoked; its place under the cap is free at once. Details: https://carbon-scm.com/docs/api/tokens",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "token_id": {
+            "description": "The child token: this token, or a child spawned under its seat grant.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token_id"
+        ],
+        "type": "object"
+      },
+      "name": "tokens.end_spawn"
+    },
+    {
+      "annotations": {
         "destructiveHint": false,
         "idempotentHint": false,
         "laneless": true
@@ -3378,6 +3402,107 @@
         "type": "object"
       },
       "name": "tokens.revoke_execution"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "description": "Start a child of this session under its seat grant: a child seat under this seat, counted against the grant's cap, and a token narrowed from this one (reach, tree paths and lanes, tools, role, life). With renew, a live child's fresh token. A child cannot spawn. Answers the secret once. Details: https://carbon-scm.com/docs/api/tokens",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "client": {
+            "description": "The client the child calls through.",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "harness": {
+            "description": "The harness the child runs in.",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "label": {
+            "description": "The child seat's label, e.g. \"worker-a\": unique among live seats. Not with renew.",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+            "type": "string"
+          },
+          "lifetime_seconds": {
+            "description": "Seconds the child's token lives: at most this token's remaining life, its default.",
+            "maximum": 9007199254740991,
+            "minimum": 60,
+            "type": "integer"
+          },
+          "model": {
+            "description": "The model the child runs.",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "renew": {
+            "description": "A live child seat of this session, by key, label or id: mint it a fresh token, keeping its seat, session, history and claims. Not with label.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "role_cap": {
+            "description": "This token's role cap (the default) or viewer.",
+            "enum": [
+              "inherit",
+              "viewer"
+            ],
+            "type": "string"
+          },
+          "tools": {
+            "description": "The child's tools, each one this token holds. Default: this token's, but none that mints, exchanges or spawns.",
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 512,
+            "minItems": 1,
+            "type": "array"
+          },
+          "workspaces": {
+            "description": "The child's reach, each workspace optionally held to a tree path and lane. Default: this token's.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "lane_label": {
+                  "description": "The one lane the child writes to in it. With tree_path.",
+                  "maxLength": 255,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "tree_path": {
+                  "description": "The file path the child writes at or under in it. With lane_label.",
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "description": "A workspace this token reaches.",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "workspace_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "name": "tokens.spawn"
     },
     {
       "annotations": {

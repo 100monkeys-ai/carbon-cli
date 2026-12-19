@@ -1,0 +1,433 @@
+//! `carbon spawn` end to end against the in-process mock server (Carbon Forge
+//! ADR-0234 D3, D4.1, D6, as amended 2026-12-19; DEC-234 clauses 3, 4 and 6).
+//! A coordinator's grant-backed profile mints a child with `tokens.spawn`,
+//! runs a harness command as the child, brokers and renews the child's token
+//! while it runs, and ends it with `tokens.end_spawn` when the command exits.
+//! No secret, the person's, the session's or the child's, is printed, put in
+//! the child's environment or written to a file; the child's CLI profile and
+//! MCP config reach only the child's own token, through the broker.
+#![cfg(unix)]
+
+mod common;
+
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+
+use common::{CARBON_TOOLS, Mock, Reply, TOKEN, handler};
+use serde_json::{Value, json};
+
+const GRANT: &str = "6f1c2a3b-0000-4000-8000-0000000000a1";
+/// The session token the mock exchanges under the grant.
+const MINTED: &str = "exch_MINTED_value_456";
+/// The child's first token, short-lived in the tests that renew it.
+const CHILD: &str = "child_SECRET_value_789";
+/// The child's token after its renewal.
+const RENEWED: &str = "child_RENEWED_value_012";
+const CHILD_ID: &str = "6f1c2a3b-0000-4000-8000-0000000000e5";
+const RENEWED_ID: &str = "6f1c2a3b-0000-4000-8000-0000000000e6";
+const SECRETS: [&str; 4] = [TOKEN, MINTED, CHILD, RENEWED];
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// A server that exchanges under `GRANT` and spawns `CHILD` for `life`
+/// seconds, renews it as `RENEWED` (refusing `CHILD` from then on), or
+/// refuses the spawn with `refusal`.
+async fn spawn_server(refusal: Option<(i64, &'static str, Value)>, life: i64) -> Mock {
+    let mut tools = CARBON_TOOLS.to_vec();
+    tools.extend([
+        "tokens.exchange",
+        "tokens.spawn",
+        "tokens.end_spawn",
+        "items.create",
+    ]);
+    let revoked = Arc::new(Mutex::new(Vec::new()));
+    let revoke = revoked.clone();
+    Mock::builder()
+        .tools(&tools)
+        .accept(&[MINTED, CHILD, RENEWED])
+        .revoked(revoked)
+        .start(move |_, _| {
+            handler(move |name, args| match (name, &refusal) {
+                ("tokens.exchange", _) => Reply::Json(json!({
+                    "access_token": MINTED,
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "token_id": "6f1c2a3b-0000-4000-8000-0000000000b2",
+                    "grant": {"id": GRANT, "seat": "coord"},
+                    "session": {"id": "6f1c2a3b-0000-4000-8000-0000000000d4", "label": args["session_label"]}
+                })),
+                ("tokens.spawn", Some((code, message, data))) => {
+                    Reply::Rpc(*code, message.to_string(), data.clone())
+                }
+                ("tokens.spawn", None) => {
+                    let renewing = args.get("renew").is_some();
+                    if renewing {
+                        revoke.lock().unwrap().push(CHILD.to_string());
+                    }
+                    Reply::Json(json!({
+                        "token_id": if renewing { RENEWED_ID } else { CHILD_ID },
+                        "parent_token_id": "6f1c2a3b-0000-4000-8000-0000000000b2",
+                        "renewed": renewing,
+                        "seat": {"id": "6f1c2a3b-0000-4000-8000-0000000000f6", "key": "SEAT-9", "label": args.get("label").or(args.get("renew"))},
+                        "parent_seat": {"id": "6f1c2a3b-0000-4000-8000-0000000000f7", "label": "coord"},
+                        "session": {"id": "6f1c2a3b-0000-4000-8000-0000000000f8"},
+                        "grant": GRANT,
+                        "tools": ["lanes.get", "items.create"],
+                        "expires_in": if renewing { 3600 } else { life },
+                        "expires_at": "2099-01-01T00:00:00Z",
+                        "live_children": 1,
+                        "max_children": 2,
+                        "secret": if renewing { RENEWED } else { CHILD }
+                    }))
+                }
+                ("tokens.end_spawn", _) => Reply::Json(json!({
+                    "token_id": args["token_id"], "seat": {"key": "SEAT-9"}, "ended": true, "already_ended": false
+                })),
+                _ => Reply::Json(json!({"tool": name, "arguments": args})),
+            })
+        })
+        .await
+}
+
+/// Run the binary as a coordinator: the person's token in CARBON_TOKEN, and
+/// the grant-backed profile `coord` in a config of its own.
+async fn carbon(url: &str, args: &[&str]) -> (Run, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!("[profiles.coord]\nserver = \"{url}\"\nworkspace = \"w-5\"\ngrant = \"{GRANT}\"\n"),
+    )
+    .unwrap();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let cache = tmp.path().join("cache");
+    let run = tokio::task::spawn_blocking(move || {
+        let Output {
+            status,
+            stdout,
+            stderr,
+        } = Command::new(env!("CARGO_BIN_EXE_carbon"))
+            .args(["--profile", "coord"])
+            .args(&args)
+            .env_remove("CARBON_WORKSPACE")
+            .env_remove("CARBON_TREE")
+            .env_remove("CARBON_INSTANCE")
+            .env_remove("CARBON_SERVER")
+            .env_remove("CARBON_PROFILE")
+            .env("CARBON_TOKEN", TOKEN)
+            .env("CARBON_KEYRING", "off")
+            .env("CARBON_CONFIG", &cfg)
+            .env("CARBON_CACHE_DIR", &cache)
+            .output()
+            .unwrap();
+        Run {
+            code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        }
+    })
+    .await
+    .unwrap();
+    (run, tmp)
+}
+
+/// A harness script: it records what it was given into `out`, calls the CLI
+/// (a command and a raw MCP tool) as the child, waits `pause` seconds, calls
+/// again, speaks MCP through the proxy its `.mcp.json` names, and exits `code`.
+fn harness(dir: &std::path::Path, out: &std::path::Path, pause: u32, code: i32) -> String {
+    let script = dir.join("harness.sh");
+    let bin = env!("CARGO_BIN_EXE_carbon");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+set -e
+out="{out}"
+echo "dir=$CARBON_SPAWN_DIR" >> "$out"
+echo "token_env=${{CARBON_TOKEN:-unset}}" >> "$out"
+echo "profile=$CARBON_PROFILE seat=$CARBON_SEAT ws=$CARBON_WORKSPACE" >> "$out"
+stat -c 'mode=%a' "$CARBON_SPAWN_DIR" >> "$out"
+stat -c 'socket=%F %a' "$CARBON_SPAWN_DIR/broker.sock" >> "$out"
+echo "--- files" >> "$out"; ls -A "$CARBON_SPAWN_DIR" >> "$out"
+echo "--- config.toml" >> "$out"; cat "$CARBON_CONFIG" >> "$out"
+cp "$CARBON_CONFIG" "$out.config.toml"
+echo "--- mcp" >> "$out"; cat "$CARBON_MCP_CONFIG" >> "$out"
+echo "--- every file" >> "$out"
+for f in "$CARBON_SPAWN_DIR"/* "$CARBON_SPAWN_DIR"/.[!.]*; do [ -f "$f" ] && cat "$f" >> "$out"; done
+"{bin}" lane get x
+"{bin}" --json call items.create '{{"title":"by the child"}}'
+sleep {pause}
+"{bin}" --json call items.create '{{"title":"after a renewal"}}'
+echo "--- proxy" >> "$out"
+printf '%s\n' \
+  '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"h","version":"1"}}}}}}' \
+  '{{"jsonrpc":"2.0","method":"notifications/initialized"}}' \
+  '{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"items.create","arguments":{{"title":"through MCP"}}}}}}' \
+  | "{bin}" --profile "$CARBON_PROFILE" mcp proxy >> "$out"
+exit {code}
+"#,
+            out = out.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script.display().to_string()
+}
+
+/// The bearer token of each tools/call, by tool name.
+fn bearers(mock: &Mock) -> Vec<(String, String)> {
+    mock.requests()
+        .into_iter()
+        .filter(|s| s.method == "tools/call")
+        .map(|s| {
+            (
+                s.body["params"]["name"].as_str().unwrap_or("").to_string(),
+                s.headers.get("authorization").cloned().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_child_outlives_its_first_token_and_ends_on_exit() {
+    let mock = spawn_server(None, 12).await;
+    let work = tempfile::tempdir().unwrap();
+    let out = work.path().join("seen.txt");
+    let script = harness(work.path(), &out, 8, 0);
+    let (r, _cfg) = carbon(
+        &mock.url,
+        &[
+            "spawn",
+            "--seat",
+            "worker-a",
+            "--tools",
+            "lanes.get,items.create",
+            "--",
+            &script,
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+
+    // The person's credential exchanges; the session's token spawns, renews
+    // and ends the child; the child's calls carry its own token, the
+    // renewed one once its first is renewed, which it never presents again.
+    let b = bearers(&mock);
+    let calls: Vec<(&str, &str)> = b.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    let bearer = |t: &str| format!("Bearer {t}");
+    assert_eq!(
+        calls,
+        [
+            ("tokens.exchange", bearer(TOKEN).as_str()),
+            ("tokens.spawn", bearer(MINTED).as_str()),
+            ("lanes.get", bearer(CHILD).as_str()),
+            ("items.create", bearer(CHILD).as_str()),
+            ("tokens.spawn", bearer(MINTED).as_str()),
+            ("items.create", bearer(RENEWED).as_str()),
+            ("items.create", bearer(RENEWED).as_str()),
+            ("tokens.end_spawn", bearer(MINTED).as_str()),
+        ],
+        "{b:?}"
+    );
+    let tc = mock.tool_calls();
+    assert_eq!(tc[1].1["label"], "worker-a");
+    assert_eq!(tc[1].1["harness"], "harness.sh");
+    assert_eq!(tc[1].1["tools"], json!(["lanes.get", "items.create"]));
+    assert!(tc[1].1.get("workspace").is_none(), "{:?}", tc[1].1);
+    assert_eq!(tc[2].1["workspace"], "w-5");
+    assert_eq!(tc[4].1, json!({"renew": "worker-a"}));
+    assert_eq!(tc[6].1["title"], "through MCP");
+    assert_eq!(tc[7].1, json!({"token_id": CHILD_ID}));
+
+    // Its environment, its profile and its MCP config hold no token; the
+    // profile names its broker, and the MCP server is the proxy.
+    let seen = std::fs::read_to_string(&out).unwrap();
+    assert!(seen.contains("token_env=unset"), "{seen}");
+    assert!(
+        seen.contains("profile=worker-a seat=worker-a ws=w-5"),
+        "{seen}"
+    );
+    assert!(seen.contains("mode=700"), "{seen}");
+    assert!(seen.contains("socket=socket 600"), "{seen}");
+    assert!(
+        seen.contains("--- files\n.mcp.json\nbroker.sock\nconfig.toml\n"),
+        "{seen}"
+    );
+    assert!(seen.contains("[profiles.worker-a]"), "{seen}");
+    assert!(seen.contains("broker = "), "{seen}");
+    assert!(!seen.contains("grant"), "{seen}");
+    assert!(seen.contains(r#""type": "stdio""#), "{seen}");
+    assert!(
+        seen.contains(r#""mcp","#) && seen.contains(r#""proxy""#),
+        "{seen}"
+    );
+    assert!(!seen.contains("Authorization"), "{seen}");
+    // The proxy answered the harness's MCP calls.
+    let proxy = seen.split("--- proxy\n").nth(1).unwrap();
+    let answers: Vec<Value> = proxy
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 2, "{proxy}");
+    assert_eq!(answers[0]["id"], 1);
+    assert_eq!(answers[1]["id"], 2);
+    for secret in SECRETS {
+        assert!(!seen.contains(secret), "the child saw a secret: {seen}");
+        assert!(
+            !r.stdout.contains(secret),
+            "stdout holds a secret: {}",
+            r.stdout
+        );
+        assert!(
+            !r.stderr.contains(secret),
+            "stderr holds a secret: {}",
+            r.stderr
+        );
+    }
+    assert!(
+        r.stderr
+            .contains("child seat worker-a (SEAT-9) under coord"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains(&format!("token {CHILD_ID}")),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains("child seat worker-a (SEAT-9) ended"),
+        "{}",
+        r.stderr
+    );
+
+    // The directory is gone, and with the broker gone the child's profile
+    // fails closed, before any call.
+    let dir = seen
+        .lines()
+        .find_map(|l| l.strip_prefix("dir="))
+        .unwrap()
+        .to_string();
+    assert!(
+        !std::path::Path::new(&dir).exists(),
+        "{dir} was not removed"
+    );
+    let before = mock.requests().len();
+    let child_cfg = format!("{}.config.toml", out.display());
+    let after = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_carbon"))
+            .args(["--profile", "worker-a", "lane", "get", "x"])
+            .env_remove("CARBON_TOKEN")
+            .env_remove("CARBON_SERVER")
+            .env("CARBON_KEYRING", "off")
+            .env("CARBON_CONFIG", child_cfg)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_ne!(after.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&after.stderr);
+    assert!(
+        err.contains("token broker") && err.contains("is gone"),
+        "{err}"
+    );
+    assert_eq!(mock.requests().len(), before, "a call left without a token");
+}
+
+#[tokio::test]
+async fn spawn_debug_never_traces_a_secret() {
+    let mock = spawn_server(None, 4).await;
+    let work = tempfile::tempdir().unwrap();
+    let out = work.path().join("seen.txt");
+    let script = harness(work.path(), &out, 3, 0);
+    let (r, _cfg) = carbon(
+        &mock.url,
+        &["--debug", "spawn", "--seat", "worker-a", "--", &script],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    for secret in SECRETS {
+        assert!(
+            !r.stdout.contains(secret) && !r.stderr.contains(secret),
+            "{}\n{}",
+            r.stdout,
+            r.stderr
+        );
+    }
+}
+
+#[tokio::test]
+async fn spawn_ends_the_child_when_the_command_fails_and_answers_its_code() {
+    let mock = spawn_server(None, 3600).await;
+    let work = tempfile::tempdir().unwrap();
+    let out = work.path().join("seen.txt");
+    let script = harness(work.path(), &out, 0, 3);
+    let (r, _cfg) = carbon(&mock.url, &["spawn", "--seat", "worker-b", "--", &script]).await;
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    let names: Vec<String> = mock.tool_calls().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        names.last().map(String::as_str),
+        Some("tokens.end_spawn"),
+        "{names:?}"
+    );
+    // A token of an hour is not renewed in a short run.
+    assert_eq!(
+        names.iter().filter(|n| *n == "tokens.spawn").count(),
+        1,
+        "{names:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_spawn_runs_nothing() {
+    let mock = spawn_server(
+        Some((
+            -32005,
+            "This session is at its seat grant's cap of 2 live children, with 2 live: worker-a, worker-b. End one before spawning another, or ask the grant's holder to raise the cap.",
+            json!({"fields": {"max_children": "reached"}}),
+        )),
+        3600,
+    )
+    .await;
+    let work = tempfile::tempdir().unwrap();
+    let out = work.path().join("seen.txt");
+    let script = harness(work.path(), &out, 0, 0);
+    let (r, _cfg) = carbon(&mock.url, &["spawn", "--seat", "worker-c", "--", &script]).await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(r.stderr.contains("cap of 2 live children"), "{}", r.stderr);
+    assert!(!out.exists(), "the harness ran");
+    let names: Vec<String> = mock.tool_calls().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["tokens.exchange", "tokens.spawn"]);
+}
+
+#[tokio::test]
+async fn spawn_needs_a_grant_backed_profile_and_a_good_reach() {
+    let mock = spawn_server(None, 3600).await;
+    let (r, _cfg) = carbon(
+        &mock.url,
+        &["--profile", "default", "spawn", "--seat", "w", "--", "true"],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+    let (r, _cfg) = carbon(
+        &mock.url,
+        &["spawn", "--seat", "w", "--reach", "w-5:apps", "--", "true"],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("name <uuid>, or <uuid>:<tree_path>:<lane>"),
+        "{}",
+        r.stderr
+    );
+    let (r, _cfg) = carbon(&mock.url, &["spawn", "--seat", "Not_A_Label", "--", "true"]).await;
+    assert_eq!(r.code, 2, "{}", r.stderr);
+}

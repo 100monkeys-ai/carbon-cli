@@ -13,11 +13,12 @@
 #[macro_export]
 macro_rules! mcp_api_version {
     () => {
-        "2.0.0"
+        "2.1.0"
     };
 }
 
 pub mod auth;
+pub mod broker;
 pub mod catalog;
 pub mod cli;
 pub mod config;
