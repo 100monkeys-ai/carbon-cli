@@ -39,6 +39,26 @@ carbon lane abandon feat/x
 A protected trunk takes no direct writes: every change is a patch on a lane,
 and `.landing-rules` can require approvals before a lane lands.
 
+### Path rules
+
+A workspace's `.path-rules` page holds uniqueness rules over path names, such
+as "no two migrations share a number" (carbon-scm ADR-0012):
+
+```markdown
+| tree | glob | key | rule |
+| --- | --- | --- | --- |
+| repos/app | db/migrations/*.sql | `^db/migrations/(\d{4})_` | unique |
+```
+
+A lane that adds a path whose key the trunk already holds has a rule conflict.
+It refuses the landing just as a conflict does. Another open lane taking the
+same key is a rule warning, which refuses nothing. `carbon patch`,
+`carbon lane get`, `carbon lane conflicts`, `carbon lane review` and
+`carbon lane land --dry-run` print each one as a `rule conflict:` or
+`rule warning:` line naming both paths. Rename the path to a free key to clear
+the conflict. A server that predates path rules sends neither, and nothing is
+printed.
+
 ### A lane has no fork point
 
 A git branch is tied to the commit it forked from. A lane is not: each patch

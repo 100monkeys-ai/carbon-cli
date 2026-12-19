@@ -10,9 +10,10 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-/// True when any item is a conflict rather than a move.
+/// True when any item is a conflict rather than a move, or the lane has a
+/// path rule conflict (carbon-scm ADR-0012 D3).
 pub fn has_conflict(v: &Value) -> bool {
-    items(v).iter().any(|i| !is_moved(i))
+    items(v).iter().any(|i| !is_moved(i)) || crate::rules::has_rule_conflict(v)
 }
 
 fn items(v: &Value) -> Vec<Value> {
@@ -109,11 +110,21 @@ fn diffs(i: &Value) -> Vec<String> {
 /// The human rendering.
 pub fn render(v: &Value, with_diff: bool) -> String {
     let all = items(v);
+    // carbon-scm ADR-0012 D3: the lane's path rule conflicts and warnings, first.
+    let rules = crate::rules::lines(v);
     if all.is_empty() {
-        return format!(
+        let clean = format!(
             "lane {}: nothing is in conflict, and the trunk has not moved under any patch",
             s(v, "label")
         );
+        return if rules.is_empty() {
+            clean
+        } else {
+            format!(
+                "lane {}: no patch is in conflict, and the trunk has not moved under any patch\n{rules}",
+                s(v, "label")
+            )
+        };
     }
     let moved = all.iter().filter(|i| is_moved(i)).count();
     let mut out = format!(
@@ -122,6 +133,7 @@ pub fn render(v: &Value, with_diff: bool) -> String {
         all.len() - moved,
         moved
     );
+    out.push_str(&rules);
     for i in &all {
         let p = i.get("patch").cloned().unwrap_or(Value::Null);
         out.push_str(&format!(
@@ -235,6 +247,20 @@ mod tests {
         let clean = json!({"label": "x", "conflicts": []});
         assert!(!has_conflict(&clean));
         assert!(render(&clean, true).contains("has not moved"));
+    }
+
+    /// carbon-scm ADR-0012 D3: a path rule conflict is shown, and is a conflict.
+    #[test]
+    fn shows_a_rule_conflict_and_counts_it_as_a_conflict() {
+        let v = json!({"label": "add-0185", "conflicts": [], "rule_conflicts": [
+            {"tree": "repos/nn", "path": "db/migrations/0185_a.sql", "key": "0185",
+             "rule": {"line": 5}, "other": {"path": "db/migrations/0185_b.sql", "trunk_revision_id": 41},
+             "sentence": "Path rule line 5 of .path-rules (glob g, key k, unique): repos/nn/db/migrations/0185_a.sql takes key \"0185\", which the trunk holds at repos/nn/db/migrations/0185_b.sql (tree revision 41)."}
+        ], "rule_warnings": []});
+        let out = render(&v, true);
+        assert!(out.contains("no patch is in conflict"), "{out}");
+        assert!(out.contains("rule conflict: Path rule line 5"), "{out}");
+        assert!(has_conflict(&v));
     }
 
     /// Carbon MCP API 2.0.0: each conflict names the trunk revision it was

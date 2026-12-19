@@ -2897,7 +2897,8 @@ async fn patch_cmd(ctx: &Ctx, a: PatchArgs, m: &ArgMatches) -> Result<ExitCode> 
             );
         }
     }
-    emit(ctx.json, &v, output::summary);
+    // carbon-scm ADR-0012 D3: the write's path rule conflicts, at the write.
+    emit(ctx.json, &v, crate::rules::summary);
     ok()
 }
 
@@ -3038,7 +3039,9 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
         }
     };
     let v = s.call(tool, Value::Object(args)).await?;
-    emit(ctx.json, &v, output::summary);
+    // carbon-scm ADR-0012 D3: lanes.get, lanes.conflicts and a landing's dry
+    // run show path rule conflicts beside the conflicts.
+    emit(ctx.json, &v, crate::rules::summary);
     ok()
 }
 

@@ -33,6 +33,7 @@ pub mod output;
 pub mod patch;
 pub mod reference;
 pub mod review;
+pub mod rules;
 pub mod seal;
 pub mod session;
 pub mod verify;
