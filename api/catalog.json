@@ -1,6 +1,6 @@
 {
-  "api_version": "1.17.0",
-  "catalog_sha256": "a9d6e8fac5c61df27e64375a99e16f704ccd26386bb4399c6835acba6d69b34e",
+  "api_version": "2.0.0",
+  "catalog_sha256": "5cefd82af6924753ff86ea0ac239ce3a10e0fdd543802c2210f7bffa7f1736ee",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "1.17.0"
+    "version": "2.0.0"
   },
   "tools": [
     {
@@ -1942,7 +1942,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "What a lane would land, per entity: a page's or atom's sections on each side (status created: lane side only, with its title; deleted: trunk side only); a tree's entries added, changed and removed; a library entry's reference on each side; a move at its new path with from_path; conflicts and composition_hash. Paged. Details: https://carbon-scm.com/docs/api/lanes",
+      "description": "What a lane would land, per entity: a page's or atom's sections on each side (status created: lane side only, with its title; deleted: trunk side only); a tree's entries added, changed and removed, and those in conflict apart; a library entry's reference on each side; a move at its new path with from_path; conflicts and composition_hash. Paged. Details: https://carbon-scm.com/docs/api/lanes",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -2372,10 +2372,23 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Resolve one conflicting lane patch: old_string and new_string for a page or atom, upserts, removals or patches (substitutions) for a tree, sha256 for a library entry, to_path and title for a move, and a note. Checked against the trunk as a lane write is; the old patch is kept as history. A resolution the trunk moves later is refused. Details: https://carbon-scm.com/docs/api/lanes",
+      "description": "Resolve one conflicting lane patch: old_string and new_string for a page or atom, upserts, removals or patches for a tree, sha256 for a library entry, to_path and title for a move; a note; computed_against, the trunk revision you computed it from, refused if the trunk changed what it writes since. The old patch stays as history. Details: https://carbon-scm.com/docs/api/lanes",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "computed_against": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The trunk revision of the conflicting row's tree, library entry, page or atom that you computed this resolution from, null when the trunk held none. Refused when the trunk changed a file this resolution writes after that revision (the files and the revisions that changed them are named); the new row's base is this revision."
+          },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
             "maxLength": 128,
@@ -2553,7 +2566,8 @@
         },
         "required": [
           "patch_id",
-          "note"
+          "note",
+          "computed_against"
         ],
         "type": "object"
       },
@@ -3197,6 +3211,61 @@
         "type": "object"
       },
       "name": "snapshots.revert"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "laneless": true
+      },
+      "description": "Exchange your own credential for a short-lived token under your seat grant (RFC 8693): the grant's seat, reach, role cap and tools, no refresh token; exchange again when it expires. Opens a session on the seat. The token cannot mint or exchange. Answers the secret once. Details: https://carbon-scm.com/docs/api/tokens",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "client": {
+            "description": "The client the session calls through.",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "grant": {
+            "description": "The seat grant to mint under: one of yours, made on the web.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "harness": {
+            "description": "The harness the session runs in.",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "lifetime_seconds": {
+            "description": "Seconds the token lives: at most the grant's token life, its default.",
+            "maximum": 9007199254740991,
+            "minimum": 60,
+            "type": "integer"
+          },
+          "model": {
+            "description": "The model the session runs.",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_label": {
+            "description": "The agent session the token is for, e.g. \"worker-5\". It names the token and its session.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "grant",
+          "session_label"
+        ],
+        "type": "object"
+      },
+      "name": "tokens.exchange"
     },
     {
       "annotations": {

@@ -9,7 +9,7 @@ on:
     branches: [main]
     # No tag trigger: archives.render --cut tags the very commit main points
     # to, so a tag run would repeat the main run on the same SHA. Releases
-    # (nn/v*) have their own workflow.
+    # (nn/X.Y.Z) have their own workflow.
 
 permissions:
   contents: read

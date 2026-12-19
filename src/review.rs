@@ -1,7 +1,8 @@
 //! `carbon lane review` (carbon-scm ADR-0007 D3): a lane's conflicts and the
 //! patches the trunk moved under, each with the changesets that moved it
 //! (their intents) and the trunk's diff, as `lanes.conflicts` with
-//! `include_moved` answers them.
+//! `include_moved` answers them, each conflict with the trunk revision it was
+//! read at (Carbon MCP API 2.0.0).
 
 use serde_json::Value;
 
@@ -133,6 +134,18 @@ pub fn render(v: &Value, with_diff: bool) -> String {
         if is_moved(i) {
             out.push_str("  moved under: the trunk changed this since the patch was taken\n");
         } else {
+            // Carbon MCP API 2.0.0: the trunk revision this conflict was read
+            // at, which a resolution computed from it names as
+            // `computed_against` (null when the trunk held none).
+            if let Some(rev) = i.get("trunk_revision_id") {
+                let (at, sent) = match rev {
+                    Value::Null => ("none".to_string(), "null".to_string()),
+                    other => (other.to_string(), other.to_string()),
+                };
+                out.push_str(&format!(
+                    "  read at trunk revision {at}: resolve with computed_against {sent}\n"
+                ));
+            }
             for c in i
                 .get("conflicts")
                 .and_then(Value::as_array)
@@ -222,5 +235,31 @@ mod tests {
         let clean = json!({"label": "x", "conflicts": []});
         assert!(!has_conflict(&clean));
         assert!(render(&clean, true).contains("has not moved"));
+    }
+
+    /// Carbon MCP API 2.0.0: each conflict names the trunk revision it was
+    /// read at, the `computed_against` a resolution computed from it sends.
+    #[test]
+    fn names_the_trunk_revision_each_conflict_was_read_at() {
+        let v = json!({"label": "feat/b", "conflicts": [
+            {"patch": {"sequence": 2, "kind": "tree", "path": "repos/app", "intent": "docs"},
+             "conflicts": [{"reason": "no_match", "entry": "src/s.ts"}], "moved": false,
+             "trunk_revision_id": 7741}
+        ]});
+        let out = render(&v, true);
+        assert!(
+            out.contains("  read at trunk revision 7741: resolve with computed_against 7741\n"),
+            "{out}"
+        );
+        let none = json!({"label": "feat/b", "conflicts": [
+            {"patch": {"sequence": 1, "kind": "page", "path": "notes/new", "intent": "new"},
+             "conflicts": [{"reason": "entity_gone"}], "moved": false,
+             "trunk_revision_id": null}
+        ]});
+        let out = render(&none, true);
+        assert!(
+            out.contains("  read at trunk revision none: resolve with computed_against null\n"),
+            "{out}"
+        );
     }
 }

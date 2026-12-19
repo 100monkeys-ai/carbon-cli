@@ -113,7 +113,7 @@ pub enum Command {
     Tools,
     /// The Carbon MCP API catalog as canonical JSON: capture it, check a file
     /// offline, or compare a file with the server (ADR-0004 D6). The API is
-    /// the 70 SCM tools a server marks in tools/list (ADR-0009).
+    /// the 71 SCM tools a server marks in tools/list (ADR-0009).
     Api {
         #[command(subcommand)]
         cmd: ApiCmd,
@@ -359,7 +359,7 @@ pub enum ApiCmd {
         out: Option<PathBuf>,
     },
     /// Check a catalog file offline: its format, its canonical form, its
-    /// catalog_sha256, that it holds exactly the 70 SCM tools, and that its
+    /// catalog_sha256, that it holds exactly the 71 SCM tools, and that its
     /// api_version is this carbon's. Exit 3 when any check fails.
     Verify {
         /// The catalog file.
@@ -813,6 +813,15 @@ pub enum LaneCmd {
         /// Check that the lane would land; land nothing.
         #[arg(long)]
         dry_run: bool,
+        /// A workspace admin's waiver of a landing rule (R5.37b): a
+        /// .landing-rules row by line, trunk_clearance, fork_clearance, or all.
+        /// Repeat for several; needs --override-reason.
+        #[arg(long = "override", value_name = "ROW", requires = "override_reason")]
+        override_rows: Vec<String>,
+        /// Why the rules are waived, one line: kept on the changeset intent, the
+        /// audit row and the webhook.
+        #[arg(long, value_name = "REASON", requires = "override_rows")]
+        override_reason: Option<String>,
         /// Retry key: a repeat with the same arguments answers the first result.
         #[arg(long)]
         idempotency_key: Option<String>,
@@ -2794,6 +2803,8 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
             label,
             intent,
             dry_run,
+            override_rows,
+            override_reason,
             idempotency_key,
         } => {
             if let Ok(lane) = s.call("lanes.get", json!({"label": label})).await {
@@ -2812,6 +2823,12 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
             if dry_run {
                 a.insert("dry_run".into(), json!(true));
             }
+            if let Some(reason) = override_reason {
+                a.insert(
+                    "override".into(),
+                    json!({"rows": override_rows_arg(&override_rows), "reason": reason}),
+                );
+            }
             put(&mut a, "idempotency_key", idempotency_key.map(|k| json!(k)));
             ("lanes.land", a)
         }
@@ -2825,6 +2842,19 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
     let v = s.call(tool, Value::Object(args)).await?;
     emit(ctx.json, &v, output::summary);
     ok()
+}
+
+/// `--override` rows as lanes.land takes them: a .landing-rules line as a
+/// number, anything else (trunk_clearance, fork_clearance, all) as named.
+fn override_rows_arg(rows: &[String]) -> Value {
+    Value::Array(
+        rows.iter()
+            .map(|r| match r.parse::<u64>() {
+                Ok(n) => json!(n),
+                Err(_) => json!(r),
+            })
+            .collect(),
+    )
 }
 
 /// `lane list` as a table: status, patches, label, created.

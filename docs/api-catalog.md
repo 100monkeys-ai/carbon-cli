@@ -3,7 +3,7 @@ title: The API catalog
 description: The Carbon MCP API as one canonical JSON document: what it holds, how it is hashed, and how carbon captures, checks and compares it.
 ---
 
-The Carbon MCP API is the SCM tools: the 70 tools the role table of
+The Carbon MCP API is the SCM tools: the 71 tools the role table of
 [specification chapter 8.2](https://carbon-scm.com/spec/identity-tokens-and-reach)
 names, with their input schemas and descriptions (R8.3a). It holds no resource
 and no prompt (ADR-0009 D1). A conforming server marks each of them in
@@ -20,7 +20,7 @@ with a [browsable reference](https://carbon-scm.com/docs/api).
 
 ```sh
 carbon api catalog -o api/catalog.json   # capture the tools the server marks as the API
-carbon api verify api/catalog.json       # offline: format, canonical form, hash, the 70 tools, version
+carbon api verify api/catalog.json       # offline: format, canonical form, hash, the 71 tools, version
 carbon api diff api/catalog.json         # against the server now: + added, - removed, ~ changed
 ```
 
@@ -29,12 +29,12 @@ from the server. `tools/list` answers what the calling token may see, so
 capture with a token that holds every SCM tool (the full preset). `api catalog`
 refuses a server that marks no tool as the API. Within one major version the
 API only adds tools, so when the server speaks this carbon's major version and
-the capture lacks any of the 70 SCM tools, `api catalog` and `api diff` refuse,
+the capture lacks any of the 71 SCM tools, `api catalog` and `api diff` refuse,
 naming how many the token sees and which it is not offered, rather than write
 or compare a partial catalog:
 
 ```text
-error: this token sees 56 of the 70 SCM tools, so the capture would not be the
+error: this token sees 57 of the 71 SCM tools, so the capture would not be the
 Carbon MCP API (tools/list answers what the token may see). Capture with a
 token that holds every SCM tool (the full preset). Not offered to this token:
 archives.push, archives.set_remote, …
@@ -47,7 +47,7 @@ another set of tools, and is captured as it marks them.
 
 ```json
 {
-  "api_version": "1.17.0",
+  "api_version": "2.0.0",
   "catalog_sha256": "…",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
@@ -66,7 +66,7 @@ another set of tools, and is captured as it marks them.
 - `tools` are exactly the tools the server marked, each as it was listed
   without the marker. `resources` and `prompts` are always empty: the API
   defines none.
-- `api verify` and the CLI's tests fail unless `tools` names exactly the 70 SCM
+- `api verify` and the CLI's tests fail unless `tools` names exactly the 71 SCM
   tools.
 
 ## Canonical form
@@ -108,3 +108,32 @@ source, `mcp_api_version!`. The CLI's tests fail when `api/catalog.json` is not
 canonical, when its hash does not match, or when its `api_version` is not that
 constant (D6). A catalog whose server advertised no version passes with a
 note.
+
+## Changes by API version
+
+What each Carbon MCP API version changed from the one before it, since 1.17.0,
+the version `carbon` 1.11.0 spoke. Each server's own catalog page keeps the
+whole history.
+
+- **2.0.0** (MAJOR, a narrowing). `lanes.resolve` requires
+  `computed_against`: the trunk revision of the conflicting row's tree, library
+  entry, page or atom that the resolution was computed from, or `null` when
+  the trunk held none. A resolution that writes a file the trunk changed after
+  that revision is refused, naming the files and the revisions that changed
+  them, and the new row's base is that revision, never the trunk's at the call.
+  `lanes.conflicts` answers each conflict's `trunk_revision_id`, the revision it
+  was read at; `carbon lane review` prints it as the `computed_against` to send.
+  Before 2.0.0, a whole-file resolution computed from an older trunk was stored
+  against the trunk's current base, so its landing could silently revert what
+  had landed in the meantime. `carbon` 2.0.0 speaks this version and refuses a
+  1.x server unless `--ignore-version` is given.
+- **1.18.1** (PATCH, a description). `lanes.diff`'s description names a tree's
+  entries in conflict, which are answered apart from those that apply.
+- **1.18.0** (MINOR, a tool added). `tokens.exchange` exchanges a person's own
+  credential for a short-lived token under one of their seat grants, with no
+  refresh token. The API has 71 SCM tools. `carbon` uses it for a profile
+  bound to a seat grant.
+
+`lanes.land`'s `override` (since 1.15.0), a workspace admin's waiver of
+landing rule rows, is `carbon lane land --override <ROW> --override-reason
+<REASON>` from `carbon` 2.0.0.

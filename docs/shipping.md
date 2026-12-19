@@ -33,10 +33,10 @@ Where a row of the workspace's `.cut-rules` page matches the cut's name
 and then named.
 
 ```sh
-carbon cut prepare v1.4.0                         # a sealed candidate; prints its id
+carbon cut prepare 1.4.0                          # a sealed candidate; prints its id
 carbon cut approve <candidate>                    # as yourself, a gate's run, or a check's token
 carbon cut approve <candidate> --failure --note "integration tests red"
-carbon cut v1.4.0 --candidate <candidate>         # refused until every matching row is satisfied
+carbon cut 1.4.0 --candidate <candidate>          # refused until every matching row is satisfied
 ```
 
 Each approval is bound to the candidate's manifest hash. A later candidate

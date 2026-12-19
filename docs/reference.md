@@ -205,7 +205,7 @@ carbon tools [OPTIONS]
 
 ## `carbon api`
 
-The Carbon MCP API catalog as canonical JSON: capture it, check a file offline, or compare a file with the server (ADR-0004 D6). The API is the 70 SCM tools a server marks in tools/list (ADR-0009)
+The Carbon MCP API catalog as canonical JSON: capture it, check a file offline, or compare a file with the server (ADR-0004 D6). The API is the 71 SCM tools a server marks in tools/list (ADR-0009)
 
 ```text
 carbon api [OPTIONS] <COMMAND>
@@ -225,7 +225,7 @@ Options:
 
 ### `carbon api verify`
 
-Check a catalog file offline: its format, its canonical form, its catalog_sha256, that it holds exactly the 70 SCM tools, and that its api_version is this carbon's. Exit 3 when any check fails
+Check a catalog file offline: its format, its canonical form, its catalog_sha256, that it holds exactly the 71 SCM tools, and that its api_version is this carbon's. Exit 3 when any check fails
 
 ```text
 carbon api verify [OPTIONS] <FILE>
@@ -642,6 +642,8 @@ Options:
 
 - `--intent <INTENT>` (required): What the change is for: the landed changeset's message
 - `--dry-run`: Check that the lane would land; land nothing
+- `--override <ROW>`: A workspace admin's waiver of a landing rule (R5.37b): a .landing-rules row by line, trunk_clearance, fork_clearance, or all. Repeat for several; needs --override-reason
+- `--override-reason <REASON>`: Why the rules are waived, one line: kept on the changeset intent, the audit row and the webhook
 - `--idempotency-key <IDEMPOTENCY_KEY>`: Retry key: a repeat with the same arguments answers the first result
 
 ### `carbon lane abandon`

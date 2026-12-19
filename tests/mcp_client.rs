@@ -207,14 +207,14 @@ async fn version_server_newer_proceeds() {
 
 #[tokio::test]
 async fn version_server_older_proceeds() {
-    // 1.0.0 has no older 1.x.y; pretend the client is newer by comparing directly.
+    // 2.0.0 has no older 2.x.y; pretend the client is newer by comparing directly.
     assert!(matches!(
         carbon_cli::mcp::compat("1.2.0", Some("1.1.5")),
         Compat::ServerOlder { .. }
     ));
     let mock = Mock::builder()
         .tools(CARBON_TOOLS)
-        .server_version(Some("1.0.0-alpha"))
+        .server_version(Some("2.0.0-alpha"))
         .start(|_, _| echo())
         .await;
     // A pre-release of the same version compares equal on its numbers and proceeds.
@@ -248,4 +248,23 @@ async fn version_not_semver_proceeds() {
     );
     let v = verdict_for(None, false).await.unwrap();
     assert_eq!(v, Compat::NotAdvertised { server: None });
+}
+
+/// Carbon MCP API 2.0.0 is a MAJOR (zaru ITEM-846): this carbon speaks it,
+/// and refuses every 1.x server unless --ignore-version (ADR-0004 D4).
+#[tokio::test]
+async fn speaks_2_0_0_and_refuses_every_1x_server() {
+    assert_eq!(carbon_cli::mcp::MCP_API_VERSION, "2.0.0");
+    let v = verdict_for(Some("2.0.0"), false).await.unwrap();
+    assert!(matches!(v, Compat::Equal { .. }), "{v:?}");
+    for old in ["1.17.0", "1.18.1"] {
+        let e = verdict_for(Some(old), false).await.unwrap_err();
+        assert!(matches!(e, McpError::Incompatible { .. }), "{old}: {e}");
+        assert!(
+            e.to_string().contains(&format!("Carbon MCP API {old}")),
+            "{e}"
+        );
+        let v = verdict_for(Some(old), true).await.unwrap();
+        assert!(matches!(v, Compat::MajorMismatch { .. }), "{old}: {v:?}");
+    }
 }

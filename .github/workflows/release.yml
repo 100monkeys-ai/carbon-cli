@@ -1,7 +1,9 @@
 name: release
 
-# A release is a Carbon cut named vX.Y.Z (ADR-0003 D5). The cut pushes the tag
-# nn/vX.Y.Z to this mirror; this workflow builds the binaries of ADR-0002 D6,
+# A release is a Carbon cut named by the bare version X.Y.Z, with no "v"
+# (ADR-0003 D5, ADR-0004 D5, both as amended 2026-12-19). The cut pushes the
+# tag nn/X.Y.Z to this mirror; tags pushed earlier as nn/vX.Y.Z stay as they
+# are and start no run; this workflow builds the binaries of ADR-0002 D6,
 # publishes the crate carbon-scm-cli X.Y.Z to crates.io unless crates.io already
 # has that version, and publishes the binaries with SHA-256 checksums as a
 # GitHub Release named after the cut, with the cut's notes (the annotated tag's
@@ -13,7 +15,7 @@ name: release
 
 on:
   push:
-    tags: ["nn/v*"]
+    tags: ["nn/[0-9]*"]
 
 permissions:
   contents: read
@@ -33,7 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          tag_version="${tag#nn/v}"
+          tag_version="${tag#nn/}"
           crate_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
           if [ -z "$crate_version" ] || [ "$tag_version" != "$crate_version" ]; then
             echo "::error::the tag $tag names version $tag_version, but Cargo.toml says ${crate_version:-nothing}"

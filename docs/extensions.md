@@ -9,7 +9,7 @@ anyone, adds commands to `carbon` without a change to it: a server's own tools,
 beside the Carbon MCP API, can have their own `carbon-<vendor>` program.
 
 ```sh
-carbon acme report --since v1.2.0     # runs: carbon-acme report --since v1.2.0
+carbon acme report --since 1.2.0      # runs: carbon-acme report --since 1.2.0
 ```
 
 ## What an extension gets
@@ -46,4 +46,4 @@ token.
 
 A vendor's tools need no extension to be reached: `carbon call <tool> '<json>'`
 calls any tool a server offers. They are not part of the Carbon MCP API, which
-is the 70 SCM tools of the specification ([The API catalog](api-catalog.md)).
+is the 71 SCM tools of the specification ([The API catalog](api-catalog.md)).
