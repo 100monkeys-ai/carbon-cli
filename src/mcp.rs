@@ -260,6 +260,8 @@ pub struct McpClient {
     next_id: AtomicU64,
     init: OnceCell<Value>,
     tools: OnceCell<Vec<ToolInfo>>,
+    /// The last rider shown on stderr, so a paged read shows it once.
+    last_rider: Mutex<Option<String>>,
 }
 
 impl McpClient {
@@ -278,6 +280,7 @@ impl McpClient {
             next_id: AtomicU64::new(1),
             init: OnceCell::new(),
             tools: OnceCell::new(),
+            last_rider: Mutex::new(None),
         })
     }
 
@@ -449,7 +452,22 @@ impl McpClient {
                 json!({ "name": wire, "arguments": arguments }),
             )
             .await?;
+        for rider in tool_result_riders(&result) {
+            self.show_rider(rider);
+        }
         parse_tool_result(name, result)
+    }
+
+    /// A rider on a reply, such as a seat's working set (Carbon Forge
+    /// ADR-0238 D4), is for the agent to see: a `carbon:` note on stderr, so
+    /// stdout, and `--json`, stay the one document the tool answered. The
+    /// same rider again, as on each page of one read, is shown once.
+    fn show_rider(&self, rider: &str) {
+        let mut last = self.last_rider.lock().expect("rider lock");
+        if last.as_deref() != Some(rider) {
+            eprintln!("carbon: {rider}");
+            *last = Some(rider.to_string());
+        }
     }
 
     /// One JSON-RPC request; answers its `result`.
@@ -638,12 +656,9 @@ pub fn rpc_result(msg: Value) -> Result<Value, McpError> {
 
 /// A `tools/call` result as JSON: `structuredContent` when given, else the
 /// text content parsed as JSON, else the text itself. `isError` becomes an error.
-pub fn parse_tool_result(tool: &str, result: Value) -> Result<Value, McpError> {
-    let is_error = result
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let text = result
+/// The text items of a tool result, in order.
+fn tool_result_texts(result: &Value) -> Vec<&str> {
+    result
         .get("content")
         .and_then(Value::as_array)
         .map(|items| {
@@ -651,9 +666,28 @@ pub fn parse_tool_result(tool: &str, result: Value) -> Result<Value, McpError> {
                 .iter()
                 .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
                 .filter_map(|i| i.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
+                .collect()
         })
+        .unwrap_or_default()
+}
+
+/// Every text item after the first: riders the server adds to the tool's
+/// answer, such as a seat's working set (carbon-scm ITEM-17).
+pub fn tool_result_riders(result: &Value) -> Vec<&str> {
+    tool_result_texts(result).into_iter().skip(1).collect()
+}
+
+/// The tool's answer: `structuredContent` when present, else the first text
+/// item, parsed as JSON when it is JSON. A later text item is a rider and
+/// never part of the answer (carbon-scm ITEM-17).
+pub fn parse_tool_result(tool: &str, result: Value) -> Result<Value, McpError> {
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = tool_result_texts(&result)
+        .first()
+        .map(|t| t.to_string())
         .unwrap_or_default();
     let payload = match result.get("structuredContent") {
         Some(v) if !v.is_null() => v.clone(),
@@ -869,6 +903,44 @@ mod tests {
         assert_eq!(parse_tool_result("t", r).unwrap(), json!({"y": 2}));
         let r = json!({"content":[{"type":"text","text":"not json"}]});
         assert_eq!(parse_tool_result("t", r).unwrap(), json!("not json"));
+    }
+
+    /// carbon-scm ITEM-17: a seat-grant reply carries the seat's working set
+    /// (Carbon Forge ADR-0238 D4) as a second text item; the payload is the
+    /// first, and the rider never hides it.
+    #[test]
+    fn a_second_text_item_does_not_hide_the_payload() {
+        let r = json!({"content":[
+            {"type":"text","text":"{\"manifest_sha256\":\"ab\"}"},
+            {"type":"text","text":"{\"_working_on\":{\"items\":[\"zaru/ITEM-1\"],\"more\":0,\"expand\":\"seats.working_set\"}}"}
+        ]});
+        assert_eq!(
+            parse_tool_result("trees.materialize", r).unwrap(),
+            json!({"manifest_sha256": "ab"})
+        );
+        let e = parse_tool_result(
+            "trees.get",
+            json!({"isError": true, "content":[
+                {"type":"text","text":"No tree at repos/x."},
+                {"type":"text","text":"{\"_working_on\":{\"items\":[],\"more\":0}}"}
+            ]}),
+        )
+        .unwrap_err();
+        assert_eq!(e.to_string(), "trees.get: No tree at repos/x.");
+    }
+
+    #[test]
+    fn the_riders_are_the_text_items_after_the_first() {
+        let r = json!({"content":[
+            {"type":"text","text":"{}"},
+            {"type":"image","data":"x"},
+            {"type":"text","text":"{\"_working_on\":{\"items\":[],\"more\":0}}"}
+        ]});
+        assert_eq!(
+            tool_result_riders(&r),
+            vec!["{\"_working_on\":{\"items\":[],\"more\":0}}"]
+        );
+        assert!(tool_result_riders(&json!({"content":[{"type":"text","text":"{}"}]})).is_empty());
     }
 
     #[test]

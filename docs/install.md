@@ -23,11 +23,11 @@ Linux x86_64 and aarch64 (static, musl), macOS universal, Windows x86_64. Each
 release lists SHA-256 checksums in `SHA256SUMS`:
 
 ```sh
-curl -LO https://github.com/100monkeys-ai/carbon-cli/releases/download/nn/3.0.0/carbon-3.0.0-x86_64-unknown-linux-musl.tar.gz
-curl -LO https://github.com/100monkeys-ai/carbon-cli/releases/download/nn/3.0.0/SHA256SUMS
+curl -LO https://github.com/100monkeys-ai/carbon-cli/releases/download/nn/3.0.1/carbon-3.0.1-x86_64-unknown-linux-musl.tar.gz
+curl -LO https://github.com/100monkeys-ai/carbon-cli/releases/download/nn/3.0.1/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
-tar xzf carbon-3.0.0-x86_64-unknown-linux-musl.tar.gz
-install carbon-3.0.0-x86_64-unknown-linux-musl/carbon ~/.local/bin/
+tar xzf carbon-3.0.1-x86_64-unknown-linux-musl.tar.gz
+install carbon-3.0.1-x86_64-unknown-linux-musl/carbon ~/.local/bin/
 ```
 
 Releases are **checksummed, not signed**: `SHA256SUMS` proves a download is
@@ -40,8 +40,8 @@ platform, from GitHub Releases:
 
 ```sh
 carbon upgrade               # the newest release that speaks the server's Carbon MCP API MAJOR
-carbon upgrade --to 3.0.0    # this release
-carbon upgrade --to 3.0.0 --path ~/bin/carbon   # replace another file
+carbon upgrade --to 3.0.1    # this release
+carbon upgrade --to 3.0.1 --path ~/bin/carbon   # replace another file
 ```
 
 It reads which release speaks which Carbon MCP API version from the release
@@ -115,7 +115,7 @@ when that surface changes. Each `carbon` speaks one Carbon MCP API version,
 the `api_version` of its `api/catalog.json`. `carbon --version` prints both:
 
 ```text
-carbon 3.0.0 (Carbon MCP API 3.0.0)
+carbon 3.0.1 (Carbon MCP API 3.0.0)
 ```
 
 After `initialize`, `carbon` reads the server's `serverInfo.version` and
