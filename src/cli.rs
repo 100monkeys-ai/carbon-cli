@@ -4043,7 +4043,9 @@ async fn exec_cmd(ctx: &Ctx, a: ExecArgs) -> Result<ExitCode> {
 // ------------------------------------------------------------ child seats
 
 /// How often a spawn renews the parent's and the child's seat leases while
-/// the child runs: well inside the server's 30-minute lease.
+/// the child runs: well inside the server's 30-minute lease. The child's
+/// beat is `seats.whoami` with its own token, which every child holds
+/// (zaru ITEM-988).
 #[cfg(unix)]
 const SPAWN_HEARTBEAT: u64 = 300;
 
@@ -4329,6 +4331,9 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
         .unwrap_or_default()
         .to_string();
 
+    // The child's own token and its id, as renewed: it renews and ends the
+    // child (R13.21).
+    let held = tokio::sync::Mutex::new((secret.clone(), token_id.clone()));
     let workspace = ctx.workspace().ok();
     let instance = ctx.instance();
     let run = async {
@@ -4376,6 +4381,9 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
             let mut child = cmd
                 .spawn()
                 .with_context(|| format!("cannot run {program}"))?;
+            let ws = workspace.as_deref();
+            let beat_args = ws.map_or_else(|| json!({}), |w| json!({"workspace": w}));
+            child_beat(ctx, &server, &held, &beat_args).await;
             let now = crate::oauth::now();
             let mut renew = renew_at(now, expires_in);
             let mut beat = now + SPAWN_HEARTBEAT as i64;
@@ -4390,8 +4398,15 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
                 }
                 let now = crate::oauth::now();
                 if now >= renew {
-                    renew = match renew_child(ctx, &server, &grant, &parent, &a.seat, &broker).await {
+                    renew = match renew_child(ctx, &server, &a.seat, &held, &broker).await {
                         Ok(at) => at,
+                        Err(e) if refused(&e) => {
+                            // R13.21: a refused renewal stops the broker, so
+                            // the child fails closed; it is not tried again.
+                            broker.stop();
+                            eprintln!("carbon spawn: the server refused to renew the token of child seat {}, so its broker stopped: {}", a.seat, reason(&e));
+                            i64::MAX
+                        }
                         Err(e) => {
                             eprintln!("carbon spawn: could not renew the token of child seat {}: {e:#}; retrying in a minute", a.seat);
                             now + 60
@@ -4399,12 +4414,15 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
                     };
                 }
                 if now >= beat {
-                    let ws = workspace.as_deref();
-                    let args = ws.map_or_else(|| json!({}), |w| json!({"workspace": w}));
-                    let _ = parent_call(ctx, &server, &grant, &parent, "cortex.ground", args.clone()).await;
-                    let current = broker.current.read().await.clone();
-                    if let Ok(c) = quiet_client(ctx, &server, current) {
-                        let _ = c.call_tool("cortex.ground", args).await;
+                    // The session's own token as held: a beat never
+                    // exchanges again (R13.21), so a lapsed session token
+                    // stops nothing.
+                    let token = parent.lock().await.token.clone();
+                    if let Ok(c) = quiet_client(ctx, &server, token) {
+                        let _ = c.call_tool("cortex.ground", beat_args.clone()).await;
+                    }
+                    if renew != i64::MAX {
+                        child_beat(ctx, &server, &held, &beat_args).await;
                     }
                     beat = now + SPAWN_HEARTBEAT as i64;
                 }
@@ -4419,16 +4437,17 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
     .await;
 
     // The child ends with its command, whatever its exit: its seat is
-    // retired, its session closed and its token revoked.
-    let ended = parent_call(
-        ctx,
-        &server,
-        &grant,
-        &parent,
-        "tokens.end_spawn",
-        json!({"token_id": token_id}),
-    )
-    .await;
+    // retired, its session closed and its token revoked. It ends itself, with
+    // its own token (R13.21, R8.17): the session's may be long gone.
+    let (own, own_id) = held.lock().await.clone();
+    let ended = match quiet_client(ctx, &server, own) {
+        Ok(c) => c
+            .call_tool("tokens.end_spawn", json!({"token_id": own_id}))
+            .await
+            .map_err(anyhow::Error::from),
+        Err(e) => Err(e),
+    };
+    let token_id = own_id;
     match &ended {
         Ok(_) => eprintln!(
             "carbon spawn: child seat {} ({seat_key}) ended; its token is revoked",
@@ -4455,38 +4474,29 @@ async fn spawn_cmd(_ctx: &Ctx, _a: SpawnArgs) -> Result<ExitCode> {
     )
 }
 
-/// Renew the child's token (`tokens.spawn` with `renew`): the server mints a
-/// fresh one for the same child seat and session, expiring no later than the
-/// session's current token, and revokes the old one. When the session's
-/// token is near its own end, it is exchanged again first, so the child's
-/// life is never held to it. Answers when to renew next.
+/// Renew the child's token (`tokens.renew`, R8.18, R13.21) with the child's
+/// own current token: the server mints a fresh one for the same child seat
+/// and session, within the grant and not bounded by the session's token,
+/// and revokes the one presented. The fresh token is swapped in atomically
+/// and the replaced one never presented again. Answers when to renew next.
 #[cfg(unix)]
 async fn renew_child(
     ctx: &Ctx,
     server: &str,
-    grant: &str,
-    parent: &tokio::sync::Mutex<auth::Held>,
     seat: &str,
+    held: &tokio::sync::Mutex<(auth::Token, String)>,
     broker: &crate::broker::Broker,
 ) -> Result<i64> {
-    {
-        let mut held = parent.lock().await;
-        let left = held.expires_at - crate::oauth::now();
-        if left < 600 {
-            *held = parent_token(ctx, server, grant, true).await?;
-        }
-    }
-    let v = parent_call(
-        ctx,
-        server,
-        grant,
-        parent,
-        "tokens.spawn",
-        json!({"renew": seat}),
-    )
-    .await?;
+    let mut own = held.lock().await;
+    let v = quiet_client(ctx, server, own.0.clone())?
+        .call_tool("tokens.renew", json!({}))
+        .await?;
     let (secret, expires_in) = spawned_token(&v)?;
-    broker.replace(secret).await;
+    broker.replace(secret.clone()).await;
+    *own = (
+        secret,
+        v["token_id"].as_str().unwrap_or_default().to_string(),
+    );
     if ctx.debug {
         eprintln!(
             "# renewed the token of child seat {seat}: {} for {expires_in} seconds",
@@ -4494,6 +4504,50 @@ async fn renew_child(
         );
     }
     Ok(renew_at(crate::oauth::now(), expires_in))
+}
+
+/// The child's heartbeat (zaru ITEM-988): `seats.whoami` with its own
+/// token renews its session's lease through long local work. Best effort.
+#[cfg(unix)]
+async fn child_beat(
+    ctx: &Ctx,
+    server: &str,
+    held: &tokio::sync::Mutex<(auth::Token, String)>,
+    args: &Value,
+) {
+    let token = held.lock().await.0.clone();
+    if let Ok(c) = quiet_client(ctx, server, token) {
+        let _ = c.call_tool("seats.whoami", args.clone()).await;
+    }
+}
+
+/// True when the server answered a renewal with a refusal, not when it
+/// could not be reached: a refusal is final (R13.21).
+#[cfg(unix)]
+fn refused(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<McpError>().is_some_and(|m| {
+            matches!(
+                m,
+                McpError::Rpc { .. } | McpError::Tool { .. } | McpError::Http { .. }
+            )
+        })
+    })
+}
+
+/// The server's sentence for a refusal.
+#[cfg(unix)]
+fn reason(e: &anyhow::Error) -> String {
+    for c in e.chain() {
+        match c.downcast_ref::<McpError>() {
+            Some(McpError::Rpc { message, .. } | McpError::Tool { message, .. }) => {
+                return message.clone();
+            }
+            Some(other) => return other.to_string(),
+            None => {}
+        }
+    }
+    format!("{e:#}")
 }
 
 /// `carbon mcp proxy` under a broker-backed profile (ADR-0234 D6, amended

@@ -111,7 +111,7 @@ impl Broker {
     }
 
     /// Stop answering; the socket file is the caller's to remove.
-    pub fn stop(self) {
+    pub fn stop(&self) {
         self.task.abort();
     }
 }

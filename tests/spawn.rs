@@ -37,11 +37,22 @@ struct Run {
 /// seconds, renews it as `RENEWED` (refusing `CHILD` from then on), or
 /// refuses the spawn with `refusal`.
 async fn spawn_server(refusal: Option<(i64, &'static str, Value)>, life: i64) -> Mock {
+    spawn_server_with(refusal, None, life).await
+}
+
+/// As [`spawn_server`], refusing each `tokens.renew` with `renew_refusal`.
+async fn spawn_server_with(
+    refusal: Option<(i64, &'static str, Value)>,
+    renew_refusal: Option<(i64, &'static str, Value)>,
+    life: i64,
+) -> Mock {
     let mut tools = CARBON_TOOLS.to_vec();
     tools.extend([
         "tokens.exchange",
         "tokens.spawn",
         "tokens.end_spawn",
+        "tokens.renew",
+        "seats.whoami",
         "items.create",
     ]);
     let revoked = Arc::new(Mutex::new(Vec::new()));
@@ -85,6 +96,35 @@ async fn spawn_server(refusal: Option<(i64, &'static str, Value)>, life: i64) ->
                         "secret": if renewing { RENEWED } else { CHILD }
                     }))
                 }
+                // Carbon SCM R8.18: the child renews itself.
+                ("tokens.renew", _) if renew_refusal.is_some() => {
+                    let (code, message, data) = renew_refusal.clone().unwrap();
+                    Reply::Rpc(code, message.to_string(), data)
+                }
+                ("tokens.renew", _) => {
+                    revoke.lock().unwrap().push(CHILD.to_string());
+                    Reply::Json(json!({
+                        "token_id": RENEWED_ID,
+                        "parent_token_id": "6f1c2a3b-0000-4000-8000-0000000000b2",
+                        "renewed": true,
+                        "replaced_token_id": CHILD_ID,
+                        "seat": {"id": "6f1c2a3b-0000-4000-8000-0000000000f6", "key": "SEAT-9", "label": "worker-a"},
+                        "parent_seat": {"id": "6f1c2a3b-0000-4000-8000-0000000000f7", "label": "coord"},
+                        "session": {"id": "6f1c2a3b-0000-4000-8000-0000000000f8"},
+                        "parent_session": {"id": "6f1c2a3b-0000-4000-8000-0000000000d4"},
+                        "grant": GRANT,
+                        "tools": ["lanes.get", "items.create"],
+                        "expires_in": 3600,
+                        "expires_at": "2099-01-01T00:00:00Z",
+                        "live_children": 1,
+                        "max_children": 2,
+                        "secret": RENEWED
+                    }))
+                }
+                // zaru ITEM-988: the call a child's broker heartbeats its lease with.
+                ("seats.whoami", _) => Reply::Json(json!({
+                    "session": {"id": "6f1c2a3b-0000-4000-8000-0000000000f8", "lease_expires_at": "2099-01-01T00:00:00Z"}
+                })),
                 ("tokens.end_spawn", _) => Reply::Json(json!({
                     "token_id": args["token_id"], "seat": {"key": "SEAT-9"}, "ended": true, "already_ended": false
                 })),
@@ -216,10 +256,18 @@ async fn a_child_outlives_its_first_token_and_ends_on_exit() {
     .await;
     assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
 
-    // The person's credential exchanges; the session's token spawns, renews
-    // and ends the child; the child's calls carry its own token, the
-    // renewed one once its first is renewed, which it never presents again.
-    let b = bearers(&mock);
+    // The person's credential exchanges; the session's token spawns and
+    // ends the child; the child renews itself with its own token (R13.21,
+    // R8.18), and its calls carry its own token, the renewed one once its
+    // first is renewed, which it never presents again. Heartbeats are
+    // read apart.
+    let beats = ["seats.whoami", "cortex.ground"];
+    let all = bearers(&mock);
+    let b: Vec<_> = all
+        .iter()
+        .filter(|(n, _)| !beats.contains(&n.as_str()))
+        .cloned()
+        .collect();
     let calls: Vec<(&str, &str)> = b.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
     let bearer = |t: &str| format!("Bearer {t}");
     assert_eq!(
@@ -229,22 +277,41 @@ async fn a_child_outlives_its_first_token_and_ends_on_exit() {
             ("tokens.spawn", bearer(MINTED).as_str()),
             ("lanes.get", bearer(CHILD).as_str()),
             ("items.create", bearer(CHILD).as_str()),
-            ("tokens.spawn", bearer(MINTED).as_str()),
+            ("tokens.renew", bearer(CHILD).as_str()),
             ("items.create", bearer(RENEWED).as_str()),
             ("items.create", bearer(RENEWED).as_str()),
-            ("tokens.end_spawn", bearer(MINTED).as_str()),
+            ("tokens.end_spawn", bearer(RENEWED).as_str()),
         ],
         "{b:?}"
     );
-    let tc = mock.tool_calls();
+    let tc: Vec<_> = mock
+        .tool_calls()
+        .into_iter()
+        .filter(|(n, _)| !beats.contains(&n.as_str()))
+        .collect();
     assert_eq!(tc[1].1["label"], "worker-a");
     assert_eq!(tc[1].1["harness"], "harness.sh");
     assert_eq!(tc[1].1["tools"], json!(["lanes.get", "items.create"]));
     assert!(tc[1].1.get("workspace").is_none(), "{:?}", tc[1].1);
     assert_eq!(tc[2].1["workspace"], "w-5");
-    assert_eq!(tc[4].1, json!({"renew": "worker-a"}));
+    assert_eq!(tc[4].1, json!({}));
+    // zaru ITEM-988: the broker heartbeats the child's lease with its own
+    // token through seats.whoami, which every child holds, from the start;
+    // never with a call a child may not hold.
+    let child_beats: Vec<&str> = all
+        .iter()
+        .filter(|(n, _)| beats.contains(&n.as_str()))
+        .filter(|(_, t)| *t == bearer(CHILD) || *t == bearer(RENEWED))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert!(
+        !child_beats.is_empty(),
+        "no heartbeat of the child: {all:?}"
+    );
+    assert!(child_beats.iter().all(|n| *n == "seats.whoami"), "{all:?}");
     assert_eq!(tc[6].1["title"], "through MCP");
-    assert_eq!(tc[7].1, json!({"token_id": CHILD_ID}));
+    // R13.21: the child ends itself, with its own token, by its current id.
+    assert_eq!(tc[7].1, json!({"token_id": RENEWED_ID}));
 
     // Its environment, its profile and its MCP config hold no token; the
     // profile names its broker, and the MCP server is the proxy.
@@ -340,6 +407,63 @@ async fn a_child_outlives_its_first_token_and_ends_on_exit() {
         "{err}"
     );
     assert_eq!(mock.requests().len(), before, "a call left without a token");
+}
+
+/// The sentence R8.18 refuses a renewal with when the grant turned spawning off.
+const SPAWN_OFF: &str = "This child's seat grant no longer allows spawning: its children run to their token's end and do not renew.";
+
+#[tokio::test]
+async fn a_refused_renewal_stops_the_broker_and_says_why() {
+    // R13.21: when a renewal is refused, the broker stops answering on the
+    // socket and stops with one sentence naming the child seat and the
+    // server's reason; it does not try again.
+    let mock = spawn_server_with(
+        None,
+        Some((-32002, SPAWN_OFF, json!({"fields": {"renew": "spawn_off"}}))),
+        4,
+    )
+    .await;
+    let work = tempfile::tempdir().unwrap();
+    let out = work.path().join("seen.txt");
+    let script = work.path().join("late.sh");
+    let bin = env!("CARGO_BIN_EXE_carbon");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+sleep 5
+if "{bin}" lane get x 2>> "{out}"; then echo "after=answered" >> "{out}"; else echo "after=refused" >> "{out}"; fi
+exit 0
+"#,
+            out = out.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = script.display().to_string();
+    let (r, _cfg) = carbon(&mock.url, &["spawn", "--seat", "worker-a", "--", &script]).await;
+    let seen = std::fs::read_to_string(&out).unwrap_or_default();
+    assert!(seen.contains("after=refused"), "{seen}");
+    assert!(
+        r.stderr.contains("worker-a") && r.stderr.contains(SPAWN_OFF),
+        "{}",
+        r.stderr
+    );
+    let names: Vec<String> = mock.tool_calls().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        names.iter().filter(|n| *n == "tokens.renew").count(),
+        1,
+        "{names:?}"
+    );
+    assert!(!names.iter().any(|n| n == "lanes.get"), "{names:?}");
+    // The child still ends, with its own token, which the refusal left alive.
+    let b = bearers(&mock);
+    assert_eq!(
+        b.last().map(|(n, t)| (n.as_str(), t.as_str())),
+        Some(("tokens.end_spawn", format!("Bearer {CHILD}").as_str())),
+        "{b:?}"
+    );
 }
 
 #[tokio::test]
@@ -439,10 +563,18 @@ async fn spawn_sends_its_brief_once_and_never_on_a_renewal() {
         json!({"target_kind": "record", "target": "ITEM-12"}),
         "{spawns:?}"
     );
-    assert!(spawns.len() >= 2, "no renewal in the run: {spawns:?}");
-    for renewal in &spawns[1..] {
-        assert!(renewal.get("renew").is_some(), "{renewal}");
-        assert!(renewal.get("brief").is_none(), "{renewal}");
+    // A renewal is tokens.renew (R13.21), which takes no argument: the
+    // brief is sent once, with the spawn.
+    assert_eq!(spawns.len(), 1, "{spawns:?}");
+    let renewals: Vec<Value> = mock
+        .tool_calls()
+        .into_iter()
+        .filter(|(n, _)| n == "tokens.renew")
+        .map(|(_, a)| a)
+        .collect();
+    assert!(!renewals.is_empty(), "no renewal in the run");
+    for renewal in &renewals {
+        assert_eq!(renewal, &json!({}), "{renewal}");
     }
 }
 
