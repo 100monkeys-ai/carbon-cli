@@ -45,6 +45,7 @@ struct St {
     handler: Handler,
     sse: bool,
     server_version: Option<String>,
+    server_info_version: Option<String>,
     blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     accepted: Arc<Vec<String>>,
     revoked: Arc<Mutex<Vec<String>>>,
@@ -63,6 +64,7 @@ pub struct Builder {
     marked: Vec<String>,
     sse: bool,
     server_version: Option<String>,
+    server_info_version: Option<String>,
     accepted: Vec<String>,
     revoked: Arc<Mutex<Vec<String>>>,
 }
@@ -75,6 +77,9 @@ impl Default for Builder {
             marked: Vec::new(),
             sse: false,
             server_version: Some(carbon_cli::mcp::MCP_API_VERSION.to_string()),
+            // The implementer's own version, which is not the Carbon MCP API's
+            // (carbon-scm ADR-0009, Update of 2026-12-20).
+            server_info_version: Some("1.0.0".to_string()),
             accepted: Vec::new(),
             revoked: Arc::new(Mutex::new(Vec::new())),
         }
@@ -117,8 +122,18 @@ impl Builder {
         self
     }
 
+    /// The Carbon MCP API version the server implements, which it answers as
+    /// `_meta["carbon-scm.com/api"]` on `initialize` and on each SCM tool
+    /// (carbon-scm ADR-0009 D2, Update of 2026-12-20); `None` answers no key.
     pub fn server_version(mut self, v: Option<&str>) -> Self {
         self.server_version = v.map(str::to_owned);
+        self
+    }
+
+    /// The server's own version, its `serverInfo.version`: not the Carbon MCP
+    /// API version, whatever it says; `None` answers no version.
+    pub fn server_info_version(mut self, v: Option<&str>) -> Self {
+        self.server_info_version = v.map(str::to_owned);
         self
     }
 
@@ -140,6 +155,7 @@ impl Builder {
             handler: make(base.clone(), blobs.clone()),
             sse: self.sse,
             server_version: self.server_version,
+            server_info_version: self.server_info_version,
             blobs: blobs.clone(),
             accepted: Arc::new(self.accepted),
             revoked: self.revoked,
@@ -268,14 +284,18 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
     let id = msg.get("id").cloned();
     if method == "initialize" {
         let mut server_info = json!({"name": "mock-carbon"});
-        if let Some(v) = &st.server_version {
+        if let Some(v) = &st.server_info_version {
             server_info["version"] = json!(v);
         }
-        let res = json!({"jsonrpc": "2.0", "id": id, "result": {
+        let mut result = json!({
             "protocolVersion": "2025-06-18",
             "capabilities": {"tools": {}},
             "serverInfo": server_info,
-        }});
+        });
+        if let Some(v) = &st.server_version {
+            result["_meta"] = json!({carbon_cli::catalog::API_META_KEY: v});
+        }
+        let res = json!({"jsonrpc": "2.0", "id": id, "result": result});
         return reply(&st, res, Some(("mcp-session-id", SESSION)));
     }
     if hdrs.get("mcp-session-id").map(String::as_str) != Some(SESSION) {

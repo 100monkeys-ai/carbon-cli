@@ -5,7 +5,9 @@
 //! prompt (ADR-0009 D1). A server marks each of them in `tools/list` with
 //! `_meta["carbon-scm.com/api"]` set to the API version it serves, and marks
 //! no other tool so (D2). A catalog is the `initialize` answer's protocol
-//! version and `serverInfo`, and every tool `tools/list` marks, with its
+//! version, `serverInfo` (the server's own name and version) and the API
+//! version it implements, its `_meta["carbon-scm.com/api"]` (ADR-0009,
+//! Update of 2026-12-20), and every tool `tools/list` marks, with its
 //! schemas; a server's other tools, resources and prompts are its own and
 //! are not in it. `carbon api catalog` captures it; this module gives it one
 //! canonical form, so that two captures of the same catalog are the same
@@ -302,7 +304,7 @@ pub fn build(c: &Captured) -> Value {
         .map(api_tool)
         .collect();
     let info = c.init.get("serverInfo").cloned().unwrap_or(json!({}));
-    let advertised = info.get("version").and_then(Value::as_str);
+    let advertised = crate::mcp::server_api_version(&c.init);
     let api_version = advertised
         .filter(|v| parse_semver(v).is_some())
         .map(|v| v.trim_start_matches('v').to_string());
@@ -426,7 +428,7 @@ pub fn check(bytes: &str, client: &str) -> Check {
             "api_version is {a}, but this carbon speaks Carbon MCP API {client}"
         )),
         None => out.notes.push(format!(
-            "no api_version: the server advertised {} as serverInfo.version, not a Carbon MCP API version (ADR-0004 D3 pending)",
+            "no api_version: the server (serverInfo.version {}) advertised no Carbon MCP API version as its initialize _meta[\"carbon-scm.com/api\"] (carbon-scm ADR-0009 D2)",
             v.pointer("/server/version")
                 .and_then(Value::as_str)
                 .unwrap_or("nothing")
@@ -727,7 +729,7 @@ mod tests {
             json!({"name": "vendor.thing", "description": "Not the API.", "inputSchema": {}}),
         );
         Captured {
-            init: json!({"protocolVersion": "2025-11-25", "serverInfo": {"name": "s", "version": version}}),
+            init: json!({"protocolVersion": "2025-11-25", "serverInfo": {"name": "s", "version": version}, "_meta": {API_META_KEY: version}}),
             tools: listed,
         }
     }
@@ -865,6 +867,19 @@ mod tests {
         ));
         assert_ne!(a["catalog_sha256"], c["catalog_sha256"]);
         assert_eq!(a["catalog_sha256"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn the_api_version_is_the_initialize_meta_not_server_info() {
+        // carbon-scm ADR-0009, Update of 2026-12-20: serverInfo is the
+        // implementer's own; the API version is _meta["carbon-scm.com/api"].
+        let mut c = all_scm("4.0.0");
+        c.init = json!({"protocolVersion": "2025-11-25", "serverInfo": {"name": "carbon-forge", "version": "1.0.0"}, "_meta": {API_META_KEY: "4.0.0"}});
+        let cat = build(&c);
+        assert_eq!(cat["api_version"], "4.0.0");
+        assert_eq!(cat["server"]["version"], "1.0.0");
+        c.init = json!({"protocolVersion": "2025-11-25", "serverInfo": {"name": "old", "version": "4.0.0"}});
+        assert!(build(&c)["api_version"].is_null());
     }
 
     #[test]

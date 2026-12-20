@@ -179,7 +179,8 @@ pub enum Compat {
     ServerOlder { server: String },
     /// A different major version.
     MajorMismatch { server: String },
-    /// `serverInfo.version` is absent or not a semantic version.
+    /// The `initialize` result's `_meta["carbon-scm.com/api"]` is absent or
+    /// not a semantic version.
     NotAdvertised { server: Option<String> },
 }
 
@@ -234,9 +235,9 @@ pub fn compat_warning(verdict: &Compat, client: &str) -> Option<String> {
         )),
         Compat::NotAdvertised { server } => Some(match server {
             Some(v) => format!(
-                "warning: the server does not advertise a Carbon MCP API version (serverInfo.version is {v:?}); proceeding"
+                "warning: the server does not advertise a Carbon MCP API version (its initialize _meta[\"carbon-scm.com/api\"] is {v:?}); proceeding"
             ),
-            None => "warning: the server does not advertise a Carbon MCP API version (no serverInfo.version); proceeding".to_string(),
+            None => "warning: the server does not advertise a Carbon MCP API version (no _meta[\"carbon-scm.com/api\"] on its initialize answer); proceeding".to_string(),
         }),
     }
 }
@@ -306,7 +307,7 @@ impl McpClient {
                 if let Some(v) = result.get("protocolVersion").and_then(Value::as_str) {
                     *self.protocol_version.lock().expect("protocol lock") = Some(v.to_string());
                 }
-                let verdict = compat(MCP_API_VERSION, server_version(&result));
+                let verdict = compat(MCP_API_VERSION, server_api_version(&result));
                 if let Compat::MajorMismatch { server } = &verdict {
                     if !self.opts.ignore_version {
                         return Err(McpError::Incompatible {
@@ -320,7 +321,7 @@ impl McpClient {
                 } else if let Some(w) = compat_warning(&verdict, MCP_API_VERSION) {
                     // ADR-0004 D4 "warn once": once per server and advertised
                     // version, not on every invocation; --debug always shows it.
-                    let key = server_version(&result).unwrap_or("-");
+                    let key = server_api_version(&result).unwrap_or("-");
                     if self.opts.debug || notices::first_time(&self.opts.endpoint, key) {
                         eprintln!("{w}");
                     }
@@ -331,10 +332,10 @@ impl McpClient {
             .await
     }
 
-    /// The server's advertised version (`serverInfo.version`) and the verdict.
+    /// The Carbon MCP API version the server implements (`server_api_version`) and the verdict.
     pub async fn version_check(&self) -> Result<(Option<String>, Compat), McpError> {
         let init = self.initialize().await?;
-        let server = server_version(init).map(str::to_owned);
+        let server = server_api_version(init).map(str::to_owned);
         let verdict = compat(MCP_API_VERSION, server.as_deref());
         Ok((server, verdict))
     }
@@ -607,10 +608,13 @@ impl McpClient {
     }
 }
 
-/// `serverInfo.version` of an `initialize` result.
-pub fn server_version(init: &Value) -> Option<&str> {
-    init.get("serverInfo")
-        .and_then(|s| s.get("version"))
+/// The Carbon MCP API version an `initialize` result says the server
+/// implements: its `_meta["carbon-scm.com/api"]`, the key each SCM tool
+/// carries (carbon-scm ADR-0009 D2, Update of 2026-12-20). `serverInfo` is
+/// the server's own name and version, never read as the API's.
+pub fn server_api_version(init: &Value) -> Option<&str> {
+    init.get("_meta")
+        .and_then(|m| m.get(crate::catalog::API_META_KEY))
         .and_then(Value::as_str)
 }
 

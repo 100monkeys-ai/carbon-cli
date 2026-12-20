@@ -118,8 +118,11 @@ the `api_version` of its `api/catalog.json`. `carbon --version` prints both:
 carbon 3.2.0 (Carbon MCP API 4.0.0)
 ```
 
-After `initialize`, `carbon` reads the server's `serverInfo.version` and
-compares it with the Carbon MCP API version it speaks:
+After `initialize`, `carbon` reads the Carbon MCP API version the server
+implements, its `initialize` answer's `_meta["carbon-scm.com/api"]`, and
+compares it with the Carbon MCP API version it speaks. `serverInfo.version`
+is the server's own version (Carbon Forge answers its own API version there)
+and is never read as the API's:
 
 | Server advertises | What carbon does |
 | --- | --- |
@@ -127,7 +130,7 @@ compares it with the Carbon MCP API version it speaks:
 | same MAJOR, newer MINOR/PATCH | warns once on stderr (*`carbon upgrade` installs the newest carbon that speaks it*) and proceeds |
 | same MAJOR, older | warns once and proceeds; typed commands still check the server's `tools/list` |
 | another MAJOR | refuses, naming the release that speaks the server's MAJOR and the command that installs it (`carbon upgrade --to X.Y.Z`); `--ignore-version` proceeds anyway, at your own risk |
-| no semantic version (e.g. a git SHA) | warns once that the server does not advertise a Carbon MCP API version, and proceeds |
+| no `_meta["carbon-scm.com/api"]`, or not a semantic version | warns once that the server does not advertise a Carbon MCP API version, and proceeds |
 
 "Once" means once per server and advertised version, not once per command:
 carbon remembers the notices it has shown in `<user cache dir>/carbon/version-notices`

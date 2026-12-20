@@ -191,6 +191,35 @@ fn bump(delta: (i64, i64, i64)) -> String {
     )
 }
 
+// carbon-scm ADR-0009, Update of 2026-12-20 (zaru ITEM-1058): the Carbon MCP
+// API version a server implements is the initialize result's
+// _meta["carbon-scm.com/api"]; serverInfo.version is the server's own.
+#[tokio::test]
+async fn the_api_version_is_read_from_initialize_meta_not_server_info() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .server_version(Some(carbon_cli::mcp::MCP_API_VERSION))
+        .server_info_version(Some("1.0.0"))
+        .start(|_, _| echo())
+        .await;
+    let (server, v) = client(&mock.url, false).version_check().await.unwrap();
+    assert_eq!(server.as_deref(), Some(carbon_cli::mcp::MCP_API_VERSION));
+    assert!(matches!(v, Compat::Equal { .. }), "{v:?}");
+}
+
+#[tokio::test]
+async fn a_server_answering_only_server_info_version_advertises_no_api_version() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .server_version(None)
+        .server_info_version(Some(carbon_cli::mcp::MCP_API_VERSION))
+        .start(|_, _| echo())
+        .await;
+    let (server, v) = client(&mock.url, false).version_check().await.unwrap();
+    assert_eq!(server, None);
+    assert_eq!(v, Compat::NotAdvertised { server: None });
+}
+
 #[tokio::test]
 async fn version_equal() {
     let v = verdict_for(Some(carbon_cli::mcp::MCP_API_VERSION), false)

@@ -85,10 +85,11 @@ subject, breaking, detail}]}`. `CARBON_SITE_URL` names another site.
 }
 ```
 
-- `api_version` is the server's `serverInfo.version` when that is a semantic
-  version, and `null` when it is not. A server from before ADR-0004 D3
-  advertises its build (a git SHA) instead; that value stays in
-  `server.version`.
+- `api_version` is the Carbon MCP API version the server implements, its
+  `initialize` answer's `_meta["carbon-scm.com/api"]`, when that is a
+  semantic version, and `null` when it is not or is absent (carbon-scm
+  ADR-0009, Update of 2026-12-20). `server` is the server's own
+  `serverInfo`: its name and its own version, not the API's.
 - `protocol_version` is the MCP protocol version `initialize` answered.
 - `tools` are exactly the tools the server marked, each as it was listed
   without the marker. `resources` and `prompts` are always empty: the API
