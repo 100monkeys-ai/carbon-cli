@@ -1559,8 +1559,33 @@ impl Ctx {
     }
 }
 
-/// The binary's entry point.
+/// The stack the CLI runs on. Windows gives a process's main thread 1 MiB,
+/// and a debug build's `carbon reference` needs more than that there (between
+/// 1 and 2 MiB at 3.1.0): the parser and the one future that runs every
+/// command live on it. 8 MiB is the main stack Linux gives, the same on every
+/// platform.
+pub const STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// The binary's entry point: the CLI runs on a thread with [`STACK_BYTES`]
+/// of stack, not on the platform's main thread.
 pub fn main() -> ExitCode {
+    let thread = std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(STACK_BYTES)
+        .spawn(run_main);
+    match thread {
+        Ok(handle) => match handle.join() {
+            Ok(code) => code,
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
+        Err(e) => {
+            eprintln!("error: cannot start the CLI's thread: {e}");
+            ExitCode::from(EXIT_ERROR)
+        }
+    }
+}
+
+fn run_main() -> ExitCode {
     let mut command = Cli::command();
     let found = crate::extension::list(crate::extension::path_var().as_deref());
     if !found.is_empty() {

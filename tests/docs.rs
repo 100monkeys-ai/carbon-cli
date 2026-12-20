@@ -17,7 +17,12 @@ fn the_reference_is_what_the_parser_says() {
         .env("CARBON_KEYRING", "off")
         .output()
         .unwrap();
-    assert!(out.status.success());
+    assert!(
+        out.status.success(),
+        "carbon reference: {}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     let now = String::from_utf8(out.stdout).unwrap();
     let file = std::fs::read_to_string(root().join("docs/reference.md")).unwrap();
     assert!(
@@ -284,7 +289,12 @@ fn the_cli_surface_is_what_the_parser_says() {
         .env("CARBON_KEYRING", "off")
         .output()
         .unwrap();
-    assert!(out.status.success());
+    assert!(
+        out.status.success(),
+        "carbon reference --surface: {}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     let now = String::from_utf8(out.stdout).unwrap();
     let file = std::fs::read_to_string(root().join("cli-surface.json")).unwrap();
     assert!(
