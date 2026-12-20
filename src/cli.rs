@@ -1476,6 +1476,7 @@ impl Ctx {
     }
 
     async fn session_in(&self, workspace: String) -> Result<Session> {
+        note_workspace(&workspace);
         let client = self.client().await?;
         Ok(Session::new(client, workspace, self.instance()))
     }
@@ -1597,7 +1598,57 @@ fn report_error(e: &anyhow::Error, as_json: bool) {
         eprintln!(
             "hint: this token's permissions don't reach that workspace; `carbon auth status --check` shows how you are signed in. Widen the token's reach in Carbon Forge (Settings, API tokens), or use a credential that reaches it"
         );
+        if let Some(line) = reach_line() {
+            eprintln!("hint: {line}");
+        }
     }
+}
+
+/// What a refusal of a workspace out of reach names (carbon-scm ITEM-4,
+/// spec 0.5): the profile and server this run used, the workspace it acted
+/// in, and the configured profiles set to that workspace, read from the
+/// config with no server call.
+struct Reach {
+    profile: String,
+    server: String,
+    workspace: std::sync::Mutex<Option<String>>,
+    /// Every configured profile: its name, workspace and server.
+    profiles: Vec<(String, Option<String>, String)>,
+}
+
+static REACH: std::sync::OnceLock<Reach> = std::sync::OnceLock::new();
+
+/// Record the workspace a call is about to act in.
+fn note_workspace(workspace: &str) {
+    if let Some(r) = REACH.get() {
+        if let Ok(mut w) = r.workspace.lock() {
+            *w = Some(workspace.to_string());
+        }
+    }
+}
+
+/// The sentence naming what an out-of-reach refusal was about, when known.
+fn reach_line() -> Option<String> {
+    let r = REACH.get()?;
+    let w = r.workspace.lock().ok()?.clone()?;
+    let set: Vec<String> = r
+        .profiles
+        .iter()
+        .filter(|(name, ws, _)| *name != r.profile && ws.as_deref() == Some(w.as_str()))
+        .map(|(name, _, server)| format!("`{name}` at {server}"))
+        .collect();
+    let others = if set.is_empty() {
+        format!("no configured profile is set to workspace {w}")
+    } else {
+        format!(
+            "profiles set to workspace {w}: {} (pass --profile <name>)",
+            set.join(", ")
+        )
+    };
+    Some(format!(
+        "workspace {w} is out of reach of profile `{}` at {}; {others}",
+        r.profile, r.server
+    ))
 }
 
 /// Run a parsed command line.
@@ -1667,6 +1718,21 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         config,
         config_path,
     };
+    let _ = REACH.set(Reach {
+        profile: ctx.profile.clone(),
+        server: ctx.server(),
+        workspace: std::sync::Mutex::new(ctx.workspace().ok()),
+        profiles: ctx
+            .config
+            .names()
+            .into_iter()
+            .map(|n| {
+                let s = ctx.config.settings(&n).unwrap_or_default();
+                let server = server_of(&s);
+                (n, s.workspace, server)
+            })
+            .collect(),
+    });
     match cli.command {
         Command::Auth { cmd } => auth_cmd(&ctx, cmd).await,
         Command::Config { cmd } => config_cmd(&ctx, cmd).await,
@@ -5386,6 +5452,9 @@ async fn call_cmd(ctx: &Ctx, a: CallArgs) -> Result<ExitCode> {
         .find(|t| t.name == a.tool || t.name == a.tool.replace('.', "_"))
         .and_then(|t| t.input_schema.clone());
     let args = call_arguments(map, schema.as_ref(), workspace, ctx.instance())?;
+    if let Some(w) = args.get("workspace").and_then(Value::as_str) {
+        note_workspace(w);
+    }
     let v = client.call_tool(&a.tool, Value::Object(args)).await?;
     println!("{}", output::json(&v));
     ok()

@@ -253,6 +253,76 @@ async fn a_refused_workspace_says_the_tokens_permissions_dont_reach_it() {
     assert!(!r.stderr.contains("don't reach"), "{}", r.stderr);
 }
 
+/// carbon-scm ITEM-4: a workspace out of reach is refused naming the
+/// profile and server the call used, and the configured profiles set to that
+/// workspace, read from the config with no server call.
+#[tokio::test]
+async fn an_out_of_reach_workspace_names_the_profile_server_and_profiles_set_to_it() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| {
+            handler(|_, _| Reply::Error("You are not a member of that workspace.".into()))
+        })
+        .await;
+    let (_tmp, cfg) = config_with(
+        "workspace = \"w-a\"\n\n[profiles.ops]\nserver = \"https://ops.invalid/api/mcp\"\nworkspace = \"w-b\"\n\n[profiles.other]\nworkspace = \"w-c\"\n",
+    );
+    let r = carbon(
+        &mock.url,
+        &["-w", "w-b", "lane", "get", "x"],
+        &[("CARBON_CONFIG", cfg.as_str())],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr.contains(&format!(
+            "workspace w-b is out of reach of profile `default` at {}",
+            mock.url
+        )),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr
+            .contains("profiles set to workspace w-b: `ops` at https://ops.invalid/api/mcp"),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stderr.contains("`other`"), "{}", r.stderr);
+    // Exactly one call: the profiles come from the config, not the server.
+    assert_eq!(mock.tool_calls().len(), 1);
+    // No profile set to it: the refusal says so.
+    let r = carbon(
+        &mock.url,
+        &["-w", "w-z", "lane", "get", "x"],
+        &[("CARBON_CONFIG", cfg.as_str())],
+    )
+    .await;
+    assert!(
+        r.stderr
+            .contains("no configured profile is set to workspace w-z"),
+        "{}",
+        r.stderr
+    );
+    // `carbon call` names the workspace its arguments name.
+    let r = carbon(
+        &mock.url,
+        &[
+            "call",
+            "lanes.get",
+            "{\"workspace\":\"w-b\",\"label\":\"x\"}",
+        ],
+        &[("CARBON_CONFIG", cfg.as_str())],
+    )
+    .await;
+    assert!(
+        r.stderr
+            .contains("workspace w-b is out of reach of profile `default`"),
+        "{}",
+        r.stderr
+    );
+}
+
 const GROUNDING_TOOLS: &[&str] = &["workspaces.update_grounding", "cortex.update_grounding"];
 
 const WS: &str = "7b0f6c1e-3a52-4c8e-9d41-2f6a8e5b9c10";
