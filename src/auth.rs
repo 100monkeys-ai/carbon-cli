@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::io::{BufRead, IsTerminal};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -21,6 +22,10 @@ pub const DEFAULT_PROFILE: &str = "default";
 pub const TOKEN_ENV: &str = "CARBON_TOKEN";
 /// Set to `off` to never consult the OS keychain (useful in CI).
 pub const KEYRING_ENV: &str = "CARBON_KEYRING";
+/// Seconds one OS keychain call may take before carbon stops (zaru ITEM-943).
+pub const KEYCHAIN_TIMEOUT_ENV: &str = "CARBON_KEYCHAIN_TIMEOUT";
+/// The bound on one OS keychain call unless `CARBON_KEYCHAIN_TIMEOUT` sets one.
+pub const KEYCHAIN_TIMEOUT_DEFAULT_SECS: u64 = 10;
 
 /// A bearer token. Its `Debug` and `Display` never show the value.
 #[derive(Clone, PartialEq, Eq)]
@@ -211,13 +216,61 @@ fn delete_in(store: &dyn CredStore, server: &str, profile: Option<&str>) -> Resu
     store.delete(&account(server, profile))
 }
 
+/// How long one OS keychain call may take: `CARBON_KEYCHAIN_TIMEOUT`
+/// seconds, 10 by default.
+pub fn keychain_timeout() -> Result<Duration> {
+    match std::env::var(KEYCHAIN_TIMEOUT_ENV) {
+        Ok(v) if !v.trim().is_empty() => match v.trim().parse::<u64>() {
+            Ok(s @ 1..=600) => Ok(Duration::from_secs(s)),
+            _ => bail!("{KEYCHAIN_TIMEOUT_ENV} is a whole number of seconds from 1 to 600."),
+        },
+        _ => Ok(Duration::from_secs(KEYCHAIN_TIMEOUT_DEFAULT_SECS)),
+    }
+}
+
+/// An OS keychain that did not answer within its bound (zaru ITEM-943): a
+/// locked keyring waits on an unlock prompt that, with no desktop session to
+/// show it, never comes.
+#[derive(Debug)]
+pub struct KeychainStalled {
+    pub after: Duration,
+}
+
+impl fmt::Display for KeychainStalled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the OS keychain did not answer within {} s: it is locked, or its service is not answering, and is waiting on an unlock prompt no one can see here. Unlock it (on Linux, `gnome-keyring-daemon --replace --unlock` reads the keyring password on stdin; or sign in to a desktop session), then run carbon again. Without a keychain, pass the token in CARBON_TOKEN or with --token-stdin, and set CARBON_KEYRING=off.",
+            self.after.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for KeychainStalled {}
+
+/// One OS keychain call, bounded by `timeout`. A stalled call's blocking
+/// thread is left behind: the run ends without waiting for it.
+async fn bounded_in<T: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(f)).await {
+        Ok(joined) => joined?,
+        Err(_) => Err(anyhow!(KeychainStalled { after: timeout })),
+    }
+}
+
+async fn bounded<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    bounded_in(keychain_timeout()?, f).await
+}
+
 /// What the keychain holds for a server: a token or an OAuth grant.
 pub async fn keychain_get(server: &str, profile: Option<&str>) -> Result<Option<Stored>> {
     if !keychain_enabled() {
         return Ok(None);
     }
     let (server, profile) = (server.to_string(), profile.map(str::to_owned));
-    tokio::task::spawn_blocking(move || {
+    bounded(move || {
         Ok(match get_in(&OsKeychain, &server, profile.as_deref())? {
             Some(p) => Some(match crate::oauth::Grant::from_json(&p) {
                 Some(g) => Stored::Oauth(g),
@@ -226,7 +279,7 @@ pub async fn keychain_get(server: &str, profile: Option<&str>) -> Result<Option<
             None => None,
         })
     })
-    .await?
+    .await
 }
 
 async fn keychain_put(server: &str, profile: Option<&str>, secret: String) -> Result<()> {
@@ -234,8 +287,7 @@ async fn keychain_put(server: &str, profile: Option<&str>, secret: String) -> Re
         bail!("the OS keychain is turned off ({KEYRING_ENV}); use CARBON_TOKEN instead");
     }
     let (server, profile) = (server.to_string(), profile.map(str::to_owned));
-    tokio::task::spawn_blocking(move || put_in(&OsKeychain, &server, profile.as_deref(), secret))
-        .await?
+    bounded(move || put_in(&OsKeychain, &server, profile.as_deref(), secret)).await
 }
 
 /// Store a token in the keychain for a server and profile.
@@ -259,7 +311,7 @@ pub async fn keychain_delete(server: &str, profile: Option<&str>) -> Result<bool
         bail!("the OS keychain is turned off ({KEYRING_ENV})");
     }
     let (server, profile) = (server.to_string(), profile.map(str::to_owned));
-    tokio::task::spawn_blocking(move || delete_in(&OsKeychain, &server, profile.as_deref())).await?
+    bounded(move || delete_in(&OsKeychain, &server, profile.as_deref())).await
 }
 
 /// A token exchanged under a grant-backed profile's seat grant (Carbon Forge
@@ -291,10 +343,7 @@ pub async fn held_get(server: &str, profile: &str) -> Option<Held> {
         return None;
     }
     let acct = held_account(server, profile);
-    let raw = tokio::task::spawn_blocking(move || OsKeychain.get(&acct))
-        .await
-        .ok()?
-        .ok()??;
+    let raw = bounded(move || OsKeychain.get(&acct)).await.ok()??;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     Some(Held {
         token: Token::new(v.get("access_token")?.as_str()?).ok()?,
@@ -312,7 +361,7 @@ pub async fn held_set(server: &str, profile: &str, held: &Held) {
     let secret =
         serde_json::json!({"access_token": held.token.expose(), "expires_at": held.expires_at})
             .to_string();
-    let _ = tokio::task::spawn_blocking(move || OsKeychain.set(&acct, &secret)).await;
+    let _ = bounded(move || OsKeychain.set(&acct, &secret)).await;
 }
 
 /// Drop a grant-backed profile's held token; answers whether one was there.
@@ -321,10 +370,7 @@ pub async fn held_delete(server: &str, profile: &str) -> bool {
         return false;
     }
     let acct = held_account(server, profile);
-    matches!(
-        tokio::task::spawn_blocking(move || OsKeychain.delete(&acct)).await,
-        Ok(Ok(true))
-    )
+    matches!(bounded(move || OsKeychain.delete(&acct)).await, Ok(true))
 }
 
 /// Resolve the token for one invocation: `--token-stdin`, then
@@ -381,6 +427,9 @@ pub async fn resolve(server: &str, profile: Option<&str>, token_stdin: bool) -> 
             }
         }
         Ok(None) => none(None),
+        // A stalled keychain stops the run with its sentence: going on with
+        // no token would only answer the server's 401 in its place.
+        Err(e) if e.downcast_ref::<KeychainStalled>().is_some() => return Err(e),
         Err(e) => none(Some(e.to_string())),
     })
 }
@@ -518,5 +567,60 @@ mod tests {
             Some("agent-token")
         );
         assert!(!delete_in(&store, SERVER, Some("release")).unwrap());
+    }
+
+    /// zaru ITEM-943: every keychain call is bounded, and its stall says the
+    /// keychain is locked or not answering, how to unlock it, and the ways
+    /// round it the reference client gives (CARBON_TOKEN, --token-stdin).
+    #[tokio::test]
+    async fn a_keychain_call_that_never_answers_stops_at_its_bound_saying_how_to_unlock() {
+        let started = std::time::Instant::now();
+        // The test's runtime waits for the stalled thread when it drops, so
+        // the stall here is long beside the bound but short beside a hang.
+        let e = bounded_in(Duration::from_secs(1), || {
+            std::thread::sleep(Duration::from_secs(4));
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(e.downcast_ref::<KeychainStalled>().is_some());
+        let said = e.to_string();
+        for part in [
+            "the OS keychain did not answer within 1 s",
+            "locked",
+            "Unlock it",
+            "CARBON_TOKEN",
+            "--token-stdin",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keychain_call_that_answers_answers_as_before() {
+        let store = MemStore::default();
+        put_in(&store, SERVER, None, "kept-token".into()).unwrap();
+        let got = bounded_in(Duration::from_secs(1), move || get_in(&store, SERVER, None))
+            .await
+            .unwrap();
+        assert_eq!(got.as_deref(), Some("kept-token"));
+    }
+
+    #[test]
+    fn the_keychain_bound_is_whole_seconds_from_1_to_600() {
+        // The env is process-wide: this is the one test that sets it.
+        for (v, want) in [
+            ("", Some(10)),
+            ("1", Some(1)),
+            ("600", Some(600)),
+            ("0", None),
+            ("601", None),
+            ("x", None),
+        ] {
+            unsafe { std::env::set_var(KEYCHAIN_TIMEOUT_ENV, v) };
+            assert_eq!(keychain_timeout().ok().map(|d| d.as_secs()), want, "{v:?}");
+        }
+        unsafe { std::env::remove_var(KEYCHAIN_TIMEOUT_ENV) };
     }
 }

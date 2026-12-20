@@ -3377,3 +3377,118 @@ async fn decision_link_and_unlink_are_one_call_each() {
     .await;
     assert_ne!(r.code, 0);
 }
+
+/// Run the binary with the OS keychain reached through `bus`, no token in
+/// the environment, and a config directory of its own; killed after 30 s so
+/// a hang fails the test rather than holding it.
+#[cfg(target_os = "linux")]
+fn carbon_on_bus(
+    server: &str,
+    bus: &str,
+    config_dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    stdin: &str,
+) -> (Option<i32>, String, std::time::Duration) {
+    use std::io::Write as _;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_carbon"));
+    cmd.args(args)
+        .env_remove("CARBON_TOKEN")
+        .env_remove("CARBON_KEYRING")
+        .env_remove("CARBON_WORKSPACE")
+        .env_remove("CARBON_PROFILE")
+        .env("CARBON_SERVER", server)
+        .env("DBUS_SESSION_BUS_ADDRESS", bus)
+        .env("CARBON_CONFIG", config_dir.join("config.toml"))
+        .env("CARBON_CACHE_DIR", fresh_cache_dir())
+        .env("CARBON_SITE_URL", "http://127.0.0.1:9")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let started = std::time::Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut err = String::new();
+            use std::io::Read as _;
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .unwrap();
+            return (status.code(), err, started.elapsed());
+        }
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (None, "carbon hung".into(), started.elapsed());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// A session bus that accepts every connection and never says a byte: an
+/// OS keychain that never answers, as a locked keyring waiting on an unlock
+/// prompt no one can answer does.
+#[cfg(target_os = "linux")]
+fn silent_bus(dir: &Path) -> String {
+    let sock = dir.join("bus");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for c in listener.incoming() {
+            held.push(c);
+        }
+    });
+    format!("unix:path={}", sock.display())
+}
+
+/// zaru ITEM-943: a keychain that never answers is bounded. The call exits
+/// 1 within the bound, saying the keychain is locked or not answering and
+/// how to unlock it, and no request leaves for want of the token.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_keychain_that_never_answers_exits_within_its_bound_naming_the_way_out() {
+    let mock = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bus = silent_bus(dir.path());
+    let (server, d) = (mock.url.clone(), dir.path().to_path_buf());
+    let (code, stderr, took) = tokio::task::spawn_blocking(move || {
+        carbon_on_bus(
+            &server,
+            &bus,
+            &d,
+            &["-w", "ws-9", "ground"],
+            &[("CARBON_KEYCHAIN_TIMEOUT", "1")],
+            "",
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "{took:?}: {stderr}"
+    );
+    assert!(
+        stderr.contains("the OS keychain did not answer within 1 s"),
+        "{stderr}"
+    );
+    for way_out in ["locked", "Unlock it", "CARBON_TOKEN", "--token-stdin"] {
+        assert!(stderr.contains(way_out), "{way_out}: {stderr}");
+    }
+    assert!(
+        mock.requests().is_empty(),
+        "no request leaves without the token"
+    );
+}

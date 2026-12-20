@@ -2085,6 +2085,7 @@
       "CARBON_CACHE_DIR": "the cache directory (version notices)",
       "CARBON_CONFIG": "the config file's path",
       "CARBON_INSTANCE": "named by the parser (an option's value)",
+      "CARBON_KEYCHAIN_TIMEOUT": "seconds one OS keychain call may take before carbon stops, saying how to unlock it; 10 by default",
       "CARBON_KEYRING": "`off` keeps carbon away from the OS keychain",
       "CARBON_PROFILE": "named by the parser (an option's value)",
       "CARBON_SERVER": "named by the parser (an option's value)",

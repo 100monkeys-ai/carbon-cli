@@ -1537,6 +1537,9 @@ pub fn main() -> ExitCode {
             ok => ok,
         }
     });
+    // A keychain call that stalled past its bound (zaru ITEM-943) still holds
+    // a blocking thread; the run ends without waiting for it.
+    runtime.shutdown_background();
     match result {
         Ok(code) => code,
         Err(e) => {

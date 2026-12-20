@@ -264,6 +264,14 @@ Set
 `CARBON_KEYRING=off` where no keychain exists. `--debug` prints every request
 and response with `Authorization` redacted.
 
+Each call to the OS keychain may take 10 seconds (`CARBON_KEYCHAIN_TIMEOUT`
+sets another bound, 1 to 600). A keychain that is locked, or whose service is
+not answering, waits on an unlock prompt that on a machine with no desktop
+session no one can see; carbon then stops with exit 1 and says so. Unlock it
+(on Linux, `gnome-keyring-daemon --replace --unlock` reads the keyring
+password on stdin), or pass the token in `CARBON_TOKEN` or with
+`--token-stdin` and set `CARBON_KEYRING=off`.
+
 ## Configure
 
 ```sh

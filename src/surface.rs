@@ -38,6 +38,10 @@ pub const READS_ENV: &[(&str, &str)] = &[
         "CARBON_KEYRING",
         "`off` keeps carbon away from the OS keychain",
     ),
+    (
+        "CARBON_KEYCHAIN_TIMEOUT",
+        "seconds one OS keychain call may take before carbon stops, saying how to unlock it; 10 by default",
+    ),
     ("CARBON_CONFIG", "the config file's path"),
     ("CARBON_CACHE_DIR", "the cache directory (version notices)"),
     (
