@@ -1,6 +1,6 @@
 {
   "api_version": "2.1.0",
-  "catalog_sha256": "eed389f42ae18699bd2b10aa7b08951d646b0af573646cf53383888c5ce5d98c",
+  "catalog_sha256": "c23bb0d76623c42d9686a66d30b01ae204162c8da6142061594fde659dc330f8",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -1845,7 +1845,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "A lane's conflicts, each whole: the patch, its base section, the trunk's section now, each changeset since, its lane, the lane's composed section and, for a merged patch, moved_by: the receiving lane's patches that moved it; for a tree or library entry, digests, sizes, deltas and, for code, symbol_sections. By label or lane_id; paged. Details: https://carbon-scm.com/docs/api/lanes",
+      "description": "A lane's conflicts, each whole: the patch, its base section, the trunk's section now, each changeset since, its lane, the lane's composed section and, for a merged patch, moved_by: the receiving lane's patches that moved it; for a tree or library entry, digests, sizes, deltas and, for code, symbol_sections. By label/lane_id; paged; and rule_conflicts. Details: https://carbon-scm.com/docs/api/lanes",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -2063,7 +2063,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Read one lane by `label` (open first, else latest closed; `status` picks among lanes sharing it) or `lane_id`: status, what closed it, owner, patches, and conflicts with trunk now: a conflict exists only where a patch no longer applies or its entity is gone; a moved section is noted in `sections_moved`. `landable`: open, no conflict. Details: https://carbon-scm.com/docs/api/lanes",
+      "description": "Read one lane by `label` (open first, else latest closed; `status` picks among lanes sharing it) or `lane_id`: status, what closed it, owner, patches, and conflicts with trunk now: a conflict exists only where a patch no longer applies or its entity is gone; a moved section is noted in `sections_moved`. `landable`: open, no (rule_)conflict. Details: https://carbon-scm.com/docs/api/lanes",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -2160,7 +2160,7 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Land an open lane: replay every patch onto the current trunk as one changeset whose intent is `intent` under the lane's label, then mark the lane landed. Refused whole, nothing written, on a conflict (the error lists each), a lane not open, and an owned lane to anyone but its owner. `dry_run` predicts; an admin's `override` waives rules (R5.37b).Details: https://carbon-scm.com/docs/api/lanes",
+      "description": "Land an open lane: replay every patch onto the current trunk as one changeset whose intent is `intent` under the lane's label, then mark the lane landed. Refused whole on a conflict or rule conflict (the error lists each), a lane not open, and an owned lane to anyone but its owner. `dry_run` predicts; an admin's `override` waives rules (R5.37b).Details: https://carbon-scm.com/docs/api/lanes",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -3508,7 +3508,7 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Change entries of a code tree in one changeset without resending its manifest: patch text in a file as pages.apply_patch does (old_string, new_string, replace_all, regex), upsert a file from content_text or a blob, remove or move one. In order; one refusal refuses all, writing nothing. dry_run predicts each. `lane` stores one lane patch instead; without it, refused on a protected trunk.",
+      "description": "Change entries of a code tree in one changeset without resending its manifest: patch text in a file as pages.apply_patch does (old_string, new_string, replace_all, regex), upsert a file from content_text or a blob, remove or move one. In order; one refusal refuses all. dry_run predicts each. `lane` stores one lane patch instead, answering rule_conflicts; without it, refused on a protected trunk.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -3523,7 +3523,7 @@
                 "null"
               ]
             },
-            "description": "Stale-copy guard: entry path to the SHA-256 (64 hex) of the bytes you read, or null for 'absent when I read', at most 10,000 paths. Each is compared with the view this call writes to (the lane's composed view with `lane`, else the trunk); any difference refuses the whole call, code conflict, fields `expected_entries.<path>: stale` and `trunk_revision_id`. carbon patch sends these from a materialized copy.",
+            "description": "The base you read: entry path to the SHA-256 (64 hex) of the bytes trees.get or carbon materialize answered, or null for 'absent when I read', at most 10,000 paths. Required for every whole entry the call replaces, removes or moves that the view holds, unless expected_revision_id names the trunk revision you read (on a lane, for entries the lane has not changed) or a person turned the workspace's requireSeenBase off: without it the call is refused, code validation, fields `expected_entries.<path>: required`. Each is compared with the view this call writes to (the lane's composed view with `lane`, else the trunk); any difference refuses the whole call, code conflict, fields `expected_entries.<path>: stale`, `current_entries.<path>` (the hash it holds now, or absent) and `trunk_revision_id`. Substitutions and new entries need none. carbon patch sends these from a materialized copy.",
             "propertyNames": {
               "maxLength": 1024,
               "minLength": 1,
@@ -4250,7 +4250,7 @@
                 "null"
               ]
             },
-            "description": "Stale-copy guard: entry path to the SHA-256 (64 hex) of the bytes you read, or null for 'absent when I read', at most 10,000 paths. Each is compared with the view this call writes to (the lane's composed view with `lane`, else the trunk); any difference refuses the whole call, code conflict, fields `expected_entries.<path>: stale` and `trunk_revision_id`. carbon patch sends these from a materialized copy.",
+            "description": "The base you read: entry path to the SHA-256 (64 hex) of the bytes trees.get or carbon materialize answered, or null for 'absent when I read', at most 10,000 paths. Required for every whole entry the call replaces, removes or moves that the view holds, unless expected_revision_id names the trunk revision you read (on a lane, for entries the lane has not changed) or a person turned the workspace's requireSeenBase off: without it the call is refused, code validation, fields `expected_entries.<path>: required`. Each is compared with the view this call writes to (the lane's composed view with `lane`, else the trunk); any difference refuses the whole call, code conflict, fields `expected_entries.<path>: stale`, `current_entries.<path>` (the hash it holds now, or absent) and `trunk_revision_id`. Substitutions and new entries need none. carbon patch sends these from a materialized copy.",
             "propertyNames": {
               "maxLength": 1024,
               "minLength": 1,

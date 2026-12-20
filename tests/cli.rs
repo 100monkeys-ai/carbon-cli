@@ -598,6 +598,12 @@ async fn patch_builds_operations_in_order() {
             "docs/b.txt=100755",
             "--move",
             "a.rs=src/a.rs",
+            "--expect",
+            "old.txt=absent",
+            "--expect",
+            "docs/b.txt=absent",
+            "--expect",
+            "a.rs=absent",
             "--replace",
             "src/lib.rs",
             "--old",
@@ -695,18 +701,6 @@ async fn patch_sends_expected_hashes_from_the_materialize_marker() {
         "the marker records the write"
     );
 
-    // --overwrite sends none, and says so.
-    let args = run(vec!["--overwrite".into()]);
-    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let r = carbon(&mock.url, &argv, &[]).await;
-    assert_eq!(r.code, 0, "{}", r.stderr);
-    assert!(
-        r.stderr.contains("--overwrite: no stale-copy check"),
-        "{}",
-        r.stderr
-    );
-    assert!(mock.tool_calls()[1].1.get("expected_entries").is_none());
-
     // --expect overrides the marker.
     let explicit = format!("src/a.rs={}", "bb".repeat(32));
     let args = run(vec!["--expect".into(), explicit]);
@@ -714,7 +708,7 @@ async fn patch_sends_expected_hashes_from_the_materialize_marker() {
     let r = carbon(&mock.url, &argv, &[]).await;
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(
-        mock.tool_calls()[2].1["expected_entries"]["src/a.rs"],
+        mock.tool_calls()[1].1["expected_entries"]["src/a.rs"],
         "bb".repeat(32)
     );
 
@@ -753,8 +747,19 @@ async fn patch_uploads_pipeline_files_under_carbon_but_never_the_marker() {
     let r = carbon(
         &mock.url,
         &[
-            "-w", "ws", "-t", "repos/x", "patch", "--lane", "pipes", "--intent", "i", "--upsert",
+            "-w",
+            "ws",
+            "-t",
+            "repos/x",
+            "patch",
+            "--lane",
+            "pipes",
+            "--intent",
+            "i",
+            "--upsert",
             &up,
+            "--expect",
+            ".carbon/pipelines/ci.yaml=absent",
         ],
         &[],
     )
@@ -940,11 +945,146 @@ async fn patch_refuses_a_malformed_submodule_reference() {
     assert!(mock.tool_calls().is_empty());
 }
 
-/// A server whose trees.apply_patch takes no expected_entries: none is sent.
+/// Carbon Forge ADR-0235 D1 (zaru ITEM-900): a whole-entry operation with no
+/// seen base (no marker covers the file, no --base, no --expect) is refused
+/// before anything is sent, with the sentence naming how to supply one.
 #[tokio::test]
-async fn patch_sends_no_expected_hashes_to_an_older_server() {
+async fn patch_refuses_a_whole_entry_write_with_no_seen_base() {
     let mock = echo_server().await;
     let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.rs");
+    std::fs::write(&file, "x\n").unwrap();
+    let up = format!("src/a.rs=@{}", file.display());
+    for extra in [
+        vec!["--upsert", up.as_str()],
+        vec!["--remove", "src/b.rs"],
+        vec!["--move", "src/c.rs=src/d.rs", "--upsert", up.as_str()],
+    ] {
+        let mut argv = vec![
+            "-w", "ws", "-t", "repos/x", "patch", "--lane", "l", "--intent", "i",
+        ];
+        argv.extend(extra.iter().copied());
+        let r = carbon(&mock.url, &argv, &[]).await;
+        assert_ne!(r.code, 0, "{argv:?} was sent");
+        assert!(
+            r.stderr.contains("a patch names what each entry it replaces, removes or moves held when you read it. Edit a copy from `carbon materialize` (without --no-marker), or pass --base <revision> with the trunk revision you read, or --expect PATH=SHA256|absent"),
+            "{}",
+            r.stderr
+        );
+    }
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws",
+            "-t",
+            "repos/x",
+            "patch",
+            "--lane",
+            "l",
+            "--intent",
+            "i",
+            "--move",
+            "src/c.rs=src/d.rs",
+            "--upsert",
+            &up,
+        ],
+        &[],
+    )
+    .await;
+    assert!(
+        r.stderr.contains("no base for src/a.rs, src/c.rs:"),
+        "{}",
+        r.stderr
+    );
+    assert!(mock.tool_calls().is_empty(), "nothing is sent");
+    // --overwrite is gone: there is no upload without a seen base.
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws",
+            "-t",
+            "repos/x",
+            "patch",
+            "--lane",
+            "l",
+            "--intent",
+            "i",
+            "--upsert",
+            &up,
+            "--overwrite",
+        ],
+        &[],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+    assert!(mock.tool_calls().is_empty());
+    // A substitution carries its own base and needs none.
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws",
+            "-t",
+            "repos/x",
+            "patch",
+            "--lane",
+            "l",
+            "--intent",
+            "i",
+            "--replace",
+            "src/a.rs",
+            "--old",
+            "x",
+            "--new",
+            "y",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(mock.tool_calls()[0].1.get("expected_entries").is_none());
+}
+
+/// `--base <revision>` names, for each whole entry, what the trunk held at
+/// that revision (trees.get at revision_id, filtered to the exact path): a
+/// hash, or null for an absent entry or a link. It overrides the marker, and
+/// `--expect` overrides it.
+#[tokio::test]
+async fn patch_names_the_base_revision_it_was_given() {
+    let held = "dd".repeat(32);
+    let link = "ee".repeat(32);
+    let reply_held = held.clone();
+    let reply_link = link.clone();
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(move |_, _| {
+            let held = reply_held.clone();
+            let link = reply_link.clone();
+            handler(move |name, args| {
+                if name == "trees.get" {
+                    let prefix = args["path_prefix"].as_str().unwrap_or_default().to_string();
+                    let entries = match prefix.as_str() {
+                        "src/a.rs" => json!([
+                            {"path": "src/a.rs", "mode": "100644", "sha256": held},
+                            {"path": "src/a.rs.orig", "mode": "100644", "sha256": "ff".repeat(32)}
+                        ]),
+                        "vendor/proto" => json!([
+                            {"path": "vendor/proto", "mode": "160000", "commit": link}
+                        ]),
+                        _ => json!([]),
+                    };
+                    return Reply::Json(
+                        json!({"path": "repos/x", "revision_id": 7, "entries": entries}),
+                    );
+                }
+                Reply::Json(json!({"tool": name, "arguments": args, "results": []}))
+            })
+        })
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    // A marker that says otherwise: --base overrides it.
     std::fs::create_dir_all(tmp.path().join(".carbon")).unwrap();
     std::fs::write(
         tmp.path().join(".carbon/materialized.json"),
@@ -955,21 +1095,55 @@ async fn patch_sends_no_expected_hashes_to_an_older_server() {
     let file = tmp.path().join("src/a.rs");
     std::fs::write(&file, "x\n").unwrap();
     let up = format!("src/a.rs=@{}", file.display());
+    let new_up = format!("src/new.rs=@{}", file.display());
+    let expect = format!("src/gone.rs={}", "bb".repeat(32));
     let r = carbon(
         &mock.url,
         &[
-            "-w", "ws", "-t", "repos/x", "patch", "--lane", "l", "--intent", "i", "--upsert", &up,
+            "-w",
+            "ws",
+            "-t",
+            "repos/x",
+            "patch",
+            "--lane",
+            "l",
+            "--intent",
+            "i",
+            "--upsert",
+            &up,
+            "--upsert",
+            &new_up,
+            "--remove",
+            "vendor/proto",
+            "--remove",
+            "src/gone.rs",
+            "--expect",
+            &expect,
+            "--base",
+            "7",
         ],
         &[],
     )
     .await;
     assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    let reads: Vec<&Value> = calls
+        .iter()
+        .filter(|(t, _)| t == "trees.get")
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(reads.len(), 3, "one read per path --expect does not name");
     assert!(
-        r.stderr.contains("takes no expected_entries"),
-        "{}",
-        r.stderr
+        reads
+            .iter()
+            .all(|a| a["revision_id"] == 7 && a["path_or_id"] == "repos/x")
     );
-    assert!(mock.tool_calls()[0].1.get("expected_entries").is_none());
+    let (tool, sent) = calls.last().unwrap();
+    assert_eq!(tool, "trees.apply_patch");
+    assert_eq!(
+        sent["expected_entries"],
+        json!({"src/a.rs": held, "src/new.rs": null, "vendor/proto": null, "src/gone.rs": "bb".repeat(32)})
+    );
 }
 
 fn carbon_scm_cli_marker(sha: &str) -> String {

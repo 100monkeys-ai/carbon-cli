@@ -771,7 +771,7 @@ pub struct MaterializeArgs {
     /// Parallel downloads.
     #[arg(long, default_value_t = 8)]
     pub jobs: usize,
-    /// Write no .carbon/materialized.json (which lets `carbon patch` refuse a stale upload).
+    /// Write no .carbon/materialized.json; `carbon patch` from this copy then needs --base <revision> or --expect.
     #[arg(long)]
     pub no_marker: bool,
 }
@@ -838,18 +838,16 @@ pub struct PatchArgs {
     #[arg(long)]
     pub expected_revision: Option<u64>,
     /// What an entry held when you read it: <path>=<sha256|absent> (repeatable).
-    /// Overrides the materialize marker; the server refuses the patch if the
-    /// lane now holds something else.
-    #[arg(
-        long = "expect",
-        value_name = "PATH=SHA256|absent",
-        conflicts_with = "overwrite"
-    )]
+    /// Overrides --base and the materialize marker; the server refuses the
+    /// patch if the lane now holds something else.
+    #[arg(long = "expect", value_name = "PATH=SHA256|absent")]
     pub expect: Vec<String>,
-    /// Send no expected hashes: replace whatever the lane holds now, even if
-    /// your copy is stale.
-    #[arg(long)]
-    pub overwrite: bool,
+    /// The trunk revision your copy was read at, for a copy with no
+    /// materialize marker (`materialize --no-marker`, or files from
+    /// elsewhere): each whole entry the patch replaces, removes or moves
+    /// names what that revision held. Overrides the marker.
+    #[arg(long, value_name = "REVISION")]
+    pub base: Option<u64>,
     /// Retry key: a repeat with the same arguments answers the first result.
     #[arg(long)]
     pub idempotency_key: Option<String>,
@@ -2606,8 +2604,6 @@ pub struct PreparedPatch {
     pub markers: BTreeMap<PathBuf, marker::Marker>,
     /// Per operation (by index), the marker root it records into.
     pub records: Vec<Option<PathBuf>>,
-    /// Whole-entry paths sent with no expected hash.
-    pub unchecked: Vec<String>,
 }
 
 /// `<path>=<sha256|absent>`.
@@ -2714,40 +2710,62 @@ pub async fn prepare_patch(
         }
     }
 
-    // What each whole entry held when it was read (ADR-0006 D3).
+    // What each whole entry held when it was read (ADR-0006 D3, Carbon
+    // Forge ADR-0235 D1): --expect, else --base, else the marker. A whole
+    // entry none of them covers is refused here: the server never supplies
+    // a base on the writer's behalf, and neither does this CLI.
     let mut explicit = BTreeMap::new();
     for spec in &a.expect {
         let (p, h) = parse_expect(spec)?;
         explicit.insert(p, h);
     }
+    let whole: Vec<String> = operations
+        .iter()
+        .filter_map(whole_entry_path)
+        .filter(|p| !explicit.contains_key(*p))
+        .map(str::to_owned)
+        .collect();
+    let at_base = match a.base {
+        Some(revision) => entries_at_revision(s, tree, revision, &whole).await?,
+        None => BTreeMap::new(),
+    };
     let mut expected: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut unchecked = Vec::new();
-    if !a.overwrite {
-        for (i, op) in operations.iter().enumerate() {
-            let Some(p) = whole_entry_path(op) else {
-                continue;
-            };
-            if explicit.contains_key(p) {
-                continue;
-            }
-            let said = records[i]
-                .as_ref()
-                .and_then(|root| markers.get(root))
-                .map(|mk| mk.expected(p));
-            match said {
-                Some(marker::Expected::Hash(h)) => {
-                    expected.entry(p.to_string()).or_insert(Some(h));
-                }
-                Some(marker::Expected::Absent | marker::Expected::Link) => {
-                    expected.entry(p.to_string()).or_insert(None);
-                }
-                _ => unchecked.push(p.to_string()),
-            }
+    for (i, op) in operations.iter().enumerate() {
+        let Some(p) = whole_entry_path(op) else {
+            continue;
+        };
+        if explicit.contains_key(p) {
+            continue;
         }
-        expected.extend(explicit);
+        if let Some(h) = at_base.get(p) {
+            expected.entry(p.to_string()).or_insert(h.clone());
+            continue;
+        }
+        let said = records[i]
+            .as_ref()
+            .and_then(|root| markers.get(root))
+            .map(|mk| mk.expected(p));
+        match said {
+            Some(marker::Expected::Hash(h)) => {
+                expected.entry(p.to_string()).or_insert(Some(h));
+            }
+            Some(marker::Expected::Absent | marker::Expected::Link) => {
+                expected.entry(p.to_string()).or_insert(None);
+            }
+            _ => unchecked.push(p.to_string()),
+        }
     }
+    expected.extend(explicit);
     unchecked.retain(|p| !expected.contains_key(p));
+    unchecked.sort();
     unchecked.dedup();
+    if !unchecked.is_empty() {
+        bail!(
+            "no base for {}: a patch names what each entry it replaces, removes or moves held when you read it. Edit a copy from `carbon materialize` (without --no-marker), or pass --base <revision> with the trunk revision you read, or --expect PATH=SHA256|absent",
+            unchecked.join(", ")
+        );
+    }
 
     let mut args = Map::new();
     args.insert("path".into(), json!(tree));
@@ -2778,7 +2796,6 @@ pub async fn prepare_patch(
         args,
         markers,
         records,
-        unchecked,
     })
 }
 
@@ -2794,6 +2811,62 @@ async fn server_takes(s: &Session, tool: &str, arg: &str) -> bool {
         .and_then(|t| t.input_schema.as_ref())
         .and_then(|sch| sch.get("properties"))
         .is_some_and(|props| props.get(arg).is_some())
+}
+
+/// What the trunk held at `revision` for each of `paths`: its SHA-256, or
+/// None when it was absent or a submodule link (`expected_entries` names
+/// both as null). One `trees.get` per path, filtered to the exact path.
+async fn entries_at_revision(
+    s: &Session,
+    tree: &str,
+    revision: u64,
+    paths: &[String],
+) -> Result<BTreeMap<String, Option<String>>> {
+    let mut out = BTreeMap::new();
+    for p in paths {
+        if out.contains_key(p) {
+            continue;
+        }
+        let mut held = None;
+        let mut offset = 0u64;
+        loop {
+            let mut args = Map::new();
+            args.insert("path_or_id".into(), json!(tree));
+            args.insert("revision_id".into(), json!(revision));
+            args.insert("path_prefix".into(), json!(p));
+            args.insert("limit".into(), json!(1000));
+            if offset > 0 {
+                args.insert("offset".into(), json!(offset));
+            }
+            let page = s
+                .call("trees.get", Value::Object(args))
+                .await
+                .with_context(|| format!("--base {revision}: reading {p} at that revision"))?;
+            let found = page
+                .get("entries")
+                .and_then(Value::as_array)
+                .and_then(|list| {
+                    list.iter()
+                        .find(|e| e.get("path").and_then(Value::as_str) == Some(p.as_str()))
+                        .cloned()
+                });
+            if let Some(e) = found {
+                if e.get("mode").and_then(Value::as_str) != Some("160000") {
+                    held = e
+                        .get("sha256")
+                        .and_then(Value::as_str)
+                        .map(str::to_ascii_lowercase);
+                }
+                break;
+            }
+            match page.get("next_offset").and_then(Value::as_u64) {
+                Some(n) if n > offset => offset = n,
+                _ => break,
+            }
+        }
+        out.insert(p.clone(), held);
+    }
+    Ok(out)
 }
 
 /// Record in the markers what an accepted patch wrote, so the next upload
@@ -2854,25 +2927,6 @@ async fn patch_cmd(ctx: &Ctx, a: PatchArgs, m: &ArgMatches) -> Result<ExitCode> 
     let tree = ctx.tree(None)?;
     let s = ctx.session().await?;
     let mut prepared = prepare_patch(&s, &tree, &a, m).await?;
-    if a.overwrite {
-        eprintln!(
-            "carbon: --overwrite: no stale-copy check; the upload replaces whatever lane {} holds now.",
-            a.lane
-        );
-    }
-    if prepared.args.contains_key("expected_entries")
-        && !server_takes(&s, "trees.apply_patch", "expected_entries").await
-    {
-        prepared.args.remove("expected_entries");
-        eprintln!(
-            "carbon: this server's trees.apply_patch takes no expected_entries; the upload is not checked for a stale copy."
-        );
-    } else if !prepared.unchecked.is_empty() {
-        eprintln!(
-            "carbon: no materialize marker covers {}; the upload is not checked for a stale copy (run `carbon materialize` and edit that copy, or pass --expect PATH=SHA256|absent).",
-            prepared.unchecked.join(", ")
-        );
-    }
     let v = match s
         .call("trees.apply_patch", Value::Object(prepared.args.clone()))
         .await
@@ -2881,7 +2935,7 @@ async fn patch_cmd(ctx: &Ctx, a: PatchArgs, m: &ArgMatches) -> Result<ExitCode> 
         Err(e) => {
             if e.to_string().contains("since you read") {
                 eprintln!(
-                    "carbon: `carbon lane review {}` shows what changed under the lane; materialize again and redo the change, or pass --overwrite to replace it.",
+                    "carbon: `carbon lane review {}` shows what changed under the lane; materialize again and redo the change from what it holds now.",
                     a.lane
                 );
             }

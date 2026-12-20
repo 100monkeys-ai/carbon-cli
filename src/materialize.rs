@@ -547,7 +547,7 @@ fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Repo
         .any(|e| crate::marker::is_marker_path(&e.path))
     {
         report.notes.push(
-            "the tree holds .carbon/materialized.json itself, so no materialize marker was written; carbon patch will not check uploads from this copy for staleness".into(),
+            "the tree holds .carbon/materialized.json itself, so no materialize marker was written; carbon patch from this copy needs --base <revision> or --expect".into(),
         );
         return Ok(());
     }

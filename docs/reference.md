@@ -328,7 +328,7 @@ Options:
 - `--path-prefix <PATH_PREFIX>`: Only entries under this prefix (the manifest digest is then not recomputed)
 - `--surface <SURFACE>`: Answer only if the tree's surface is this one (code, adr, public-docs, internal)
 - `--jobs <JOBS>` (default `8`): Parallel downloads
-- `--no-marker`: Write no .carbon/materialized.json (which lets `carbon patch` refuse a stale upload)
+- `--no-marker`: Write no .carbon/materialized.json; `carbon patch` from this copy then needs --base <revision> or --expect
 
 ### `carbon tree archive`
 
@@ -449,7 +449,7 @@ Options:
 - `--path-prefix <PATH_PREFIX>`: Only entries under this prefix (the manifest digest is then not recomputed)
 - `--surface <SURFACE>`: Answer only if the tree's surface is this one (code, adr, public-docs, internal)
 - `--jobs <JOBS>` (default `8`): Parallel downloads
-- `--no-marker`: Write no .carbon/materialized.json (which lets `carbon patch` refuse a stale upload)
+- `--no-marker`: Write no .carbon/materialized.json; `carbon patch` from this copy then needs --base <revision> or --expect
 
 ## `carbon blob`
 
@@ -498,8 +498,8 @@ Options:
 - `--ops <OPS>`: Operations in trees.apply_patch's own JSON shape, from a file
 - `--dry-run`: Predict each operation; write nothing
 - `--expected-revision <EXPECTED_REVISION>`: Refuse unless the tree's current revision is this one
-- `--expect <PATH=SHA256|absent>`: What an entry held when you read it: <path>=<sha256|absent> (repeatable). Overrides the materialize marker; the server refuses the patch if the lane now holds something else
-- `--overwrite`: Send no expected hashes: replace whatever the lane holds now, even if your copy is stale
+- `--expect <PATH=SHA256|absent>`: What an entry held when you read it: <path>=<sha256|absent> (repeatable). Overrides --base and the materialize marker; the server refuses the patch if the lane now holds something else
+- `--base <REVISION>`: The trunk revision your copy was read at, for a copy with no materialize marker (`materialize --no-marker`, or files from elsewhere): each whole entry the patch replaces, removes or moves names what that revision held. Overrides the marker
 - `--idempotency-key <IDEMPOTENCY_KEY>`: Retry key: a repeat with the same arguments answers the first result
 
 ## `carbon lane`

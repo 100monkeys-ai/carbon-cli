@@ -115,29 +115,35 @@ carbon patch -t repos/app --lane feat/proto --intent "vendor aegis-proto at v2" 
 
 `--replace` is anchored and safe whenever you send it. A whole-file `--upsert`,
 `--remove` or `--move` is not anchored: uploaded from a copy read before
-another lane landed, it would replace that lane's change. So `carbon patch`
-sends, with each whole-file operation, the SHA-256 the entry had when you read
-it (`expected_entries`, carbon-scm ADR-0006), taken from the marker
-`carbon materialize` writes. If the lane now holds something else, the server
-refuses the patch and names the path; `carbon lane review` shows what changed.
-Materialize again and redo the change, or overwrite on purpose:
+another lane landed, it would replace that lane's change. So every whole-file
+operation names the base it was computed from: the SHA-256 the entry had when
+you read it (`expected_entries`, carbon-scm ADR-0006 and Carbon Forge
+ADR-0235). `carbon patch` takes it from the marker `carbon materialize`
+writes, from `--base <revision>`, or from `--expect`. If the lane now holds
+something else, the server refuses the patch, names the path and answers the
+hash it holds now; `carbon lane review` shows what changed. Materialize again
+and redo the change from what it holds now:
 
 ```sh
 carbon materialize -t repos/app --lane feat/x ./app      # writes ./app/.carbon/materialized.json
 $EDITOR ./app/src/auth.ts
 carbon patch -t repos/app --lane feat/x --intent "auth: longer sessions" \
   --upsert src/auth.ts=@./app/src/auth.ts                 # refused if src/auth.ts moved since
+carbon patch ... --base 7624                              # a copy with no marker, read at trunk revision 7624
 carbon patch ... --expect src/auth.ts=<sha256>|absent     # name the hash yourself
-carbon patch ... --overwrite                              # no check: replace whatever is there
 ```
 
 After a patch is accepted, the marker records what was written, so editing and
 uploading again from the same copy keeps working. The marker keeps each
 submodule link's commit and reference apart from the files' hashes; the
 server's view holds no hash for a link, so a link is named as null, like an
-absence, and `--expect <path>=absent` names either. A file with no marker is sent
-unchecked, with a note. A workspace can require the check
-(`require_expected_entries`).
+absence, and `--expect <path>=absent` names either. A whole-file operation that
+none of the three covers (a file outside any marked copy, a copy materialized
+with `--no-marker` and no `--base`) is refused before anything is sent: there
+is no upload without a seen base. `--base` names what the trunk held at that
+revision, so an entry your own lane has changed since needs the marker or
+`--expect`. The server refuses the same writes in every workspace that has not
+turned `require_seen_base` off.
 
 ## Materialize
 

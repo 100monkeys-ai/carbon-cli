@@ -123,6 +123,15 @@ whole history.
   with `renew`, it mints a live child a fresh token for the same child seat.
   `tokens.end_spawn` ends a child. The API has 73 SCM tools. `carbon spawn`
   uses both.
+  It also carries no write without a seen base on code trees (Carbon Forge
+  ADR-0235): every workspace has `require_seen_base` on unless a person turned
+  it off, so a `trees.put` or `trees.apply_patch` that replaces, removes or
+  moves a whole entry names the hash it read in `expected_entries` (or, on the
+  trunk, the revision it read as `expected_revision_id`), or is refused; a
+  stale hash is refused answering `current_entries.<path>`, what the view holds
+  now. `carbon patch` names every whole entry's base, from the materialize
+  marker, `--base <revision>` or `--expect`, and refuses without one;
+  `--overwrite` is gone.
 - **2.0.0** (MAJOR, a narrowing). `lanes.resolve` requires
   `computed_against`: the trunk revision of the conflicting row's tree, library
   entry, page or atom that the resolution was computed from, or `null` when
