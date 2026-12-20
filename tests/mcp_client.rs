@@ -207,14 +207,14 @@ async fn version_server_newer_proceeds() {
 
 #[tokio::test]
 async fn version_server_older_proceeds() {
-    // 2.0.0 has no older 2.x.y; pretend the client is newer by comparing directly.
+    // A x.0.0 has no older x.y.z; pretend the client is newer by comparing directly.
     assert!(matches!(
         carbon_cli::mcp::compat("1.2.0", Some("1.1.5")),
         Compat::ServerOlder { .. }
     ));
     let mock = Mock::builder()
         .tools(CARBON_TOOLS)
-        .server_version(Some("2.0.0-alpha"))
+        .server_version(Some(&format!("{}-alpha", carbon_cli::mcp::MCP_API_VERSION)))
         .start(|_, _| echo())
         .await;
     // A pre-release of the same version compares equal on its numbers and proceeds.
@@ -250,21 +250,23 @@ async fn version_not_semver_proceeds() {
     assert_eq!(v, Compat::NotAdvertised { server: None });
 }
 
-/// Carbon MCP API 2.0.0 is a MAJOR (zaru ITEM-846), 2.1.0 a MINOR on it
-/// (Carbon Forge ADR-0234: tokens.spawn and tokens.end_spawn), and 2.2.0 a
-/// MINOR on that (Carbon Forge ADR-0235, zaru ITEM-900: no write without a
-/// seen base): this carbon speaks 2.2.0, works with a 2.1.0 or 2.0.0 server,
-/// and refuses every 1.x server unless --ignore-version (ADR-0004 D4).
+/// Every server MAJOR before this carbon's is refused unless
+/// --ignore-version (ADR-0004 D4): the one just before it (2.x for 3.0.0,
+/// carbon-scm ADR-0010 D7, zaru ITEM-901), and 1.x.
 #[tokio::test]
-async fn speaks_2_2_0_and_refuses_every_1x_server() {
-    assert_eq!(carbon_cli::mcp::MCP_API_VERSION, "2.2.0");
-    let v = verdict_for(Some("2.2.0"), false).await.unwrap();
+async fn speaks_its_own_major_and_refuses_every_older_one() {
+    let v = verdict_for(Some(carbon_cli::mcp::MCP_API_VERSION), false)
+        .await
+        .unwrap();
     assert!(matches!(v, Compat::Equal { .. }), "{v:?}");
-    for older in ["2.1.0", "2.0.0"] {
-        let v = verdict_for(Some(older), false).await.unwrap();
-        assert!(matches!(v, Compat::ServerOlder { .. }), "{older}: {v:?}");
-    }
-    for old in ["1.17.0", "1.18.1"] {
+    let older = [
+        bump((-1, 0, 0)),
+        bump((-1, 99, 0)),
+        "1.17.0".to_string(),
+        "1.18.1".to_string(),
+    ];
+    for old in &older {
+        let old = old.as_str();
         let e = verdict_for(Some(old), false).await.unwrap_err();
         assert!(matches!(e, McpError::Incompatible { .. }), "{old}: {e}");
         assert!(

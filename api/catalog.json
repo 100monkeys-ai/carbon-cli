@@ -1,6 +1,6 @@
 {
-  "api_version": "2.2.0",
-  "catalog_sha256": "c23bb0d76623c42d9686a66d30b01ae204162c8da6142061594fde659dc330f8",
+  "api_version": "3.0.0",
+  "catalog_sha256": "880e66dd15de4887183b78d60e03540a359961464f5a58607be3aabb46d01b16",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "2.2.0"
+    "version": "3.0.0"
   },
   "tools": [
     {
@@ -18,7 +18,7 @@
         "idempotentHint": true,
         "readOnlyHint": true
       },
-      "description": "Read the deploy of a pushed cut on its tree's remote: GitHub Actions runs through the archive's App, or GitLab pipelines with a token read from the AEGIS vault. Answers tree_id, path, remote, cut, commit_id, summary (none, in_progress, success, failure with failed) and runs. Refused with no remote, no credential, a vault refusal, or no rendered cut.",
+      "description": "Read the deploy of a pushed cut on its tree's remote: GitHub Actions runs through the archive's App, or GitLab pipelines with a token from the AEGIS vault. Answers commit_id, summary (none, in_progress, success, failure with failed), runs, and push_job, the tree's latest push job as archives.push answers it. Refused with no remote, no credential, a vault refusal, or no rendered cut.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -60,7 +60,7 @@
         "idempotentHint": true,
         "laneless": true
       },
-      "description": "Queue a git.push job pushing a tree's archive to its remote: main fast-forward, each nn/<cut> tag once, each open lane's branch carbon/lanes/<label> per lanes. Refused with no remote, credential or anything to push. rewrite_history with expect_remote_main, needed after the archive's identity changed, force-pushes a re-render (content.archive_rewritten). Answers the job id. Workspace-admin only.",
+      "description": "Queue a git.push job pushing a tree's archive: main, each nn/<cut> tag, each open lane's carbon/lanes/<label>. Refused with no remote, credential or anything to push. rewrite_history with expect_remote_main, after the archive's identity changed, force-pushes a re-render (content.archive_rewritten). Answers job_id and job: queued, running, retrying, done with pushed_sha, or failed. Admin only.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -2901,7 +2901,7 @@
       "annotations": {
         "laneless": true
       },
-      "description": "Cut a snapshot of the workspace: every page's, atom's, code tree's and library entry's current revision, and every open lane's patch ids, as one sealed manifest of ids and hashes, chained to the previous snapshot. `name` names it with a cut that never moves. An admin's `override` cuts past .cut-rules rows (R6.32a).",
+      "description": "Cut a named snapshot of the workspace (scope \"workspace\"): every page's, atom's, code tree's and library entry's current revision and every open lane's patch ids, one sealed manifest chained to the previous snapshot, named by `name`, a cut that never moves. The same name over the same state answers that cut (`replayed: true`). An admin's `override` cuts past .cut-rules rows (R6.32a).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -2918,7 +2918,7 @@
             "type": "string"
           },
           "name": {
-            "description": "Name the new snapshot with this cut. A cut never moves: a name already used is refused.",
+            "description": "The cut naming the new snapshot. A cut never moves: the same name again answers the cut it names when the state has not moved (replayed: true), and is refused when it has. With candidate, the candidate's cut name.",
             "maxLength": 128,
             "minLength": 1,
             "type": "string"
@@ -2967,6 +2967,11 @@
             ],
             "type": "object"
           },
+          "scope": {
+            "const": "workspace",
+            "description": "What the snapshot seals: \"workspace\", every entity and open lane of it.",
+            "type": "string"
+          },
           "workspace": {
             "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
             "maxLength": 36,
@@ -2974,6 +2979,10 @@
             "type": "string"
           }
         },
+        "required": [
+          "name",
+          "scope"
+        ],
         "type": "object"
       },
       "name": "snapshots.cut"
@@ -2982,7 +2991,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Read a snapshot by id or by cut: its manifest digest, seal, predecessor, entry and lane counts, the cuts naming it, and each open lane it recorded with its patch ids. A prepared candidate also answers `candidate`: its cut name, whether it is open, named or superseded, its approvals, and each matching .cut-rules row with what it still needs.",
+      "description": "Read a snapshot by id or by cut: its manifest digest, seal, predecessor, entry and lane counts, the cuts naming it, each open lane it recorded with its patch ids, and `voided`, null unless a person voided it. A prepared candidate also answers `candidate`: its cut name, whether it is open, named or superseded, its approvals, and each matching .cut-rules row with what it still needs.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -3019,10 +3028,14 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "The workspace's timeline: its snapshots, newest first.",
+      "description": "The workspace's timeline: its snapshots, newest first. A voided snapshot only with `include_void`.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "include_void": {
+            "description": "Voided snapshots too, each with its `voided`. Default false.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -3211,6 +3224,45 @@
         "type": "object"
       },
       "name": "snapshots.revert"
+    },
+    {
+      "annotations": {},
+      "description": "Void a snapshot no cut names, with a reason: it stays in the chain, flagged, and leaves snapshots.list. A person's act, a workspace admin signed in to Carbon Forge (the Cuts page); a token or an execution is refused.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why, one line; kept with the void.",
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "snapshot_id": {
+            "description": "A snapshot no cut names.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "snapshot_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "name": "snapshots.void"
     },
     {
       "annotations": {

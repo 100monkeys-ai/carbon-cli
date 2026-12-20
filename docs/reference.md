@@ -218,7 +218,7 @@ carbon tools [OPTIONS]
 
 ## `carbon api`
 
-The Carbon MCP API catalog as canonical JSON: capture it, check a file offline, or compare a file with the server (ADR-0004 D6). The API is the 73 SCM tools a server marks in tools/list (ADR-0009)
+The Carbon MCP API catalog as canonical JSON: capture it, check a file offline, or compare a file with the server (ADR-0004 D6). The API is the 74 SCM tools a server marks in tools/list (ADR-0009)
 
 ```text
 carbon api [OPTIONS] <COMMAND>
@@ -238,7 +238,7 @@ Options:
 
 ### `carbon api verify`
 
-Check a catalog file offline: its format, its canonical form, its catalog_sha256, that it holds exactly the 73 SCM tools, and that its api_version is this carbon's. Exit 3 when any check fails
+Check a catalog file offline: its format, its canonical form, its catalog_sha256, that it holds exactly the 74 SCM tools, and that its api_version is this carbon's. Exit 3 when any check fails
 
 ```text
 carbon api verify [OPTIONS] <FILE>
@@ -720,11 +720,11 @@ carbon cut [OPTIONS] [NAME]
 
 Arguments:
 
-- `<NAME>`: Name the snapshot with this cut (a cut never moves)
+- `<NAME>`: The cut naming the snapshot of the whole workspace; required. A cut never moves: the same name over the same state answers that cut (`replayed`), and over a moved state is refused
 
 Options:
 
-- `--candidate <SNAPSHOT_ID>`: Name this prepared candidate (snapshots.prepare) instead of taking a new snapshot: refused until every `.cut-rules` row matching its cut name is satisfied. NAME, if given, must be the candidate's
+- `--candidate <SNAPSHOT_ID>`: Name this prepared candidate (snapshots.prepare) instead of taking a new snapshot: refused until every `.cut-rules` row matching its cut name is satisfied. NAME must be the candidate's
 
 ### `carbon cut notes`
 

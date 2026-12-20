@@ -1391,20 +1391,24 @@ async fn version_prints_the_mcp_api() {
 
 #[tokio::test]
 async fn version_against_a_server() {
+    // A newer MINOR of the API this carbon speaks.
+    let major = carbon_cli::mcp::MCP_API_VERSION.split('.').next().unwrap();
+    let newer = format!("{major}.999.0");
     let mock = Mock::builder()
         .tools(CARBON_TOOLS)
-        .server_version(Some("2.999.0"))
+        .server_version(Some(&newer))
         .start(|_, _| echo())
         .await;
     let r = carbon("unused", &["version", "--server", &mock.url, "--json"], &[]).await;
     assert_eq!(r.code, 0, "{}", r.stderr);
     let v: Value = serde_json::from_str(&r.stdout).unwrap();
     assert_eq!(v["carbon"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(v["server"]["mcp_api"], "2.999.0");
+    assert_eq!(v["server"]["mcp_api"], newer.as_str());
     assert_eq!(v["server"]["compat"]["status"], "server_newer");
     assert!(
-        r.stderr
-            .contains("`carbon upgrade` installs the newest carbon that speaks Carbon MCP API 2.x"),
+        r.stderr.contains(&format!(
+            "`carbon upgrade` installs the newest carbon that speaks Carbon MCP API {major}.x"
+        )),
         "{}",
         r.stderr
     );
@@ -1895,7 +1899,7 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
     let wrote = carbon(&mock.url, &["api", "catalog", "-o", f], &[]).await;
     assert_eq!(wrote.code, 0, "{}", wrote.stderr);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), printed.stdout);
-    assert!(wrote.stdout.contains("tools: 73"), "{}", wrote.stdout);
+    assert!(wrote.stdout.contains("tools: 74"), "{}", wrote.stdout);
 
     let ok = carbon(&mock.url, &["api", "verify", f], &[]).await;
     assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
@@ -1926,7 +1930,7 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f.as_str().unwrap().contains("lacks 1 of the 73 SCM tools")),
+            .any(|f| f.as_str().unwrap().contains("lacks 1 of the 74 SCM tools")),
         "{r}"
     );
     let differs = carbon(&mock.url, &["api", "diff", f], &[]).await;
@@ -1957,8 +1961,8 @@ async fn api_catalog_refuses_a_server_that_marks_no_tool() {
 #[tokio::test]
 async fn api_catalog_and_diff_refuse_a_token_that_sees_part_of_the_api() {
     // tools/list answers what the token may see: a token without the full
-    // preset is offered 59 of the 73 SCM tools. Within one major version the
-    // API only adds, so the server serves all 73, and a capture of 59 would be
+    // preset is offered 59 of the 74 SCM tools. Within one major version the
+    // API only adds, so the server serves all 74, and a capture of 59 would be
     // a catalog that is not the API.
     let hidden = [
         "archives.push",
@@ -1969,6 +1973,7 @@ async fn api_catalog_and_diff_refuse_a_token_that_sees_part_of_the_api() {
         "tokens.mint_execution",
         "tokens.revoke_execution",
         "snapshots.revert",
+        "snapshots.void",
         "trees.set_visibility",
         "trees.blame_truncate",
         "clearances.review",
@@ -1997,7 +2002,7 @@ async fn api_catalog_and_diff_refuse_a_token_that_sees_part_of_the_api() {
         r.stdout
     );
     assert!(
-        r.stderr.contains("this token sees 59 of the 73 SCM tools"),
+        r.stderr.contains("this token sees 59 of the 74 SCM tools"),
         "{}",
         r.stderr
     );
@@ -2019,7 +2024,7 @@ async fn api_catalog_and_diff_refuse_a_token_that_sees_part_of_the_api() {
     let d = carbon(&mock.url, &["api", "diff", file.to_str().unwrap()], &[]).await;
     assert_eq!(d.code, 1, "{}", d.stdout);
     assert!(
-        d.stderr.contains("this token sees 59 of the 73 SCM tools"),
+        d.stderr.contains("this token sees 59 of the 74 SCM tools"),
         "{}",
         d.stderr
     );
@@ -2847,7 +2852,6 @@ async fn cut_prepares_approves_and_names_a_candidate() {
             "tests red",
         ],
         vec!["-w", "ws-9", "cut", "v2", "--candidate", id],
-        vec!["-w", "ws-9", "cut", "--candidate", id],
     ];
     for args in &runs {
         let r = carbon(&mock.url, args, &[]).await;
@@ -2861,7 +2865,6 @@ async fn cut_prepares_approves_and_names_a_candidate() {
             "snapshots.prepare",
             "snapshots.approve",
             "snapshots.approve",
-            "snapshots.cut",
             "snapshots.cut"
         ]
     );
@@ -2873,8 +2876,39 @@ async fn cut_prepares_approves_and_names_a_candidate() {
     assert_eq!(calls[2].1["note"], "tests red");
     assert_eq!(calls[3].1["name"], "v2");
     assert_eq!(calls[3].1["candidate"], id);
-    assert!(calls[4].1.get("name").is_none());
-    assert_eq!(calls[4].1["candidate"], id);
+    assert_eq!(calls[3].1["scope"], "workspace");
+}
+
+/// carbon-scm ADR-0010 D7 (zaru ITEM-901): a cut names itself and its
+/// scope. `carbon cut` with no name is refused before any call, with the
+/// sentence that says how; with one it always sends `scope: "workspace"`.
+#[tokio::test]
+async fn cut_names_itself_and_its_scope() {
+    let mock = Mock::builder()
+        .tools(&["snapshots.cut"])
+        .start(|_, _| echo())
+        .await;
+    let id = "9312dc7f-2efc-4200-979d-9d05a12f3f3e";
+    for args in [
+        vec!["-w", "ws-9", "cut"],
+        vec!["-w", "ws-9", "cut", "--candidate", id],
+    ] {
+        let r = carbon(&mock.url, &args, &[]).await;
+        assert_ne!(r.code, 0, "{args:?}");
+        assert!(
+            r.stderr
+                .contains("carbon cut names the cut it seals: carbon cut <NAME>"),
+            "{}",
+            r.stderr
+        );
+    }
+    assert!(mock.tool_calls().is_empty());
+    let r = carbon(&mock.url, &["-w", "ws-9", "cut", "v1"], &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["name"], "v1");
+    assert_eq!(calls[0].1["scope"], "workspace");
 }
 
 /// `carbon import git` starts the import, follows it through imports.get

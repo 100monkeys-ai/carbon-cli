@@ -1,6 +1,6 @@
 //! The Carbon MCP API catalog as canonical JSON (ADR-0004 D6, ADR-0009).
 //!
-//! The Carbon MCP API is exactly the SCM tools: the 73 tools the role table
+//! The Carbon MCP API is exactly the SCM tools: the 74 tools the role table
 //! of specification chapter 8.2 names (R8.3a), with no resource and no
 //! prompt (ADR-0009 D1). A server marks each of them in `tools/list` with
 //! `_meta["carbon-scm.com/api"]` set to the API version it serves, and marks
@@ -44,7 +44,7 @@ pub const API_META_KEY: &str = "carbon-scm.com/api";
 /// The SCM tools: the Carbon MCP API this carbon speaks, by the rows of
 /// specification chapter 8.2's role table (R8.3a). `api/catalog.json` holds
 /// exactly these (ADR-0009 D4).
-pub const SCM_TOOLS: [&str; 73] = [
+pub const SCM_TOOLS: [&str; 74] = [
     // viewer: every read, lanes.approve and snapshots.approve, and the
     // clearance verdicts and comments
     "trees.get",
@@ -111,6 +111,7 @@ pub const SCM_TOOLS: [&str; 73] = [
     "trees.set_visibility",
     "trees.blame_truncate",
     "snapshots.revert",
+    "snapshots.void",
     "archives.set_remote",
     "archives.push",
     "hooks.create",
@@ -372,7 +373,7 @@ pub fn api_surface_failures(v: &Value) -> Vec<String> {
 }
 
 /// Check a catalog file's bytes: format, canonical form, hash, that its
-/// surface is exactly the Carbon MCP API (the 73 SCM tools, ADR-0009 D1),
+/// surface is exactly the Carbon MCP API (the 74 SCM tools, ADR-0009 D1),
 /// and that its `api_version` is `client`, the Carbon MCP API version this
 /// carbon speaks (ADR-0004 D6). A catalog without an `api_version` passes
 /// with a note: its server advertised none.
@@ -734,7 +735,7 @@ mod tests {
     fn scm_tools_are_the_71_of_the_specification_once_each() {
         // Carbon MCP API 1.18.0 added tokens.exchange (Carbon Forge ADR-0227 D2).
         let set: std::collections::BTreeSet<&str> = SCM_TOOLS.iter().copied().collect();
-        assert_eq!(set.len(), 73);
+        assert_eq!(set.len(), 74);
         assert!(set.contains("tokens.exchange"));
     }
 
@@ -795,7 +796,7 @@ mod tests {
         assert!(
             r.failures
                 .iter()
-                .any(|f| f.contains("lacks 1 of the 73") && f.contains("hooks.test")),
+                .any(|f| f.contains("lacks 1 of the 74") && f.contains("hooks.test")),
             "{r:?}"
         );
         assert!(r.failures.iter().any(|f| f.contains("pages.read")), "{r:?}");

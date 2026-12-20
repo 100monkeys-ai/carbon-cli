@@ -119,7 +119,7 @@ pub enum Command {
     Tools,
     /// The Carbon MCP API catalog as canonical JSON: capture it, check a file
     /// offline, or compare a file with the server (ADR-0004 D6). The API is
-    /// the 73 SCM tools a server marks in tools/list (ADR-0009).
+    /// the 74 SCM tools a server marks in tools/list (ADR-0009).
     Api {
         #[command(subcommand)]
         cmd: ApiCmd,
@@ -517,7 +517,7 @@ pub enum ApiCmd {
         out: Option<PathBuf>,
     },
     /// Check a catalog file offline: its format, its canonical form, its
-    /// catalog_sha256, that it holds exactly the 73 SCM tools, and that its
+    /// catalog_sha256, that it holds exactly the 74 SCM tools, and that its
     /// api_version is this carbon's. Exit 3 when any check fails.
     Verify {
         /// The catalog file.
@@ -1122,11 +1122,13 @@ pub struct ClearanceRequestArgs {
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct CutArgs {
-    /// Name the snapshot with this cut (a cut never moves).
+    /// The cut naming the snapshot of the whole workspace; required. A cut
+    /// never moves: the same name over the same state answers that cut
+    /// (`replayed`), and over a moved state is refused.
     pub name: Option<String>,
     /// Name this prepared candidate (snapshots.prepare) instead of taking a
     /// new snapshot: refused until every `.cut-rules` row matching its cut
-    /// name is satisfied. NAME, if given, must be the candidate's.
+    /// name is satisfied. NAME must be the candidate's.
     #[arg(long, value_name = "SNAPSHOT_ID")]
     pub candidate: Option<String>,
     #[command(subcommand)]
@@ -4389,8 +4391,15 @@ async fn cut_cmd(ctx: &Ctx, a: CutArgs) -> Result<ExitCode> {
             ("snapshots.approve", m)
         }
         None => {
+            // carbon-scm ADR-0010 D7: a cut names itself and its scope.
+            let Some(name) = a.name else {
+                bail!(
+                    "carbon cut names the cut it seals: carbon cut <NAME> (with --candidate, the candidate's cut name). A snapshot is permanent, so an unnamed one is never cut"
+                );
+            };
             let mut m = Map::new();
-            put(&mut m, "name", a.name.map(|n| json!(n)));
+            m.insert("name".into(), json!(name));
+            m.insert("scope".into(), json!("workspace"));
             put(&mut m, "candidate", a.candidate.map(|c| json!(c)));
             ("snapshots.cut", m)
         }
