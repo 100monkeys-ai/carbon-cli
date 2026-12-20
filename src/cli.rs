@@ -1303,7 +1303,8 @@ pub struct SealVerifyArgs {
 pub struct CallArgs {
     /// The tool, as tools/list names it (e.g. trees.get).
     pub tool: String,
-    /// Arguments as a JSON object; `workspace` is added when absent.
+    /// Arguments as a JSON object, sent as given; `workspace` and `instance`
+    /// are added only where the tool declares them and they are absent.
     pub arguments: Option<String>,
     /// Read the arguments from a file (`-` for stdin).
     #[arg(long, conflicts_with = "arguments", value_name = "FILE")]
@@ -5325,22 +5326,82 @@ async fn call_cmd(ctx: &Ctx, a: CallArgs) -> Result<ExitCode> {
     let Value::Object(map) = args else {
         bail!("the arguments must be a JSON object");
     };
-    let given = map
-        .get("workspace")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let workspace = match (ctx.workspace().ok(), given) {
-        (Some(w), Some(g)) if w != g => bail!(
-            "the arguments name workspace {g}, but this call is in {w}; pass --workspace {g} to call there"
-        ),
-        (Some(w), _) => w,
-        (None, Some(g)) => g,
-        (None, None) => ctx.workspace()?,
-    };
-    let s = ctx.session_in(workspace).await?;
-    let v = s.call(&a.tool, Value::Object(map)).await?;
+    let explicit = ctx.workspace.clone().filter(|w| !w.trim().is_empty());
+    let workspace = call_workspace(
+        explicit.as_deref(),
+        ctx.workspace_from_cli,
+        map.get("workspace").and_then(Value::as_str),
+        ctx.settings.workspace.as_deref(),
+    )?;
+    let client = ctx.client().await?;
+    let schema = client
+        .list_tools()
+        .await?
+        .iter()
+        .find(|t| t.name == a.tool || t.name == a.tool.replace('.', "_"))
+        .and_then(|t| t.input_schema.clone());
+    let args = call_arguments(map, schema.as_ref(), workspace, ctx.instance())?;
+    let v = client.call_tool(&a.tool, Value::Object(args)).await?;
     println!("{}", output::json(&v));
     ok()
+}
+
+/// The workspace a `carbon call` acts in: the one its arguments name, else
+/// an explicit `--workspace` or `CARBON_WORKSPACE`, else the profile's. An
+/// explicit one that differs from the arguments' is refused, naming both;
+/// the profile's never conflicts.
+fn call_workspace(
+    explicit: Option<&str>,
+    explicit_from_cli: bool,
+    given: Option<&str>,
+    profile: Option<&str>,
+) -> Result<Option<String>> {
+    if let (Some(w), Some(g)) = (explicit, given) {
+        if w != g {
+            let source = if explicit_from_cli {
+                "--workspace"
+            } else {
+                "CARBON_WORKSPACE"
+            };
+            bail!(
+                "{source} names workspace {w}, but the arguments name workspace {g}; name one workspace, or the same in both"
+            );
+        }
+    }
+    Ok(given.or(explicit).or(profile).map(str::to_owned))
+}
+
+/// The arguments a `carbon call` sends: exactly those given, with
+/// `workspace` and `instance` added only where the tool's schema declares
+/// them and the arguments lack them. A tool that declares `workspace` with
+/// none known is refused before any call, since carbon never uses the
+/// token's shared current-workspace pointer.
+fn call_arguments(
+    mut args: Map<String, Value>,
+    schema: Option<&Value>,
+    workspace: Option<String>,
+    instance: Option<String>,
+) -> Result<Map<String, Value>> {
+    let declares = |key: &str| {
+        schema
+            .and_then(|s| s.get("properties"))
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key(key))
+    };
+    if declares("workspace") && !args.contains_key("workspace") {
+        let Some(w) = workspace else {
+            bail!(
+                "no workspace: pass --workspace <uuid|slug>, set CARBON_WORKSPACE, name it in the arguments, or run `carbon config set workspace <uuid>`; carbon never uses the token's shared current-workspace pointer"
+            );
+        };
+        args.insert("workspace".into(), Value::String(w));
+    }
+    if declares("instance") && !args.contains_key("instance") {
+        if let Some(i) = instance {
+            args.insert("instance".into(), Value::String(i));
+        }
+    }
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -5350,6 +5411,94 @@ mod tests {
     fn parse(args: &[&str]) -> (Cli, ArgMatches) {
         let m = Cli::command().try_get_matches_from(args).unwrap();
         (Cli::from_arg_matches(&m).unwrap(), m)
+    }
+
+    // ITEM-955: `carbon call` acts where its arguments say. The profile's
+    // workspace gives way to them; only an explicit --workspace or
+    // CARBON_WORKSPACE that names another is refused, naming both.
+    #[test]
+    fn a_call_acts_in_the_workspace_its_arguments_name_over_the_profiles() {
+        assert_eq!(
+            call_workspace(None, false, Some("b"), Some("a")).unwrap(),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            call_workspace(Some("b"), true, Some("b"), Some("a")).unwrap(),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            call_workspace(None, false, None, Some("a")).unwrap(),
+            Some("a".to_string())
+        );
+        assert_eq!(call_workspace(None, false, None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn an_explicit_workspace_that_differs_from_the_arguments_is_refused_naming_both() {
+        assert_eq!(
+            call_workspace(Some("a"), true, Some("b"), None)
+                .unwrap_err()
+                .to_string(),
+            "--workspace names workspace a, but the arguments name workspace b; name one workspace, or the same in both"
+        );
+        assert_eq!(
+            call_workspace(Some("a"), false, Some("b"), None)
+                .unwrap_err()
+                .to_string(),
+            "CARBON_WORKSPACE names workspace a, but the arguments name workspace b; name one workspace, or the same in both"
+        );
+    }
+
+    // ITEM-955: `carbon call` sends exactly the arguments given, adding
+    // `workspace` (and `instance`) only where the tool declares it and the
+    // arguments lack it.
+    #[test]
+    fn a_call_sends_its_arguments_as_given_to_a_tool_that_declares_no_workspace() {
+        let schema = json!({"type": "object", "properties": {"workspaceId": {"type": "string"}}});
+        let args = json!({"workspaceId": "x", "body_md": "y"});
+        let Value::Object(map) = args.clone() else {
+            unreachable!()
+        };
+        let sent = call_arguments(
+            map,
+            Some(&schema),
+            Some("a".to_string()),
+            Some("main".to_string()),
+        )
+        .unwrap();
+        assert_eq!(Value::Object(sent), args);
+    }
+
+    #[test]
+    fn a_call_adds_the_workspace_and_instance_a_tool_declares_and_refuses_with_none_known() {
+        let schema = json!({"type": "object", "properties": {
+            "label": {"type": "string"},
+            "workspace": {"type": "string"},
+            "instance": {"type": "string"},
+        }});
+        let Value::Object(map) = json!({"label": "l"}) else {
+            unreachable!()
+        };
+        let sent = call_arguments(
+            map.clone(),
+            Some(&schema),
+            Some("a".to_string()),
+            Some("main".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            Value::Object(sent),
+            json!({"label": "l", "workspace": "a", "instance": "main"})
+        );
+        let Value::Object(named) = json!({"label": "l", "workspace": "b"}) else {
+            unreachable!()
+        };
+        let sent = call_arguments(named, Some(&schema), Some("b".to_string()), None).unwrap();
+        assert_eq!(Value::Object(sent), json!({"label": "l", "workspace": "b"}));
+        let e = call_arguments(map, Some(&schema), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("no workspace:"), "{e}");
     }
 
     #[test]

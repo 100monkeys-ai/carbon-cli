@@ -74,8 +74,19 @@ async fn carbon(server: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Run 
 async fn echo_server() -> Mock {
     Mock::builder()
         .tools(CARBON_TOOLS)
+        .schema("trees.get", scoped_schema(&["path_or_id"]))
         .start(|_, _| echo())
         .await
+}
+
+/// A tool schema declaring these properties plus `workspace` and
+/// `instance`, as a server's scoped tools do.
+fn scoped_schema(props: &[&str]) -> Value {
+    let mut p = serde_json::Map::new();
+    for k in props.iter().chain(["workspace", "instance"].iter()) {
+        p.insert((*k).to_string(), json!({"type": "string"}));
+    }
+    json!({"type": "object", "additionalProperties": false, "properties": p})
 }
 
 #[tokio::test]
@@ -511,8 +522,139 @@ async fn call_refuses_a_conflicting_workspace() {
     )
     .await;
     assert_eq!(r.code, 1);
-    assert!(r.stderr.contains("pass --workspace b"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains(
+            "--workspace names workspace a, but the arguments name workspace b; name one workspace, or the same in both"
+        ),
+        "{}",
+        r.stderr
+    );
     assert!(mock.requests().is_empty());
+    let r = carbon(
+        &mock.url,
+        &["call", "trees.get", "{\"workspace\":\"b\"}"],
+        &[("CARBON_WORKSPACE", "a")],
+    )
+    .await;
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr.contains(
+            "CARBON_WORKSPACE names workspace a, but the arguments name workspace b; name one workspace, or the same in both"
+        ),
+        "{}",
+        r.stderr
+    );
+    assert!(mock.requests().is_empty());
+}
+
+/// zaru ITEM-955: the workspace the arguments name is enough; the profile's
+/// gives way to it, and an explicit one that agrees is kept.
+#[tokio::test]
+async fn call_acts_in_the_workspace_its_arguments_name_over_the_profiles() {
+    let mock = echo_server().await;
+    let (_tmp, cfg) = config_with("workspace = \"w-profile\"\n");
+    let env = [("CARBON_CONFIG", cfg.as_str())];
+    let r = carbon(
+        &mock.url,
+        &[
+            "call",
+            "trees.get",
+            "{\"workspace\":\"b\",\"path_or_id\":\"x\"}",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "b",
+            "call",
+            "trees.get",
+            "{\"workspace\":\"b\",\"path_or_id\":\"x\"}",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = carbon(
+        &mock.url,
+        &["call", "trees.get", "{\"path_or_id\":\"x\"}"],
+        &env,
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].1["workspace"], "b");
+    assert_eq!(calls[1].1["workspace"], "b");
+    assert_eq!(calls[2].1["workspace"], "w-profile");
+}
+
+/// zaru ITEM-955: a tool whose schema declares no `workspace` (tokens.spawn,
+/// workspaces.update_grounding) gets exactly the arguments given, with or
+/// without a workspace known.
+#[tokio::test]
+async fn call_sends_its_arguments_as_given_to_a_tool_that_declares_no_workspace() {
+    let mock = Mock::builder()
+        .tools(&["tokens.spawn", "trees.get"])
+        .schema(
+            "tokens.spawn",
+            json!({"type": "object", "additionalProperties": false, "properties": {
+                "session_label": {"type": "string"},
+                "lifetime_seconds": {"type": "integer"}
+            }}),
+        )
+        .schema("trees.get", scoped_schema(&["path_or_id"]))
+        .start(|_, _| echo())
+        .await;
+    let given = "{\"session_label\":\"w-1\",\"lifetime_seconds\":600}";
+    let with_w = carbon(
+        &mock.url,
+        &["-w", "ws-9", "call", "tokens.spawn", given],
+        &[],
+    )
+    .await;
+    assert_eq!(with_w.code, 0, "{}", with_w.stderr);
+    let without = carbon(&mock.url, &["call", "tokens.spawn", given], &[]).await;
+    assert_eq!(without.code, 0, "{}", without.stderr);
+    let sent = json!({"session_label": "w-1", "lifetime_seconds": 600});
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].1, sent);
+    assert_eq!(calls[1].1, sent);
+    // A tool that declares `workspace`, with none known, is still refused
+    // before it is called.
+    let r = carbon(
+        &mock.url,
+        &["call", "trees.get", "{\"path_or_id\":\"x\"}"],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("no workspace"), "{}", r.stderr);
+    assert_eq!(mock.tool_calls().len(), 2);
+    // --instance reaches a tool that declares it.
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws-9",
+            "--instance",
+            "main",
+            "call",
+            "trees.get",
+            "{\"path_or_id\":\"x\"}",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        mock.tool_calls()[2].1,
+        json!({"path_or_id": "x", "workspace": "ws-9", "instance": "main"})
+    );
 }
 
 #[tokio::test]

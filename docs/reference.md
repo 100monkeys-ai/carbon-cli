@@ -1129,7 +1129,7 @@ carbon call [OPTIONS] <TOOL> [ARGUMENTS]
 Arguments:
 
 - `<TOOL>` (required): The tool, as tools/list names it (e.g. trees.get)
-- `<ARGUMENTS>`: Arguments as a JSON object; `workspace` is added when absent
+- `<ARGUMENTS>`: Arguments as a JSON object, sent as given; `workspace` and `instance` are added only where the tool declares them and they are absent
 
 Options:
 
