@@ -93,7 +93,7 @@ entry of the old patch is carried unchanged, `--drop` takes one out of it, and
 the old patch stays on the lane.
 
 ```sh
-carbon lane conflicts feat/x                     # the patch id, and what the trunk changed
+carbon lane conflicts feat/x                     # each patch in conflict, its entries, and why
 carbon lane resolve <patch-id> --computed-against 8188 \
   --replace src/lib.rs --old "fn x" --new "fn y" --note "kept both changes"
 ```

@@ -63,7 +63,7 @@ carbon lane land fix/typo --intent "fix: a typo"
 | `carbon blob get <sha256> [-o file]` | `blobs.get` | a blob's bytes, verified |
 | `carbon patch --lane <l> --intent <why> [ops] [--dry-run] [--expected-revision n]` | `trees.apply_patch` | change a tree on a lane |
 | `carbon lane list [--status open\|landed\|merged\|abandoned\|all]` | `lanes.list` | the workspace's lanes, newest first |
-| `carbon lane create\|get\|diff\|conflicts\|approve\|land\|abandon` | `lanes.*` | lanes |
+| `carbon lane create\|get\|diff\|conflicts\|review\|approve\|land\|abandon` | `lanes.*` | lanes |
 | `carbon clearance request <lane> --title <t> [--description <d>] [--reviewer <id>]...` | `clearances.request` | ask for clearance to land a lane |
 | `carbon clearance request <lane> --upstream [--title <t>]` | `clearances.request` | from a lane on a fork, ask on its upstream; again, push the lane's change since |
 | `carbon cut <name>` | `snapshots.cut` | a sealed snapshot of the whole workspace, named; a cut never moves, and the same name over the same state answers it (`replayed`) |
@@ -84,8 +84,9 @@ Typed commands check the server's `tools/list` before calling: the server's
 schema, not this binary, is authoritative, and a tool the server does not offer
 is a clear error. `carbon call` reaches every tool, so the CLI never lags the
 protocol; the ADR's form `carbon call trees.get --json '{"path_or_id":"repos/x"}'`
-works as written (`workspace` is added when absent, and an argument naming
-another workspace is refused).
+works as written. `workspace` is added when absent; a workspace the arguments
+name is where the call acts, and only a `--workspace` or `CARBON_WORKSPACE`
+naming another is refused.
 
 
 Every command, argument and option is in the [command reference](reference.md),
