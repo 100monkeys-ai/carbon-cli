@@ -151,8 +151,9 @@ out="{out}"
 echo "dir=$CARBON_SPAWN_DIR" >> "$out"
 echo "token_env=${{CARBON_TOKEN:-unset}}" >> "$out"
 echo "profile=$CARBON_PROFILE seat=$CARBON_SEAT ws=$CARBON_WORKSPACE" >> "$out"
-stat -c 'mode=%a' "$CARBON_SPAWN_DIR" >> "$out"
-stat -c 'socket=%F %a' "$CARBON_SPAWN_DIR/broker.sock" >> "$out"
+# POSIX ls, not GNU stat: the mode string reads alike on Linux and macOS.
+echo "mode=$(ls -ld "$CARBON_SPAWN_DIR" | cut -c1-10)" >> "$out"
+echo "socket=$(ls -l "$CARBON_SPAWN_DIR/broker.sock" | cut -c1-10)" >> "$out"
 echo "--- files" >> "$out"; ls -A "$CARBON_SPAWN_DIR" >> "$out"
 echo "--- config.toml" >> "$out"; cat "$CARBON_CONFIG" >> "$out"
 cp "$CARBON_CONFIG" "$out.config.toml"
@@ -253,8 +254,8 @@ async fn a_child_outlives_its_first_token_and_ends_on_exit() {
         seen.contains("profile=worker-a seat=worker-a ws=w-5"),
         "{seen}"
     );
-    assert!(seen.contains("mode=700"), "{seen}");
-    assert!(seen.contains("socket=socket 600"), "{seen}");
+    assert!(seen.contains("mode=drwx------"), "{seen}");
+    assert!(seen.contains("socket=srw-------"), "{seen}");
     assert!(
         seen.contains("--- files\n.mcp.json\nbroker.sock\nconfig.toml\n"),
         "{seen}"

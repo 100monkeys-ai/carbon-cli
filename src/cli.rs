@@ -4031,12 +4031,14 @@ async fn exec_cmd(ctx: &Ctx, a: ExecArgs) -> Result<ExitCode> {
 
 /// How often a spawn renews the parent's and the child's seat leases while
 /// the child runs: well inside the server's 30-minute lease.
+#[cfg(unix)]
 const SPAWN_HEARTBEAT: u64 = 300;
 
 /// The environment variable naming the child's MCP client config.
 pub const MCP_CONFIG_ENV: &str = "CARBON_MCP_CONFIG";
 
 /// `<uuid>` or `<uuid>:<tree_path>:<lane>`, as `tokens.spawn` takes a workspace.
+#[cfg(unix)]
 fn reach_arg(raw: &str) -> Result<Value> {
     let mut parts = raw.splitn(3, ':');
     let ws = parts.next().unwrap_or("").trim();
@@ -4054,17 +4056,15 @@ fn reach_arg(raw: &str) -> Result<Value> {
 
 /// The child's own directory: private to this user (0700), named at random
 /// under the temporary directory.
+#[cfg(unix)]
 fn spawn_dir(label: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
     let mut rnd = [0u8; 8];
     getrandom::getrandom(&mut rnd)
         .map_err(|e| anyhow!("no randomness for the child's directory: {e}"))?;
     let dir = std::env::temp_dir().join(format!("carbon-spawn-{label}-{}", hex::encode(rnd)));
     let mut b = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        b.mode(0o700);
-    }
+    b.mode(0o700);
     b.create(&dir)
         .with_context(|| format!("cannot create the child's directory {}", dir.display()))?;
     Ok(dir)
@@ -4075,6 +4075,7 @@ fn spawn_dir(label: &str) -> Result<PathBuf> {
 /// `carbon mcp proxy` under that profile. Neither holds a secret, and the
 /// only credential either reaches is the child's own (Carbon Forge ADR-0234
 /// D3, D6, as amended 2026-12-19).
+#[cfg(unix)]
 fn write_child_files(
     dir: &std::path::Path,
     label: &str,
@@ -4119,6 +4120,7 @@ fn write_child_files(
 }
 
 /// A client that never traces: its answers hold a secret.
+#[cfg(unix)]
 fn quiet_client(ctx: &Ctx, server: &str, token: auth::Token) -> Result<McpClient> {
     Ok(McpClient::new(ClientOptions {
         endpoint: server.to_string(),
@@ -4133,6 +4135,7 @@ fn quiet_client(ctx: &Ctx, server: &str, token: auth::Token) -> Result<McpClient
 /// exchanged now. `force` exchanges now whatever is held: a handover to a
 /// new session of the same seat, to which the server carries the session's
 /// live children (ADR-0234 D2, amended 2026-12-19).
+#[cfg(unix)]
 async fn parent_token(ctx: &Ctx, server: &str, grant: &str, force: bool) -> Result<auth::Held> {
     if !force {
         if let Some(h) = auth::held_get(server, &ctx.profile)
@@ -4147,6 +4150,7 @@ async fn parent_token(ctx: &Ctx, server: &str, grant: &str, force: bool) -> Resu
 
 /// A call with the session's token, untraced. A token the server no longer
 /// takes is exchanged again once.
+#[cfg(unix)]
 async fn parent_call(
     ctx: &Ctx,
     server: &str,
@@ -4172,11 +4176,13 @@ async fn parent_call(
 
 /// When to renew a token expiring `expires_in` seconds after `from`: at the
 /// later half of its life, and at least five minutes before its end.
+#[cfg(unix)]
 fn renew_at(from: i64, expires_in: i64) -> i64 {
     from + expires_in - std::cmp::min(300, expires_in / 2)
 }
 
 /// The child's token and when it ends, from a `tokens.spawn` answer.
+#[cfg(unix)]
 fn spawned_token(v: &Value) -> Result<(auth::Token, i64)> {
     let secret = auth::Token::new(
         v.get("secret")

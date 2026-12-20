@@ -11,9 +11,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(unix)]
+use anyhow::Context;
 #[cfg(not(unix))]
 use anyhow::bail;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::RwLock;
 
@@ -23,6 +25,7 @@ use crate::auth::Token;
 pub const SOCKET: &str = "broker.sock";
 
 /// The one request the broker answers.
+#[cfg(unix)]
 const ASK: &[u8] = b"token\n";
 
 /// Ask the broker at `socket` for the child's current token. A broker that
