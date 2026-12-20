@@ -732,6 +732,60 @@ async fn patch_sends_expected_hashes_from_the_materialize_marker() {
     assert!(r.stderr.contains("never uploaded"), "{}", r.stderr);
 }
 
+/// zaru ITEM-914: a tree's own `.carbon/` content, such as the Carbon
+/// pipeline files at `.carbon/pipelines/*.yaml`, uploads like any other
+/// file. Only the materialize marker's exact path is never uploaded.
+#[tokio::test]
+async fn patch_uploads_pipeline_files_under_carbon_but_never_the_marker() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| {
+            handler(|name, args| {
+                Reply::Json(json!({"tool": name, "arguments": args,
+                    "results": [{"index": 0, "op": "upsert", "sha256": "cc".repeat(32)}]}))
+            })
+        })
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("ci.yaml");
+    std::fs::write(&file, "on: push\n").unwrap();
+    let up = format!(".carbon/pipelines/ci.yaml=@{}", file.display());
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w", "ws", "-t", "repos/x", "patch", "--lane", "pipes", "--intent", "i", "--upsert",
+            &up,
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), 1);
+    let (tool, sent) = &calls[0];
+    assert_eq!(tool, "trees.apply_patch");
+    assert_eq!(sent["lane"], "pipes");
+    assert_eq!(
+        sent["operations"][0]["entry_path"],
+        ".carbon/pipelines/ci.yaml"
+    );
+
+    // The marker itself is still never uploaded, as an upsert or as a move's target.
+    let bad = format!(".carbon/materialized.json=@{}", file.display());
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w", "ws", "-t", "repos/x", "patch", "--lane", "pipes", "--intent", "i", "--upsert",
+            &bad,
+        ],
+        &[],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+    assert!(r.stderr.contains("never uploaded"), "{}", r.stderr);
+    assert_eq!(mock.tool_calls().len(), 1, "nothing was sent");
+}
+
 /// A submodule link (mode 160000) referencing another tree at a cut
 /// (ADR-0197 O3) is one `--submodule <path>=tree:<ws>/<tree>@<cut>`
 /// operation, guarded like every whole-entry write: the materialize marker

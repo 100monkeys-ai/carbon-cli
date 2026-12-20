@@ -138,16 +138,52 @@ fn covers(prefix: &str, entry: &str) -> bool {
     p.is_empty() || entry == p || entry.starts_with(&format!("{p}/"))
 }
 
-/// True when an entry path lies inside the marker's folder.
-pub fn is_marker_path(entry: &str) -> bool {
-    entry == DIR || entry.starts_with(&format!("{DIR}/"))
+/// The marker's own path in a materialized directory.
+pub fn marker_path() -> String {
+    format!("{DIR}/{FILE}")
 }
 
-/// Write the marker into `root`.
+/// True when an entry path is the marker's own file. Only that exact path is
+/// the CLI's: a tree may hold `.carbon/` content of its own, such as the
+/// Carbon pipelines at `.carbon/pipelines/*.yaml` (zaru ITEM-914), and those
+/// entries are read, recorded and uploaded like any other.
+pub fn is_marker_path(entry: &str) -> bool {
+    entry == marker_path()
+}
+
+/// The `.gitignore` the marker writes when the folder is wholly its own.
+const OWN_GITIGNORE: &str = "*\n";
+
+impl Marker {
+    /// True when the tree holds nothing under the marker's folder, so the
+    /// folder is the CLI's alone.
+    pub fn owns_folder(&self) -> bool {
+        let prefix = format!("{DIR}/");
+        !self
+            .entries
+            .keys()
+            .chain(self.submodules.keys())
+            .any(|p| p.starts_with(&prefix))
+    }
+}
+
+/// Write the marker into `root`. When the tree holds nothing under `.carbon/`
+/// the folder is the marker's, and a `.gitignore` keeps it out of git; when
+/// the tree has files there of its own, only the marker file is written, so
+/// git still sees the tree's files (and a `.gitignore` the marker wrote
+/// earlier is taken back).
 pub fn write(root: &Path, marker: &Marker) -> Result<()> {
     let dir = root.join(DIR);
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    std::fs::write(dir.join(".gitignore"), "*\n")?;
+    let ignore = dir.join(".gitignore");
+    if marker.owns_folder() {
+        std::fs::write(&ignore, OWN_GITIGNORE)?;
+    } else if !marker.entries.contains_key(&format!("{DIR}/.gitignore"))
+        && std::fs::read_to_string(&ignore).is_ok_and(|t| t == OWN_GITIGNORE)
+    {
+        std::fs::remove_file(&ignore)
+            .with_context(|| format!("cannot remove {}", ignore.display()))?;
+    }
     let mut text = serde_json::to_string_pretty(marker)?;
     text.push('\n');
     let file = dir.join(FILE);
@@ -229,6 +265,10 @@ mod tests {
         assert_eq!(back.expected("src/c.rs"), Expected::Hash("aa".repeat(32)));
         assert_eq!(back.expected("src/a.rs"), Expected::Absent);
         assert!(is_marker_path(".carbon/materialized.json") && !is_marker_path(".carbonrc"));
+        // zaru ITEM-914: only the marker's exact path is reserved.
+        assert!(!is_marker_path(".carbon/pipelines/ci.yaml"));
+        assert!(!is_marker_path(".carbon"));
+        assert!(!is_marker_path(".carbon/materialized.json.bak"));
     }
 
     #[test]

@@ -387,3 +387,44 @@ async fn a_path_that_escapes_is_refused() {
     assert!(err.to_string().contains("will not write"), "{err}");
     assert!(!tmp.path().join("evil").exists());
 }
+
+/// zaru ITEM-914: a tree that holds `.carbon/` content of its own, such as the
+/// Carbon pipelines at `.carbon/pipelines/*.yaml`, still gets a materialize
+/// marker, and the marker records those files like any other entry. Its own
+/// `.gitignore` is not written over the tree's folder, so git still sees the
+/// pipelines.
+#[tokio::test]
+async fn a_tree_with_carbon_pipelines_keeps_them_and_still_gets_a_marker() {
+    let mut fx = Fixture::standard();
+    fx.files.push((
+        ".carbon/pipelines/ci.yaml",
+        "100644",
+        b"on: push\n".to_vec(),
+    ));
+    let (mock, _) = fx.serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    let report = materialize::materialize(&session(&mock), &request(), &dir, &Options::default())
+        .await
+        .unwrap();
+    assert!(report.manifest_verified);
+    assert_eq!(
+        std::fs::read(dir.join(".carbon/pipelines/ci.yaml")).unwrap(),
+        b"on: push\n"
+    );
+    let marker: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(".carbon/materialized.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        marker["entries"][".carbon/pipelines/ci.yaml"].is_string(),
+        "{marker}"
+    );
+    assert!(!dir.join(".carbon/.gitignore").exists());
+    assert!(
+        report
+            .notes
+            .iter()
+            .all(|n| !n.contains("no materialize marker"))
+    );
+}

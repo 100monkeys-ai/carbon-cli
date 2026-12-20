@@ -32,8 +32,10 @@ impl ScannedEntry {
 
 /// Every file and symlink under `root`, in manifest order. Empty directories
 /// are not entries (as in git); a top-level `.git` directory is skipped so a
-/// git mirror's checkout can be verified in place, and a top-level `.carbon`
-/// directory holding a materialize marker (ADR-0006 D2) is skipped too.
+/// git mirror's checkout can be verified in place. A materialize marker
+/// (ADR-0006 D2) is skipped: its file, and the whole top-level `.carbon`
+/// folder when the marker says the tree holds nothing there of its own; a
+/// tree's own `.carbon/` files (its pipelines, say) are scanned (zaru ITEM-914).
 pub fn scan_dir(root: &Path) -> Result<Vec<ScannedEntry>> {
     let meta =
         std::fs::metadata(root).with_context(|| format!("cannot read {}", root.display()))?;
@@ -76,12 +78,17 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<ScannedEntry>) -> Result<()> {
             if dir == root && rel == ".git" {
                 continue;
             }
-            if dir == root && rel == crate::marker::DIR && path.join(crate::marker::FILE).is_file()
+            if dir == root
+                && rel == crate::marker::DIR
+                && marker_owns(&path.join(crate::marker::FILE))
             {
                 continue;
             }
             walk(root, &path, out)?;
         } else if ft.is_file() {
+            if crate::marker::is_marker_path(&rel) {
+                continue;
+            }
             let bytes =
                 std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
             out.push(ScannedEntry {
@@ -94,6 +101,16 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<ScannedEntry>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// True when `file` is a materialize marker that says the tree holds nothing
+/// under `.carbon/`, so the folder is the marker's alone. A marker that does
+/// not parse claims only its own file.
+fn marker_owns(file: &Path) -> bool {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<crate::marker::Marker>(&t).ok())
+        .is_some_and(|m| m.owns_folder())
 }
 
 #[cfg(unix)]
@@ -552,6 +569,39 @@ mod tests {
         let paths: Vec<&str> = s.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, vec!["a/x.txt", "b.txt"]);
         assert_eq!(s[0].git_id, "ce013625030ba8dba906f756967f9e9ca394464a");
+    }
+
+    #[test]
+    fn a_materialized_copy_scans_the_trees_own_carbon_files_and_not_the_marker() {
+        // zaru ITEM-914: a tree may hold `.carbon/` content of its own, such as
+        // Carbon pipelines at `.carbon/pipelines/*.yaml`. Only the marker's
+        // exact path is the CLI's.
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "a.txt", b"a");
+        write(tmp.path(), ".carbon/pipelines/ci.yaml", b"on: push\n");
+        write(
+            tmp.path(),
+            ".carbon/materialized.json",
+            br#"{"format":"carbon-materialized/1","workspace":"ws","partial":false,
+                "entries":{"a.txt":"00",".carbon/pipelines/ci.yaml":"00"}}"#,
+        );
+        let s = scan_dir(tmp.path()).unwrap();
+        let paths: Vec<&str> = s.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec![".carbon/pipelines/ci.yaml", "a.txt"]);
+
+        // The folder the marker made for itself is skipped whole, its
+        // `.gitignore` included, when the tree holds nothing there.
+        let own = tempfile::tempdir().unwrap();
+        write(own.path(), "a.txt", b"a");
+        write(own.path(), ".carbon/.gitignore", b"*\n");
+        write(
+            own.path(),
+            ".carbon/materialized.json",
+            br#"{"format":"carbon-materialized/1","workspace":"ws","partial":false,"entries":{"a.txt":"00"}}"#,
+        );
+        let s = scan_dir(own.path()).unwrap();
+        let paths: Vec<&str> = s.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.txt"]);
     }
 
     #[test]

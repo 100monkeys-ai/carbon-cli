@@ -2708,9 +2708,7 @@ pub async fn prepare_patch(
         for key in ["entry_path", "to_path"] {
             if let Some(p) = op.get(key).and_then(Value::as_str) {
                 if marker::is_marker_path(p) {
-                    bail!(
-                        "{p} is inside .carbon/, the materialize marker's folder; it is never uploaded"
-                    );
+                    bail!("{p} is the materialize marker; it is never uploaded");
                 }
             }
         }

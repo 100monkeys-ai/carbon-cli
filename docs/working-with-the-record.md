@@ -154,11 +154,16 @@ target (written last); a `160000` submodule link is skipped with a note unless
 `--recurse`. It stages next to `<dir>` and places the result only when all of
 it verified; on any mismatch nothing is placed and the exit status is `3`. A
 non-empty `<dir>` is refused unless `--replace`. It writes one marker,
-`.carbon/materialized.json` (with a `.carbon/.gitignore` of `*`): the tree, what
+`.carbon/materialized.json`: the tree, what
 was read, each file's SHA-256 and each submodule link's commit and reference,
 so that `carbon patch` can refuse an upload
 of a stale copy. Nothing ever diffs or syncs the directory, and
-`carbon seal verify` skips the marker; `--no-marker` leaves it out. `--json`
+`carbon seal verify` skips the marker; `--no-marker` leaves it out. Only that
+one path is the CLI's: a tree's own `.carbon/` files, such as its pipelines at
+`.carbon/pipelines/*.yaml`, are read, verified and uploaded like any other, and
+`carbon patch` refuses only `.carbon/materialized.json` itself. When the tree
+holds nothing under `.carbon/`, the marker also writes a `.carbon/.gitignore`
+of `*` there, which keeps the folder out of git. `--json`
 prints a receipt (the record's entries, without URLs) you may keep anywhere you
 like.
 

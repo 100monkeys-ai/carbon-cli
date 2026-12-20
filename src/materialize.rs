@@ -537,8 +537,9 @@ pub async fn materialize(
 
 /// Write `.carbon/materialized.json` into the staged directory: the tree,
 /// what was read, every top-level file's SHA-256 and every submodule link's
-/// commit and reference. A tree that itself
-/// holds `.carbon/` gets no marker, with a note.
+/// commit and reference. A tree's own `.carbon/` content (its pipelines,
+/// say) is recorded like any other entry; only a tree that itself holds the
+/// marker's exact path gets no marker, with a note.
 fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Report) -> Result<()> {
     if report
         .entries
@@ -546,7 +547,7 @@ fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Repo
         .any(|e| crate::marker::is_marker_path(&e.path))
     {
         report.notes.push(
-            "the tree holds .carbon/, so no materialize marker was written; carbon patch will not check uploads from this copy for staleness".into(),
+            "the tree holds .carbon/materialized.json itself, so no materialize marker was written; carbon patch will not check uploads from this copy for staleness".into(),
         );
         return Ok(());
     }
