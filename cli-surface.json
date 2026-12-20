@@ -2063,6 +2063,51 @@
       "json_checked": false
     },
     {
+      "command": "carbon seats",
+      "subcommands": [
+        "list",
+        "get"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--include-retired",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--children",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--parent",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon seats list",
+      "json": "tool:seats.list",
+      "json_checked": true
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<SEAT>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon seats get",
+      "json": "tool:seats.get",
+      "json_checked": false
+    },
+    {
       "args": [
         {
           "multiple": false,
@@ -2153,6 +2198,30 @@
         {
           "multiple": false,
           "name": "--brief-workspace",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--proposal",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "900"
+          ],
+          "multiple": false,
+          "name": "--wait",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "5"
+          ],
+          "multiple": false,
+          "name": "--interval",
           "required": false,
           "takes_value": true
         },

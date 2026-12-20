@@ -142,6 +142,16 @@ What each Carbon MCP API version changed from the one before it, since 1.17.0,
 the version `carbon` 1.11.0 spoke. Each server's own catalog page keeps the
 whole history.
 
+- **4.0.0** (MAJOR). A person accepts every seat an agent makes or retires
+  (carbon-scm ADR-0016, Carbon SCM R8.15b, R8.17a, R8.3b to R8.3d).
+  `tokens.spawn` naming a new label proposes the child seat to a person and
+  mints nothing; once it is accepted, `tokens.spawn` with `proposal` starts
+  it. `tokens.end_spawn` suspends the child at once and proposes its
+  retirement. A 3.x client reads neither answer, so the version is a MAJOR.
+  `seats.list` (live seats unless `include_retired`, `parent`, `children`,
+  `caps`) and `seats.get` join the API. `carbon spawn` waits on the proposal
+  as `carbon grant request` does, and `carbon seats list` and `carbon seats
+  get` read seats.
 - **3.6.0** (MINOR). A tree resolution amends its row (Carbon Forge ADR-0204,
   Update of 2026-12-20, Carbon SCM R5.43a): `lanes.resolve` carries every entry
   of the patch it does not name, with its recorded base, takes `drop_entries`

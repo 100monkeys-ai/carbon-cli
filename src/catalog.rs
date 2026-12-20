@@ -57,6 +57,9 @@ pub const SCM_TOOLS: &[&str] = &[
     "library.read_path",
     "library.list",
     "library.revisions",
+    // carbon-scm ADR-0016 D8 (Carbon MCP API 4.0.0): the seat reads.
+    "seats.get",
+    "seats.list",
     "changesets.get",
     "changesets.list",
     "changesets.export",

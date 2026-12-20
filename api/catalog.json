@@ -1,16 +1,16 @@
 {
-  "api_version": "3.6.0",
-  "catalog_sha256": "2cbd6d7f7c735f27eab8b928d0f78570560ec16b27738b55de97f924de1010c3",
+  "api_version": "4.0.0",
+  "catalog_sha256": "eb8362546ee58305abdfe0d17572b7eb010cc9c445bedccc3cf3e53e12024494",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
-  "protocol_version": "2025-11-25",
+  "protocol_version": "2025-06-18",
   "resources": {
     "resources": [],
     "templates": []
   },
   "server": {
     "name": "carbon-forge",
-    "version": "3.6.0"
+    "version": "4.0.0"
   },
   "tools": [
     {
@@ -2961,6 +2961,79 @@
     },
     {
       "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Read one seat by key, label or id, retired or not: its label, its parent and the chain of superiors up to a person, its caps, its brief, and the sessions that hold it now.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "seat": {
+            "description": "The seat: its label (worker-1), its key (SEAT-3) or its UUID in this workspace.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "seat"
+        ],
+        "type": "object"
+      },
+      "name": "seats.get"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List the workspace's live seats in key order, each with its parent, brief and live sessions. Retired seats are left out unless include_retired is true; seats.get reads any seat by key or label. parent lists one seat's children, children your own seat's. caps gives seats_max and the seats counted, and under a parent child_seats_max and the child seats counted.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "children": {
+            "description": "Only the seats directly under the seat this call holds. Not with parent.",
+            "type": "boolean"
+          },
+          "include_retired": {
+            "description": "Also list retired seats and ended child seats. Default false.",
+            "type": "boolean"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "parent": {
+            "description": "Only the seats directly under this seat, by key, label or id. Not with children.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "seats.list"
+    },
+    {
+      "annotations": {
         "destructiveHint": false,
         "idempotentHint": false,
         "seated": true
@@ -3766,7 +3839,7 @@
             "type": "string"
           },
           "label": {
-            "description": "The child seat's label, e.g. \"worker-a\": unique among live seats. Not with renew.",
+            "description": "The child seat's label, e.g. \"worker-a\": unique among live seats. A new label is proposed to a person and mints nothing; the label of an accepted child seat that holds no session starts it. Not with renew or proposal.",
             "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
             "type": "string"
           },
@@ -3779,6 +3852,12 @@
           "model": {
             "description": "The model the child runs.",
             "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "proposal": {
+            "description": "A child seat this seat proposed, by key (PROP-12) or id: start it once a person has accepted it; while it waits, the proposal is answered again. Not with label or renew.",
+            "maxLength": 64,
             "minLength": 1,
             "type": "string"
           },

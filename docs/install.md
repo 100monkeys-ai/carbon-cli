@@ -115,7 +115,7 @@ when that surface changes. Each `carbon` speaks one Carbon MCP API version,
 the `api_version` of its `api/catalog.json`. `carbon --version` prints both:
 
 ```text
-carbon 3.2.0 (Carbon MCP API 3.6.0)
+carbon 3.2.0 (Carbon MCP API 4.0.0)
 ```
 
 After `initialize`, `carbon` reads the server's `serverInfo.version` and

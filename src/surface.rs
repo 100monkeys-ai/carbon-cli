@@ -213,6 +213,9 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     ("ledger unarchive", "tool:ledgers.unarchive", false),
     ("ledger delete", "tool:ledgers.soft_delete", false),
     ("ledger restore", "tool:ledgers.restore", false),
+    // Carbon SCM R13.25, R13.26: the seat reads.
+    ("seats list", "tool:seats.list", true),
+    ("seats get", "tool:seats.get", false),
     ("decision link", "tool:decisions.link", false),
     ("decision unlink", "tool:decisions.unlink", false),
     (

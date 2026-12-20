@@ -4231,3 +4231,152 @@ async fn lane_resolve_requires_a_note() {
     assert!(r.stderr.contains("--note"), "{}", r.stderr);
     assert!(mock.tool_calls().is_empty());
 }
+
+// ------------------------------------------------ seats (Carbon SCM R8.3b to R8.3d, R13.25, R13.26)
+
+/// A server that answers the two seat reads: coord under a person, and
+/// worker-a under coord, retired when asked for.
+async fn seats_server() -> Mock {
+    let mut tools = CARBON_TOOLS.to_vec();
+    tools.extend(["seats.list", "seats.get"]);
+    Mock::builder()
+        .tools(&tools)
+        .start(move |_, _| {
+            handler(move |name, args| {
+                let coord = json!({
+                    "id": "6f1c2a3b-0000-4000-8000-0000000000f7", "key": "SEAT-1", "label": "coord",
+                    "state": "standing", "retired": false, "parent": null, "scope": "workspace",
+                    "session_cap": 1, "live_sessions": 1, "brief": null
+                });
+                let worker = json!({
+                    "id": "6f1c2a3b-0000-4000-8000-0000000000f6", "key": "SEAT-9", "label": "worker-a",
+                    "state": "dropped", "retired": true,
+                    "parent": {"id": "6f1c2a3b-0000-4000-8000-0000000000f7", "key": "SEAT-1", "label": "coord"},
+                    "scope": "workspace", "session_cap": 1, "live_sessions": 0, "brief": null
+                });
+                match name {
+                    "seats.list" => {
+                        let retired = args["include_retired"] == json!(true);
+                        let mine = args["children"] == json!(true) || args.get("parent").is_some();
+                        let mut seats = Vec::new();
+                        if !mine {
+                            seats.push(coord.clone());
+                        }
+                        if retired {
+                            seats.push(worker.clone());
+                        }
+                        let mut caps = json!({"seats_max": 50, "seats_counted": 1});
+                        if mine {
+                            caps["child_seats_max"] = json!(8);
+                            caps["child_seats_counted"] = json!(0);
+                        }
+                        Reply::Json(json!({"seats": seats, "caps": caps}))
+                    }
+                    "seats.get" => Reply::Json(json!({"seat": worker})),
+                    _ => Reply::Json(json!({"tool": name, "arguments": args})),
+                }
+            })
+        })
+        .await
+}
+
+#[tokio::test]
+async fn seats_list_prints_a_line_a_seat_and_the_caps() {
+    let mock = seats_server().await;
+    let r = carbon(&mock.url, &["-w", "council", "seats", "list"], &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        mock.tool_calls(),
+        vec![("seats.list".to_string(), json!({"workspace": "council"}))]
+    );
+    assert!(r.stdout.contains("SEAT-1"), "{}", r.stdout);
+    let line = r.stdout.lines().find(|l| l.contains("SEAT-1")).unwrap();
+    for want in ["coord", "standing", "person", "1/1"] {
+        assert!(line.contains(want), "{want} in {line}");
+    }
+    assert!(!r.stdout.contains("worker-a"), "{}", r.stdout);
+    assert!(r.stdout.contains("seats 1 of 50"), "{}", r.stdout);
+}
+
+#[tokio::test]
+async fn seats_list_takes_include_retired_children_and_parent() {
+    let mock = seats_server().await;
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "council",
+            "seats",
+            "list",
+            "--include-retired",
+            "--children",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let line = r.stdout.lines().find(|l| l.contains("SEAT-9")).unwrap();
+    for want in ["worker-a", "retired", "coord", "0/1"] {
+        assert!(line.contains(want), "{want} in {line}");
+    }
+    assert!(r.stdout.contains("child seats 0 of 8"), "{}", r.stdout);
+    let r2 = carbon(
+        &mock.url,
+        &[
+            "-w", "council", "--json", "seats", "list", "--parent", "coord",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r2.code, 0, "{}", r2.stderr);
+    let out: Value = serde_json::from_str(&r2.stdout).unwrap();
+    assert_eq!(out["caps"]["child_seats_max"], 8);
+    assert_eq!(
+        mock.tool_calls()
+            .into_iter()
+            .map(|(_, a)| a)
+            .collect::<Vec<_>>(),
+        vec![
+            json!({"workspace": "council", "include_retired": true, "children": true}),
+            json!({"workspace": "council", "parent": "coord"}),
+        ]
+    );
+    // --children and --parent are one or the other.
+    let r3 = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "council",
+            "seats",
+            "list",
+            "--children",
+            "--parent",
+            "coord",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r3.code, 2, "{}", r3.stderr);
+}
+
+#[tokio::test]
+async fn seats_get_reads_a_retired_seat_by_label() {
+    let mock = seats_server().await;
+    let r = carbon(
+        &mock.url,
+        &["-w", "council", "seats", "get", "worker-a"],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        mock.tool_calls(),
+        vec![(
+            "seats.get".to_string(),
+            json!({"workspace": "council", "seat": "worker-a"})
+        )]
+    );
+    for want in ["SEAT-9", "worker-a", "retired", "coord"] {
+        assert!(r.stdout.contains(want), "{want} in {}", r.stdout);
+    }
+}

@@ -122,23 +122,25 @@ fn the_catalog_is_exactly_the_scm_tools() {
     );
 }
 
-/// Carbon MCP API 3.6.0: the catalog this carbon carries is the one
-/// production serves, pinned by its hash, which nuclear-notes records in
-/// `api-catalogs/3.6.0.sha256`. A tree resolution amends its row
+/// Carbon MCP API 4.0.0 (carbon-scm ADR-0016, DEC-16; the coordinator's
+/// MAJOR for batch 12): the catalog this carbon carries, pinned by its hash,
+/// as nuclear-notes serves it. A person accepts every seat an agent makes or
+/// retires: `tokens.spawn` takes `proposal`, and `seats.list` and `seats.get`
+/// join the API. On 3.6.0, where a tree resolution amends its row
 /// (`lanes.resolve` takes `drop_entries`, 3.6.0), on 3.5.0's
 /// `sessions.report_usage`, 3.4.0's `expected_composition_hash`, 3.3.0's lane
 /// checkpoints, 3.2.0's spawn `brief`, 3.1.0's `tokens.renew`, 3.0.0's named
 /// cuts, 2.1.0's child seats and 2.0.0's `lanes.resolve`, which requires
 /// `computed_against`.
 #[test]
-fn the_catalog_is_api_3_6_0_whose_tree_resolutions_amend_their_rows() {
+fn the_catalog_is_api_4_0_0_where_a_person_accepts_the_seats_agents_make() {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root().join("api/catalog.json")).unwrap())
             .unwrap();
-    assert_eq!(v["api_version"], "3.6.0");
+    assert_eq!(v["api_version"], "4.0.0");
     assert_eq!(
         v["catalog_sha256"],
-        "2cbd6d7f7c735f27eab8b928d0f78570560ec16b27738b55de97f924de1010c3"
+        "eb8362546ee58305abdfe0d17572b7eb010cc9c445bedccc3cf3e53e12024494"
     );
     let tool = |name: &str| {
         v["tools"]
@@ -154,6 +156,8 @@ fn the_catalog_is_api_3_6_0_whose_tree_resolutions_amend_their_rows() {
         "sessions.report_usage",
         "lanes.set_checkpoint",
         "lanes.unset_checkpoint",
+        "seats.list",
+        "seats.get",
     ] {
         tool(name);
     }
@@ -174,7 +178,14 @@ fn the_catalog_is_api_3_6_0_whose_tree_resolutions_amend_their_rows() {
         .iter()
         .find(|t| t["name"] == "tokens.spawn")
         .unwrap();
-    for arg in ["label", "renew", "workspaces", "tools", "lifetime_seconds"] {
+    for arg in [
+        "label",
+        "proposal",
+        "renew",
+        "workspaces",
+        "tools",
+        "lifetime_seconds",
+    ] {
         assert!(
             spawn["inputSchema"]["properties"].get(arg).is_some(),
             "tokens.spawn takes {arg}"

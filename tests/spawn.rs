@@ -745,3 +745,207 @@ async fn spawn_needs_a_grant_backed_profile_and_a_good_reach() {
     let (r, _cfg) = carbon(&mock.url, &["spawn", "--seat", "Not_A_Label", "--", "true"]).await;
     assert_eq!(r.code, 2, "{}", r.stderr);
 }
+
+// Carbon SCM R8.15b, R8.17a and R13.20a (carbon-scm ADR-0016, DEC-16
+// clause 6): a person accepts every seat an agent makes or retires. The
+// spawn is proposed and runs nothing until it is accepted; a rejection
+// stops the client with the server's sentence; an end is proposed too.
+
+/// How the person decides the proposed child seat.
+#[derive(Clone, Copy)]
+enum Decision {
+    Accept,
+    Reject,
+    Never,
+}
+
+/// The reply of a spawn whose child seat waits on a person.
+fn proposed_reply() -> Reply {
+    Reply::Json(json!({
+        "proposed": true,
+        "proposal": {"id": "6f1c2a3b-0000-4000-8000-0000000000c7", "key": "PROP-7", "status": "waiting"},
+        "label": "worker-a",
+        "parent_seat": {"id": "6f1c2a3b-0000-4000-8000-0000000000f7", "label": "coord"},
+        "minted": false,
+        "message": "Child seat worker-a is proposed as PROP-7 and waits on a person's acceptance; nothing was minted. Call tokens.spawn with proposal PROP-7 to start it once it is accepted."
+    }))
+}
+
+/// A server that proposes the child seat, answers the first poll still
+/// waiting, then decides it, and proposes the child's retirement on its end.
+async fn proposing_server(decision: Decision) -> Mock {
+    let mut tools = CARBON_TOOLS.to_vec();
+    tools.extend([
+        "tokens.exchange",
+        "tokens.spawn",
+        "tokens.end_spawn",
+        "tokens.renew",
+        "seats.whoami",
+        "items.create",
+    ]);
+    let polls = Arc::new(Mutex::new(0u32));
+    Mock::builder()
+        .tools(&tools)
+        .accept(&[MINTED, CHILD])
+        .start(move |_, _| {
+            let polls = polls.clone();
+            handler(move |name, args| match name {
+                "tokens.exchange" => Reply::Json(json!({
+                    "access_token": MINTED,
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "token_id": "6f1c2a3b-0000-4000-8000-0000000000b2",
+                    "grant": {"id": GRANT, "seat": "coord"},
+                    "session": {"id": "6f1c2a3b-0000-4000-8000-0000000000d4", "label": args["session_label"]}
+                })),
+                "tokens.spawn" if args.get("label").is_some() => proposed_reply(),
+                "tokens.spawn" => {
+                    let mut n = polls.lock().unwrap();
+                    *n += 1;
+                    match (decision, *n) {
+                        (Decision::Never, _) | (_, 1) => proposed_reply(),
+                        (Decision::Reject, _) => Reply::Rpc(
+                            -32005,
+                            "Proposal PROP-7 was rejected: child seat worker-a was not made."
+                                .into(),
+                            json!({"fields": {"proposal": "rejected"}}),
+                        ),
+                        (Decision::Accept, _) => Reply::Json(json!({
+                            "token_id": CHILD_ID,
+                            "parent_token_id": "6f1c2a3b-0000-4000-8000-0000000000b2",
+                            "renewed": false,
+                            "seat": {"id": "6f1c2a3b-0000-4000-8000-0000000000f6", "key": "SEAT-9", "label": "worker-a"},
+                            "parent_seat": {"id": "6f1c2a3b-0000-4000-8000-0000000000f7", "label": "coord"},
+                            "session": {"id": "6f1c2a3b-0000-4000-8000-0000000000f8"},
+                            "grant": GRANT,
+                            "tools": ["lanes.get", "items.create"],
+                            "expires_in": 3600,
+                            "expires_at": "2099-01-01T00:00:00Z",
+                            "live_children": 1,
+                            "max_children": 2,
+                            "secret": CHILD
+                        })),
+                    }
+                }
+                "seats.whoami" => Reply::Json(json!({
+                    "session": {"id": "6f1c2a3b-0000-4000-8000-0000000000f8", "lease_expires_at": "2099-01-01T00:00:00Z"}
+                })),
+                "tokens.end_spawn" => Reply::Json(json!({
+                    "token_id": args["token_id"],
+                    "seat": {"id": "6f1c2a3b-0000-4000-8000-0000000000f6", "key": "SEAT-9", "label": "worker-a"},
+                    "ended": false,
+                    "already_ended": false,
+                    "suspended": true,
+                    "proposal": {"id": "6f1c2a3b-0000-4000-8000-0000000000c8", "key": "PROP-8", "status": "waiting"},
+                    "message": "Retiring child seat worker-a is proposed as PROP-8 and waits on a person's acceptance; its session is closed and its token revoked."
+                })),
+                _ => Reply::Json(json!({"tool": name, "arguments": args})),
+            })
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_proposed_spawn_waits_for_acceptance_then_runs_and_reports_the_retirement() {
+    let mock = proposing_server(Decision::Accept).await;
+    let work = tempfile::tempdir().unwrap();
+    let out = work.path().join("seen.txt");
+    let script = harness(work.path(), &out, 0, 0);
+    let (r, _cfg) = carbon(
+        &mock.url,
+        &[
+            "spawn",
+            "--seat",
+            "worker-a",
+            "--interval",
+            "1",
+            "--",
+            &script,
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stderr.contains("is proposed as PROP-7"), "{}", r.stderr);
+    assert!(out.exists(), "the harness never ran");
+    let sent = spawn_args(&mock);
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[0]["label"], "worker-a");
+    for poll in &sent[1..] {
+        assert_eq!(poll["proposal"], "PROP-7", "{poll}");
+        assert!(poll.get("label").is_none(), "{poll}");
+    }
+    // The end is proposed too, and the client says so.
+    assert!(
+        r.stderr
+            .contains("Retiring child seat worker-a is proposed as PROP-8"),
+        "{}",
+        r.stderr
+    );
+    for secret in SECRETS {
+        assert!(!r.stdout.contains(secret) && !r.stderr.contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_spawn_runs_nothing_and_says_why() {
+    let mock = proposing_server(Decision::Reject).await;
+    let work = tempfile::tempdir().unwrap();
+    let out = work.path().join("seen.txt");
+    let script = harness(work.path(), &out, 0, 0);
+    let (r, _cfg) = carbon(
+        &mock.url,
+        &[
+            "spawn",
+            "--seat",
+            "worker-a",
+            "--interval",
+            "1",
+            "--",
+            &script,
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("Proposal PROP-7 was rejected: child seat worker-a was not made."),
+        "{}",
+        r.stderr
+    );
+    assert!(!out.exists(), "the harness ran");
+    assert!(
+        !mock
+            .tool_calls()
+            .iter()
+            .any(|(n, _)| n == "tokens.end_spawn"),
+        "nothing was started, so nothing is ended"
+    );
+}
+
+#[tokio::test]
+async fn a_spawn_still_waiting_at_its_deadline_runs_nothing_and_says_how_to_resume() {
+    let mock = proposing_server(Decision::Never).await;
+    let work = tempfile::tempdir().unwrap();
+    let out = work.path().join("seen.txt");
+    let script = harness(work.path(), &out, 0, 0);
+    let (r, _cfg) = carbon(
+        &mock.url,
+        &[
+            "spawn",
+            "--seat",
+            "worker-a",
+            "--interval",
+            "1",
+            "--wait",
+            "2",
+            "--",
+            &script,
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(r.stderr.contains("PROP-7 still waits"), "{}", r.stderr);
+    assert!(r.stderr.contains("--proposal PROP-7"), "{}", r.stderr);
+    assert!(!out.exists(), "the harness ran");
+}

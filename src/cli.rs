@@ -198,6 +198,13 @@ pub enum Command {
         #[command(subcommand)]
         cmd: DecisionCmd,
     },
+    /// Read the workspace's seats (Carbon SCM 8.2.2, R13.25, R13.26): list
+    /// the live ones, or with --include-retired every one, or only the seats
+    /// under one seat; read one by key, label or id, retired or not.
+    Seats {
+        #[command(subcommand)]
+        cmd: SeatsCmd,
+    },
     /// Call any tool the server offers: `carbon call <tool> '<json arguments>'`.
     Call(CallArgs),
     /// Run a command with this server's token, server and workspace in its
@@ -207,11 +214,13 @@ pub enum Command {
     Exec(ExecArgs),
     /// Spawn a child of this session and run a harness as it (Carbon Forge
     /// ADR-0234 D4.1): under a profile backed by a seat grant that allows
-    /// spawning, mint a child seat and a narrowed child token
-    /// (`tokens.spawn`), write the child's CLI profile and MCP client config
-    /// into a private directory of its own, run the command with them, and
-    /// end the child (`tokens.end_spawn`) and remove the directory when it
-    /// exits. While the command runs, carbon is the child's token broker: it
+    /// spawning, propose a child seat (`tokens.spawn`), wait until a person
+    /// accepts it (Carbon SCM R8.15b), mint a narrowed child token on it,
+    /// write the child's CLI profile and MCP client config into a private
+    /// directory of its own, run the command with them, and ask for the
+    /// child's end (`tokens.end_spawn`), which suspends it at once and
+    /// proposes its retirement to a person (R8.17a), and remove the directory
+    /// when it exits. A rejected child seat runs nothing. While the command runs, carbon is the child's token broker: it
     /// renews the child's token before it expires and answers it on a Unix
     /// socket in that directory, so the token is in no environment and no
     /// file, and carbon never prints it. Not isolated: the child runs as this
@@ -281,6 +290,35 @@ pub enum DecisionCmd {
     /// Remove a decision's link to another decision, by the link's id as
     /// the decision shows it (decisions.unlink). Needs editor.
     Unlink(DecisionUnlinkArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SeatsCmd {
+    /// List seats (seats.list): one line a seat, with its key, label, state,
+    /// parent and live sessions out of its cap, then the caps. Live seats
+    /// only unless --include-retired.
+    List(SeatsListArgs),
+    /// Read one seat by key, label or id, retired or not (seats.get).
+    Get(SeatsGetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SeatsListArgs {
+    /// Also list retired seats and ended child seats.
+    #[arg(long)]
+    pub include_retired: bool,
+    /// Only the seats directly under the seat this profile's session holds.
+    #[arg(long, conflicts_with = "parent")]
+    pub children: bool,
+    /// Only the seats directly under this seat: its key, label or id.
+    #[arg(long, value_name = "SEAT")]
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SeatsGetArgs {
+    /// The seat: its key (SEAT-4), label or id.
+    pub seat: String,
 }
 
 #[derive(Debug, Args)]
@@ -628,6 +666,17 @@ pub struct SpawnArgs {
     /// child seat's own.
     #[arg(long, value_name = "WORKSPACE", requires = "brief")]
     pub brief_workspace: Option<String>,
+    /// A child seat an agent makes waits on a person's acceptance (Carbon
+    /// SCM R8.15b): resume waiting on the proposal the first run named.
+    #[arg(long, value_name = "PROP-N")]
+    pub proposal: Option<String>,
+    /// Seconds to wait for the child seat's acceptance before giving up (the
+    /// proposal keeps waiting; resume with --proposal).
+    #[arg(long, value_name = "SECONDS", default_value_t = 900)]
+    pub wait: u64,
+    /// Seconds between two asks while the child seat waits.
+    #[arg(long, value_name = "SECONDS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
+    pub interval: u64,
     /// The harness command and its arguments, after `--`. Only after it: a
     /// mistyped flag before `--` is a usage error, never the command, so it
     /// spawns no child.
@@ -1903,6 +1952,10 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             LedgerCmd::Restore(a) => {
                 ledger_lifecycle(&ctx, "ledgers.restore", &a.ledger, None).await
             }
+        },
+        Command::Seats { cmd } => match cmd {
+            SeatsCmd::List(a) => seats_list_cmd(&ctx, a).await,
+            SeatsCmd::Get(a) => seats_get_cmd(&ctx, a).await,
         },
         Command::Decision { cmd } => match cmd {
             DecisionCmd::Link(a) => decision_link_cmd(&ctx, a).await,
@@ -4516,7 +4569,6 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
             .unwrap_or_else(|| program.clone())
     });
     let mut args = Map::new();
-    args.insert("label".into(), json!(a.seat));
     args.insert("harness".into(), json!(harness));
     args.insert("client".into(), json!(client_name()));
     if !a.reach.is_empty() {
@@ -4539,23 +4591,72 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
     if let Some(m) = &a.model {
         args.insert("model".into(), json!(m));
     }
-    // R8.15a: the brief goes with the spawn only; a renewal keeps it.
-    if let Some(b) = &a.brief {
-        args.insert("brief".into(), brief_arg(b, a.brief_workspace.as_deref())?);
+    // R8.15a: the brief goes with the spawn only; a renewal keeps it, and a
+    // proposal already holds it.
+    let mut first = args.clone();
+    match &a.proposal {
+        Some(key) => {
+            first.insert("proposal".into(), json!(key));
+        }
+        None => {
+            first.insert("label".into(), json!(a.seat));
+            if let Some(b) = &a.brief {
+                first.insert("brief".into(), brief_arg(b, a.brief_workspace.as_deref())?);
+            }
+        }
     }
 
     // The session's token mints the child; no answer is ever traced.
     let parent = tokio::sync::Mutex::new(parent_token(ctx, &server, &grant, false).await?);
-    let v = parent_call(
+    let spawn_refused =
+        |e: anyhow::Error| e.context(format!("the spawn of {} was refused", a.seat));
+    let mut v = parent_call(
         ctx,
         &server,
         &grant,
         &parent,
         "tokens.spawn",
-        Value::Object(args),
+        Value::Object(first),
     )
     .await
-    .map_err(|e| e.context(format!("the spawn of {} was refused", a.seat)))?;
+    .map_err(spawn_refused)?;
+    // R8.15b, R13.20a: a child seat an agent makes waits on a person. Run
+    // nothing until it is accepted; ask again with the proposal.
+    if v["proposed"].as_bool() == Some(true) {
+        let key = v["proposal"]["key"]
+            .as_str()
+            .ok_or_else(|| anyhow!("tokens.spawn proposed the child seat but named no proposal"))?
+            .to_string();
+        eprintln!(
+            "carbon spawn: {}",
+            v["message"]
+                .as_str()
+                .unwrap_or("the child seat waits on a person's acceptance")
+        );
+        let resume = format!(
+            "carbon spawn --seat {} --proposal {key} -- <command>",
+            a.seat
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(a.wait);
+        let mut poll = args.clone();
+        poll.insert("proposal".into(), json!(key));
+        while v["proposed"].as_bool() == Some(true) {
+            if std::time::Instant::now() >= deadline {
+                bail!("{key} still waits for its decision; run `{resume}` to keep waiting.");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(a.interval)).await;
+            v = parent_call(
+                ctx,
+                &server,
+                &grant,
+                &parent,
+                "tokens.spawn",
+                Value::Object(poll.clone()),
+            )
+            .await
+            .map_err(spawn_refused)?;
+        }
+    }
     let (secret, expires_in) = spawned_token(&v)?;
     let token_id = v["token_id"].as_str().unwrap_or_default().to_string();
     let seat_key = v["seat"]["key"].as_str().unwrap_or_default().to_string();
@@ -4669,9 +4770,10 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
     }
     .await;
 
-    // The child ends with its command, whatever its exit: its seat is
-    // retired, its session closed and its token revoked. It ends itself, with
-    // its own token (R13.21, R8.17): the session's may be long gone.
+    // The child ends with its command, whatever its exit: its session is
+    // closed, its token revoked, and its seat's retirement proposed to a
+    // person (R8.17a). It ends itself, with its own token (R13.21, R8.17):
+    // the session's may be long gone.
     let (own, own_id) = held.lock().await.clone();
     let ended = match quiet_client(ctx, &server, own) {
         Ok(c) => c
@@ -4682,6 +4784,17 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
     };
     let token_id = own_id;
     match &ended {
+        // R8.17a, R13.20a: its retirement waits on a person.
+        Ok(e) if e["proposal"]["key"].is_string() && e["ended"].as_bool() != Some(true) => {
+            match e["message"].as_str() {
+                Some(m) => eprintln!("carbon spawn: {m}"),
+                None => eprintln!(
+                    "carbon spawn: retiring child seat {} is proposed as {} and waits on a person's acceptance",
+                    a.seat,
+                    e["proposal"]["key"].as_str().unwrap_or_default()
+                ),
+            }
+        }
         Ok(_) => eprintln!(
             "carbon spawn: child seat {} ({seat_key}) ended; its token is revoked",
             a.seat
@@ -5387,6 +5500,93 @@ async fn decision_unlink_cmd(ctx: &Ctx, a: DecisionUnlinkArgs) -> Result<ExitCod
     put(&mut args, "note", a.note.map(|n| json!(n)));
     let v = s.call("decisions.unlink", Value::Object(args)).await?;
     emit(ctx.json, &v, output::summary);
+    ok()
+}
+
+/// One seat as `carbon seats` prints it (R13.25): key, label, state (or
+/// `retired`), parent (or `person`) and live sessions out of its cap.
+fn seat_line(v: &Value) -> String {
+    let state = if v["retired"].as_bool() == Some(true) {
+        "retired".to_string()
+    } else {
+        field(v, "state")
+    };
+    let parent = match v["parent"]["label"].as_str() {
+        Some(l) => l.to_string(),
+        None => "person".to_string(),
+    };
+    format!(
+        "{}\t{}\t{}\tunder {}\t{}/{} sessions",
+        field(v, "key"),
+        field(v, "label"),
+        state,
+        parent,
+        field(v, "live_sessions"),
+        field(v, "session_cap")
+    )
+}
+
+/// The caps line of `carbon seats list`: the workspace's, and a parent's.
+fn caps_line(caps: &Value) -> String {
+    let mut parts = Vec::new();
+    if !caps["seats_max"].is_null() {
+        parts.push(format!(
+            "seats {} of {}",
+            field(caps, "seats_counted"),
+            field(caps, "seats_max")
+        ));
+    }
+    if !caps["child_seats_max"].is_null() {
+        parts.push(format!(
+            "child seats {} of {}",
+            field(caps, "child_seats_counted"),
+            field(caps, "child_seats_max")
+        ));
+    }
+    parts.join("; ")
+}
+
+async fn seats_list_cmd(ctx: &Ctx, a: SeatsListArgs) -> Result<ExitCode> {
+    let s = ctx.session().await?;
+    let mut args = Map::new();
+    if a.include_retired {
+        args.insert("include_retired".into(), json!(true));
+    }
+    if a.children {
+        args.insert("children".into(), json!(true));
+    }
+    put(&mut args, "parent", a.parent.map(|p| json!(p)));
+    let v = s.call("seats.list", Value::Object(args)).await?;
+    emit(ctx.json, &v, |v| {
+        let mut out: Vec<String> = v["seats"]
+            .as_array()
+            .map(|a| a.iter().map(seat_line).collect())
+            .unwrap_or_default();
+        if out.is_empty() {
+            out.push("no seats".to_string());
+        }
+        let caps = caps_line(&v["caps"]);
+        if !caps.is_empty() {
+            out.push(caps);
+        }
+        out.join("\n")
+    });
+    ok()
+}
+
+async fn seats_get_cmd(ctx: &Ctx, a: SeatsGetArgs) -> Result<ExitCode> {
+    let s = ctx.session().await?;
+    let v = s.call("seats.get", json!({"seat": a.seat})).await?;
+    emit(ctx.json, &v, |v| {
+        let seat = &v["seat"];
+        let mut out = vec![seat_line(seat)];
+        out.push(format!("id\t{}", field(seat, "id")));
+        out.push(format!("scope\t{}", field(seat, "scope")));
+        if !seat["brief"].is_null() {
+            out.push(format!("brief\t{}", output::json(&seat["brief"])));
+        }
+        out.join("\n")
+    });
     ok()
 }
 

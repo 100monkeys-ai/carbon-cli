@@ -1149,6 +1149,40 @@ Options:
 
 - `--note <NOTE>`: Why, kept on the event
 
+## `carbon seats`
+
+Read the workspace's seats (Carbon SCM 8.2.2, R13.25, R13.26): list the live ones, or with --include-retired every one, or only the seats under one seat; read one by key, label or id, retired or not
+
+```text
+carbon seats [OPTIONS] <COMMAND>
+```
+
+### `carbon seats list`
+
+List seats (seats.list): one line a seat, with its key, label, state, parent and live sessions out of its cap, then the caps. Live seats only unless --include-retired
+
+```text
+carbon seats list [OPTIONS]
+```
+
+Options:
+
+- `--include-retired`: Also list retired seats and ended child seats
+- `--children`: Only the seats directly under the seat this profile's session holds
+- `--parent <SEAT>`: Only the seats directly under this seat: its key, label or id
+
+### `carbon seats get`
+
+Read one seat by key, label or id, retired or not (seats.get)
+
+```text
+carbon seats get [OPTIONS] <SEAT>
+```
+
+Arguments:
+
+- `<SEAT>` (required): The seat: its key (SEAT-4), label or id
+
 ## `carbon call`
 
 Call any tool the server offers: `carbon call <tool> '<json arguments>'`
@@ -1180,7 +1214,7 @@ Arguments:
 
 ## `carbon spawn`
 
-Spawn a child of this session and run a harness as it (Carbon Forge ADR-0234 D4.1): under a profile backed by a seat grant that allows spawning, mint a child seat and a narrowed child token (`tokens.spawn`), write the child's CLI profile and MCP client config into a private directory of its own, run the command with them, and end the child (`tokens.end_spawn`) and remove the directory when it exits. While the command runs, carbon is the child's token broker: it renews the child's token before it expires and answers it on a Unix socket in that directory, so the token is in no environment and no file, and carbon never prints it. Not isolated: the child runs as this user, where this user's credentials can be read
+Spawn a child of this session and run a harness as it (Carbon Forge ADR-0234 D4.1): under a profile backed by a seat grant that allows spawning, propose a child seat (`tokens.spawn`), wait until a person accepts it (Carbon SCM R8.15b), mint a narrowed child token on it, write the child's CLI profile and MCP client config into a private directory of its own, run the command with them, and ask for the child's end (`tokens.end_spawn`), which suspends it at once and proposes its retirement to a person (R8.17a), and remove the directory when it exits. A rejected child seat runs nothing. While the command runs, carbon is the child's token broker: it renews the child's token before it expires and answers it on a Unix socket in that directory, so the token is in no environment and no file, and carbon never prints it. Not isolated: the child runs as this user, where this user's credentials can be read
 
 ```text
 carbon spawn [OPTIONS] --seat <LABEL> -- <COMMAND>...
@@ -1201,6 +1235,9 @@ Options:
 - `--model <NAME>`: The model the child runs, recorded on its session
 - `--brief <KEY|ID|PATH[#HEADING]>`: What the child is spawned to do, set as its seat's brief in the same act (Carbon SCM R8.15a): a record by key (`ITEM-12`) or id, or a page by path, with `#<heading>` for one section of it, in the child seat's own workspace unless `--brief-workspace` names another. Renewals keep it
 - `--brief-workspace <WORKSPACE>`: The workspace the brief is in, by slug or UUID, when it is not the child seat's own
+- `--proposal <PROP-N>`: A child seat an agent makes waits on a person's acceptance (Carbon SCM R8.15b): resume waiting on the proposal the first run named
+- `--wait <SECONDS>` (default `900`): Seconds to wait for the child seat's acceptance before giving up (the proposal keeps waiting; resume with --proposal)
+- `--interval <SECONDS>` (default `5`): Seconds between two asks while the child seat waits
 
 ## `carbon mcp`
 
