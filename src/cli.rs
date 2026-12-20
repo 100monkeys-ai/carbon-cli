@@ -881,6 +881,9 @@ pub struct MaterializeArgs {
     /// Answer only if the tree's surface is this one (code, adr, public-docs, internal).
     #[arg(long)]
     pub surface: Option<String>,
+    /// Only the files this perspective holds (perspectives.list), at their paths with its root stripped; not with --lane or --surface. The manifest digest is then not recomputed, and `carbon patch` from this copy needs --base <revision> or --expect for a whole-entry write.
+    #[arg(long, conflicts_with_all = ["lane", "surface"])]
+    pub perspective: Option<String>,
     /// Parallel downloads.
     #[arg(long, default_value_t = 8)]
     pub jobs: usize,
@@ -3055,6 +3058,7 @@ async fn materialize_cmd(ctx: &Ctx, a: MaterializeArgs) -> Result<ExitCode> {
     let mut req = materialize::Request::new(tree, sel);
     req.path_prefix = a.path_prefix;
     req.surface = a.surface;
+    req.perspective = a.perspective;
     req.recurse = a.recurse;
     req.depth = a.depth;
     let opts = materialize::Options {

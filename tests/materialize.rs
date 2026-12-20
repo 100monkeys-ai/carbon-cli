@@ -388,6 +388,41 @@ async fn a_path_that_escapes_is_refused() {
     assert!(!tmp.path().join("evil").exists());
 }
 
+/// carbon-scm ITEM-2: a perspective reaches trees.materialize, the manifest
+/// digest is not recomputed, and the marker records the perspective.
+#[tokio::test]
+async fn a_perspective_is_passed_through_and_recorded_in_the_marker() {
+    let (mock, _) = Fixture::standard().serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    let mut req = Request::new("repos/x", Selector::Trunk);
+    req.page_size = 2;
+    req.perspective = Some("tests-only".into());
+    let report = materialize::materialize(&session(&mock), &req, &dir, &Options::default())
+        .await
+        .unwrap();
+    assert!(!report.manifest_verified);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("the perspective tests-only lensed the answer")),
+        "{:?}",
+        report.notes
+    );
+    let calls = mock.tool_calls();
+    assert!(!calls.is_empty());
+    for (_, args) in &calls {
+        assert_eq!(args["perspective"], "tests-only", "{args}");
+        assert!(args.get("lane").is_none(), "{args}");
+    }
+    let marker: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(".carbon/materialized.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(marker["perspective"], "tests-only", "{marker}");
+}
+
 /// zaru ITEM-914: a tree that holds `.carbon/` content of its own, such as the
 /// Carbon pipelines at `.carbon/pipelines/*.yaml`, still gets a materialize
 /// marker, and the marker records those files like any other entry. Its own

@@ -33,6 +33,61 @@ fn the_catalog_is_canonical_and_this_carbons() {
     assert!(r.failures.is_empty(), "api/catalog.json: {:?}", r.failures);
 }
 
+/// carbon-scm ITEM-2: every argument `trees.materialize` declares in the
+/// catalog this carbon carries has a `carbon materialize` flag, or is named
+/// here with what stands in for it.
+#[test]
+fn every_trees_materialize_argument_has_a_materialize_flag() {
+    use clap::CommandFactory as _;
+    const COVERED: &[(&str, &str)] = &[
+        ("path_or_id", "--tree"),
+        ("workspace", "--workspace"),
+        ("instance", "--instance"),
+        ("revision_id", "--revision"),
+        ("snapshot_id", "--snapshot and --cut"),
+        ("limit", "the client pages the answer itself"),
+        ("offset", "the client pages the answer itself"),
+        (
+            "url_ttl_seconds",
+            "the client fetches every URL as it answers",
+        ),
+    ];
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root().join("api/catalog.json")).unwrap())
+            .unwrap();
+    let tool = v["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "trees.materialize")
+        .unwrap();
+    let cmd = carbon_cli::cli::Cli::command();
+    let materialize = cmd.find_subcommand("materialize").unwrap();
+    let flags: Vec<String> = materialize
+        .get_arguments()
+        .filter_map(|a| a.get_long().map(str::to_owned))
+        .collect();
+    let mut missing = Vec::new();
+    for arg in tool["inputSchema"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+    {
+        if COVERED.iter().any(|(a, _)| a == arg) {
+            continue;
+        }
+        let flag = arg.replace('_', "-");
+        if !flags.contains(&flag) {
+            missing.push(format!("{arg} (--{flag})"));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "trees.materialize declares arguments carbon materialize has no flag for: {}",
+        missing.join(", ")
+    );
+}
+
 #[test]
 fn the_catalog_is_exactly_the_73_scm_tools() {
     // ADR-0009 D1, D4: the Carbon MCP API is the SCM tools of specification

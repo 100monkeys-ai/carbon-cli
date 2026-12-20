@@ -36,6 +36,9 @@ pub struct Request {
     pub selector: Selector,
     pub path_prefix: Option<String>,
     pub surface: Option<String>,
+    /// A perspective (perspectives.list) that lenses the answer: only its
+    /// files, at their paths with its root stripped (carbon-scm ITEM-2).
+    pub perspective: Option<String>,
     pub recurse: bool,
     pub depth: Option<u8>,
     pub page_size: u32,
@@ -48,6 +51,7 @@ impl Request {
             selector,
             path_prefix: None,
             surface: None,
+            perspective: None,
             recurse: false,
             depth: None,
             page_size: 1000,
@@ -182,6 +186,9 @@ pub async fn fetch_answer(session: &Session, req: &Request) -> Result<(Value, Ve
         }
         if let Some(s) = &req.surface {
             args.insert("surface".into(), json!(s));
+        }
+        if let Some(p) = &req.perspective {
+            args.insert("perspective".into(), json!(p));
         }
         if req.recurse {
             args.insert("recurse".into(), json!(true));
@@ -442,7 +449,7 @@ pub async fn materialize(
                 .with_context(|| format!("the entry at {path} is malformed"))?,
         );
     }
-    let partial = req.path_prefix.is_some();
+    let partial = req.path_prefix.is_some() || req.perspective.is_some();
     let manifest_verified = if partial {
         false
     } else {
@@ -499,7 +506,11 @@ pub async fn materialize(
         marker: None,
         entries: top,
     };
-    if partial {
+    if let Some(p) = &req.perspective {
+        report.notes.push(format!(
+            "the perspective {p} lensed the answer, so the manifest digest was not recomputed; every entry was still checked"
+        ));
+    } else if partial {
         report
             .notes
             .push("a path prefix filtered the answer, so the manifest digest was not recomputed; every entry was still checked".into());
@@ -587,6 +598,7 @@ fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Repo
         snapshot: report.snapshot_id.clone(),
         partial: report.partial,
         path_prefix: req.path_prefix.clone(),
+        perspective: req.perspective.clone(),
         entries,
         submodules,
     };

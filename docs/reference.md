@@ -345,6 +345,7 @@ Options:
 - `--depth <DEPTH>`: How many references deep --recurse follows (1 to 8)
 - `--path-prefix <PATH_PREFIX>`: Only entries under this prefix (the manifest digest is then not recomputed)
 - `--surface <SURFACE>`: Answer only if the tree's surface is this one (code, adr, public-docs, internal)
+- `--perspective <PERSPECTIVE>`: Only the files this perspective holds (perspectives.list), at their paths with its root stripped; not with --lane or --surface. The manifest digest is then not recomputed, and `carbon patch` from this copy needs --base <revision> or --expect for a whole-entry write
 - `--jobs <JOBS>` (default `8`): Parallel downloads
 - `--no-marker`: Write no .carbon/materialized.json; `carbon patch` from this copy then needs --base <revision> or --expect
 
@@ -466,6 +467,7 @@ Options:
 - `--depth <DEPTH>`: How many references deep --recurse follows (1 to 8)
 - `--path-prefix <PATH_PREFIX>`: Only entries under this prefix (the manifest digest is then not recomputed)
 - `--surface <SURFACE>`: Answer only if the tree's surface is this one (code, adr, public-docs, internal)
+- `--perspective <PERSPECTIVE>`: Only the files this perspective holds (perspectives.list), at their paths with its root stripped; not with --lane or --surface. The manifest digest is then not recomputed, and `carbon patch` from this copy needs --base <revision> or --expect for a whole-entry write
 - `--jobs <JOBS>` (default `8`): Parallel downloads
 - `--no-marker`: Write no .carbon/materialized.json; `carbon patch` from this copy then needs --base <revision> or --expect
 

@@ -37,6 +37,11 @@ pub struct Marker {
     /// True when a path prefix filtered what was read.
     pub partial: bool,
     pub path_prefix: Option<String>,
+    /// The perspective read through, when one was (carbon-scm ITEM-2). Its
+    /// entries sit at the perspective's paths, not the tree's, so the marker
+    /// gives no base for any entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perspective: Option<String>,
     /// Entry path to the SHA-256 of its bytes as read (or as this CLI last wrote it).
     pub entries: BTreeMap<String, String>,
     /// Entry path to the submodule link (mode 160000) read there, or written
@@ -80,6 +85,9 @@ impl Marker {
     }
 
     pub fn expected(&self, entry: &str) -> Expected {
+        if self.perspective.is_some() {
+            return Expected::Unknown;
+        }
         if let Some(h) = self.entries.get(entry) {
             return Expected::Hash(h.clone());
         }
@@ -233,9 +241,20 @@ mod tests {
             snapshot: None,
             partial,
             path_prefix: prefix.map(str::to_owned),
+            perspective: None,
             entries: BTreeMap::from([("src/a.rs".to_string(), "aa".repeat(32))]),
             submodules: BTreeMap::new(),
         }
+    }
+
+    // carbon-scm ITEM-2: a copy read through a perspective holds the
+    // perspective's paths, so its marker is no base for any entry.
+    #[test]
+    fn a_perspective_marker_gives_no_base() {
+        let mut m = marker(true, None);
+        m.perspective = Some("tests-only".into());
+        assert_eq!(m.expected("src/a.rs"), Expected::Unknown);
+        assert_eq!(m.expected("src/new.rs"), Expected::Unknown);
     }
 
     #[test]

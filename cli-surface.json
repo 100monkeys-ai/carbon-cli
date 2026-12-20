@@ -500,6 +500,12 @@
           "takes_value": true
         },
         {
+          "multiple": false,
+          "name": "--perspective",
+          "required": false,
+          "takes_value": true
+        },
+        {
           "default": [
             "8"
           ],
@@ -690,6 +696,12 @@
         {
           "multiple": false,
           "name": "--surface",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--perspective",
           "required": false,
           "takes_value": true
         },
