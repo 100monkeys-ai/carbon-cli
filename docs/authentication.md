@@ -90,6 +90,11 @@ unless `--via` names another. The via profile signs in as usual (`carbon
 refused. A via profile cannot itself be grant-backed, and cannot be deleted
 while a grant-backed profile names it.
 
+Each exchange opens a session on the grant's seat, labelled with the
+profile's name. It records the client (`carbon <version>`), and the harness and
+model the agent runs when `CARBON_HARNESS` and `CARBON_MODEL` name them, for
+example `CARBON_HARNESS=claude-code CARBON_MODEL=claude-opus-5-5`.
+
 The exchanged token is kept in the OS keychain, under the profile's account
 followed by `#exchanged`, with its expiry; it is used while more than a
 minute is left, and exchanged again after. Nothing renews it: there is no

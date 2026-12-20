@@ -3832,7 +3832,9 @@ async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
     let v = client
         .call_tool(
             "tokens.exchange",
-            json!({"grant": grant, "session_label": ctx.profile.as_str()}),
+            Value::Object(exchange_arguments(grant, &ctx.profile, |name| {
+                std::env::var(name).ok()
+            })),
         )
         .await
         .map_err(|e| exchange_refusal(&ctx.profile, grant, server, e))?;
@@ -3850,6 +3852,40 @@ async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
     };
     auth::held_set(server, &ctx.profile, &held).await;
     Ok(held)
+}
+
+/// The client a session this carbon opens records: `carbon <version>`.
+fn client_name() -> String {
+    format!("carbon {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The environment variable naming the harness a grant-backed session runs in.
+pub const HARNESS_ENV: &str = "CARBON_HARNESS";
+/// The environment variable naming the model a grant-backed session runs.
+pub const MODEL_ENV: &str = "CARBON_MODEL";
+
+/// `tokens.exchange`'s arguments (spec R8.11, R13.16): the grant, the
+/// profile's name as the session label, the client always, and the harness
+/// and model from CARBON_HARNESS and CARBON_MODEL when they hold a value
+/// (carbon-scm ITEM-3), so the session says what runs it.
+fn exchange_arguments(
+    grant: &str,
+    profile: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Map<String, Value> {
+    let mut args = Map::new();
+    args.insert("grant".into(), json!(grant));
+    args.insert("session_label".into(), json!(profile));
+    args.insert("client".into(), json!(client_name()));
+    for (key, var) in [("harness", HARNESS_ENV), ("model", MODEL_ENV)] {
+        if let Some(v) = env(var)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            args.insert(key.into(), json!(v));
+        }
+    }
+    args
 }
 
 /// A refused exchange, in a sentence that names the profile and its grant.
@@ -4108,10 +4144,7 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
     let mut args = Map::new();
     args.insert("label".into(), json!(a.seat));
     args.insert("harness".into(), json!(harness));
-    args.insert(
-        "client".into(),
-        json!(format!("carbon-cli {}", env!("CARGO_PKG_VERSION"))),
-    );
+    args.insert("client".into(), json!(client_name()));
     if !a.reach.is_empty() {
         let reach = a
             .reach

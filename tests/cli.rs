@@ -42,6 +42,8 @@ async fn carbon(server: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Run 
             .env_remove("CARBON_WORKSPACE")
             .env_remove("CARBON_TREE")
             .env_remove("CARBON_INSTANCE")
+            .env_remove("CARBON_HARNESS")
+            .env_remove("CARBON_MODEL")
             .env("CARBON_SERVER", &server)
             .env("CARBON_TOKEN", TOKEN)
             .env("CARBON_KEYRING", "off")
@@ -2428,11 +2430,11 @@ async fn a_grant_profile_exchanges_and_acts_with_the_minted_token() {
     let calls = mock.tool_calls();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(calls[0].0, "tokens.exchange");
-    // The grant and the profile's name as the session label, nothing else:
-    // no refresh token is ever asked for.
+    // The grant, the profile's name as the session label and the client,
+    // nothing else: no refresh token is ever asked for.
     assert_eq!(
         calls[0].1,
-        json!({"grant": GRANT, "session_label": "worker-5"})
+        json!({"grant": GRANT, "session_label": "worker-5", "client": CLIENT})
     );
     assert_eq!(calls[1].0, "lanes.get");
     assert_eq!(calls[1].1["workspace"], "w-5");
@@ -2447,6 +2449,65 @@ async fn a_grant_profile_exchanges_and_acts_with_the_minted_token() {
     for out in [&r.stdout, &r.stderr] {
         assert!(!out.contains(TOKEN) && !out.contains(MINTED), "{out}");
     }
+}
+
+/// The client a session opened by this carbon records (carbon-scm ITEM-3).
+const CLIENT: &str = concat!("carbon ", env!("CARGO_PKG_VERSION"));
+
+/// carbon-scm ITEM-3: a session opened through a grant exchange records the
+/// harness and model from CARBON_HARNESS and CARBON_MODEL, and the client.
+#[tokio::test]
+async fn a_grant_exchange_records_the_harness_model_and_client() {
+    let mock = grant_server(None).await;
+    let (_tmp, cfg) = grant_config(&mock.url);
+    let r = carbon(
+        "unused",
+        &["--profile", "worker-5", "lane", "get", "x"],
+        &[
+            ("CARBON_CONFIG", cfg.as_str()),
+            ("CARBON_SERVER", ""),
+            ("CARBON_HARNESS", "claude-code"),
+            ("CARBON_MODEL", "claude-opus-5-5"),
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    assert_eq!(calls[0].0, "tokens.exchange");
+    assert_eq!(
+        calls[0].1,
+        json!({
+            "grant": GRANT,
+            "session_label": "worker-5",
+            "client": CLIENT,
+            "harness": "claude-code",
+            "model": "claude-opus-5-5"
+        })
+    );
+    // An empty value is no value.
+    let (_tmp2, cfg2) = grant_config(&mock.url);
+    let r = carbon(
+        "unused",
+        &["--profile", "worker-5", "lane", "get", "x"],
+        &[
+            ("CARBON_CONFIG", cfg2.as_str()),
+            ("CARBON_SERVER", ""),
+            ("CARBON_HARNESS", " "),
+            ("CARBON_MODEL", ""),
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let exchanges: Vec<Value> = mock
+        .tool_calls()
+        .into_iter()
+        .filter(|(n, _)| n == "tokens.exchange")
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(
+        exchanges.last().unwrap(),
+        &json!({"grant": GRANT, "session_label": "worker-5", "client": CLIENT})
+    );
 }
 
 #[tokio::test]
