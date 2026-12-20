@@ -96,6 +96,22 @@ pub struct Resolved {
     pub oauth_expires_at: Option<i64>,
 }
 
+impl Resolved {
+    /// The token a request to `server` carries: none for an anonymous call,
+    /// and a refusal, before any request, when the keychain held a
+    /// credential it could not read (carbon-scm spec R13.8). A request sent
+    /// on without it would be refused by the server as unauthenticated,
+    /// hiding the reason.
+    pub fn for_request(self, server: &str) -> Result<Option<Token>> {
+        match (self.token, self.keychain_error) {
+            (None, Some(e)) => bail!(
+                "could not read the token for {server} from the OS keychain ({e}); nothing was sent. Retry, set CARBON_TOKEN, or set CARBON_KEYRING=off to call with no token."
+            ),
+            (token, _) => Ok(token),
+        }
+    }
+}
+
 /// What the keychain holds for a server.
 #[derive(Debug, Clone)]
 pub enum Stored {
@@ -465,6 +481,49 @@ mod tests {
     }
 
     use super::*;
+
+    fn resolved(token: Option<&str>, keychain_error: Option<&str>) -> Resolved {
+        Resolved {
+            token: token.map(|t| Token::new(t).unwrap()),
+            source: if token.is_some() {
+                TokenSource::Keychain
+            } else {
+                TokenSource::None
+            },
+            keychain_error: keychain_error.map(str::to_owned),
+            oauth_expires_at: None,
+        }
+    }
+
+    // carbon-scm spec R13.8: a profile's credential is its store entry. When
+    // the store cannot be read the client has no credential to act with, and
+    // must stop before any request rather than send it with no bearer.
+    #[test]
+    fn a_keychain_that_cannot_be_read_stops_the_call_before_any_request() {
+        let e = resolved(None, Some("the OS keychain could not be read: timed out"))
+            .for_request(SERVER)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            format!(
+                "could not read the token for {SERVER} from the OS keychain (the OS keychain could not be read: timed out); nothing was sent. Retry, set CARBON_TOKEN, or set CARBON_KEYRING=off to call with no token."
+            )
+        );
+    }
+
+    #[test]
+    fn no_stored_credential_is_an_anonymous_call_and_a_stored_one_is_sent() {
+        assert!(resolved(None, None).for_request(SERVER).unwrap().is_none());
+        assert_eq!(
+            resolved(Some("tok"), None)
+                .for_request(SERVER)
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "tok"
+        );
+    }
 
     #[test]
     fn token_never_formats_its_value() {

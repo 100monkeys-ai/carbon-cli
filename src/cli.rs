@@ -1431,9 +1431,10 @@ impl Ctx {
                 eprintln!("# keychain: {e}");
             }
         }
+        let token = resolved.for_request(&server)?;
         Ok(McpClient::new(ClientOptions {
             endpoint: server,
-            token: resolved.token,
+            token,
             debug: self.debug,
             ignore_version: self.ignore_version,
         })?)
@@ -1955,7 +1956,7 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                     Some(g) => ctx.grant_client(&server, g).await?.0,
                     None => McpClient::new(ClientOptions {
                         endpoint: server.clone(),
-                        token: resolved.token.clone(),
+                        token: resolved.clone().for_request(&server)?,
                         debug: ctx.debug,
                         ignore_version: ctx.ignore_version,
                     })?,
@@ -3658,7 +3659,8 @@ async fn child_with_carbon_env(
         return Ok(cmd);
     }
     let resolved = auth::resolve(&server, ctx.profile(), ctx.token_stdin).await?;
-    let Some(token) = resolved.token else {
+    let source = resolved.source;
+    let Some(token) = resolved.for_request(&server)? else {
         bail!(
             "no token for {server}: run `carbon auth login`, set CARBON_TOKEN, or pass --token-stdin"
         );
@@ -3672,7 +3674,7 @@ async fn child_with_carbon_env(
         eprintln!(
             "# run {} with the token from {}",
             program.to_string_lossy(),
-            resolved.source
+            source
         );
     }
     Ok(cmd)
@@ -3808,7 +3810,8 @@ async fn grant_request_cmd(ctx: &Ctx, a: GrantRequestArgs, name: String) -> Resu
 async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
     let via = ctx.settings.via();
     let person = auth::resolve(server, Some(via), ctx.token_stdin).await?;
-    let Some(token) = person.token else {
+    let source = person.source;
+    let Some(token) = person.for_request(server)? else {
         bail!(
             "The profile `{}` cannot act: its via profile `{via}` is not signed in to {server}; run `carbon --profile {via} auth login`.",
             ctx.profile
@@ -3817,7 +3820,7 @@ async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
     if ctx.debug {
         eprintln!(
             "# server {server}; exchanging under seat grant {grant} with the credential from {}",
-            person.source
+            source
         );
     }
     let client = McpClient::new(ClientOptions {
