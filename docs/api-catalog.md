@@ -150,7 +150,11 @@ whole history.
   sub-file substitution, not only the first. `carbon lane resolve <patch-id>
   --computed-against <revision|none>` resolves one conflicting tree patch with
   it: the entries it names are rewritten against the trunk, and every other
-  entry of the patch is carried unchanged. 78 SCM tools.
+  entry of the patch is carried unchanged. 78 SCM tools. carbon 3.2.0, on
+  the same API, adds `carbon spawn --brief-workspace <WORKSPACE>` for a brief
+  in another workspace (see 3.2.0), and runs on a thread with an 8 MiB stack
+  on every platform: a debug build's `carbon reference` overflowed Windows'
+  1 MiB main stack.
 - **3.5.0** (MINOR, a tool added). `sessions.report_usage` (Carbon Forge
   ADR-0234, Carbon SCM R8.19): a session's usage since its last report (input
   and output tokens, a cost with its currency, the harness's window figures
