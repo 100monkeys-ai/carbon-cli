@@ -1088,6 +1088,15 @@ pub enum LaneCmd {
         /// audit row and the webhook.
         #[arg(long, value_name = "REASON", requires = "override_rows")]
         override_reason: Option<String>,
+        /// The composition hash you tested (Carbon SCM R5.35): refused when the
+        /// lane or the trunk under it changed since. Default: the one recorded
+        /// by a materialized copy of the lane at or above this directory.
+        #[arg(long, value_name = "HEX", conflicts_with = "no_expect")]
+        expect: Option<String>,
+        /// Send no composition hash: the landing is not checked against what
+        /// you tested.
+        #[arg(long)]
+        no_expect: bool,
         /// Retry key: a repeat with the same arguments answers the first result.
         #[arg(long)]
         idempotency_key: Option<String>,
@@ -3627,6 +3636,8 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
             dry_run,
             override_rows,
             override_reason,
+            expect,
+            no_expect,
             idempotency_key,
         } => {
             if let Ok(lane) = s.call("lanes.get", json!({"label": label})).await {
@@ -3651,8 +3662,51 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
                     json!({"rows": override_rows_arg(&override_rows), "reason": reason}),
                 );
             }
+            // carbon-scm ADR-0006 D8: land the composition that was tested.
+            let copy = crate::marker::find(std::path::Path::new("."))
+                .map(|(_, m)| m)
+                .filter(|m| {
+                    m.lane.as_deref() == Some(label.as_str()) && m.workspace == s.workspace()
+                });
+            let expected = if no_expect {
+                eprintln!(
+                    "carbon: --no-expect: the landing is not checked against the composition you tested."
+                );
+                None
+            } else if let Some(h) = expect {
+                Some(h)
+            } else if let Some(h) = copy.as_ref().and_then(|m| m.composition_hash.clone()) {
+                Some(h)
+            } else {
+                eprintln!(
+                    "carbon: no materialized copy of lane {label} here records its composition; the landing is not checked against what you tested (materialize the lane, test it and land from there, or pass --expect)."
+                );
+                None
+            };
+            let expected = match expected {
+                Some(h) if server_takes(&s, "lanes.land", "expected_composition_hash").await => {
+                    Some(h)
+                }
+                Some(h) => {
+                    eprintln!(
+                        "carbon: the server does not take expected_composition_hash (Carbon MCP API 3.4.0); the landing is not checked against composition {h}."
+                    );
+                    None
+                }
+                None => None,
+            };
+            put(
+                &mut a,
+                "expected_composition_hash",
+                expected.map(|h| json!(h)),
+            );
             put(&mut a, "idempotency_key", idempotency_key.map(|k| json!(k)));
-            ("lanes.land", a)
+            let v = s.call("lanes.land", Value::Object(a)).await?;
+            emit(ctx.json, &v, crate::rules::summary);
+            if !dry_run {
+                landed_against_tested(&v, copy.as_ref());
+            }
+            return ok();
         }
         LaneCmd::Abandon { label, reason } => {
             let mut a = Map::new();
@@ -3666,6 +3720,34 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
     // run show path rule conflicts beside the conflicts.
     emit(ctx.json, &v, crate::rules::summary);
     ok()
+}
+
+/// carbon-scm ADR-0006 D8: each tree a landing wrote, its manifest against
+/// the one the lane's copy was tested at, on standard error.
+fn landed_against_tested(v: &Value, copy: Option<&crate::marker::Marker>) {
+    let Some(written) = v.get("substrate").and_then(Value::as_array) else {
+        return;
+    };
+    for t in written {
+        let (Some(path), Some(landed)) = (
+            t.get("path").and_then(Value::as_str),
+            t.get("manifest_sha256").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let tested = copy
+            .filter(|m| m.tree.as_deref() == Some(path))
+            .and_then(|m| m.manifest_sha256.as_deref());
+        match tested {
+            Some(t) if t == landed => {
+                eprintln!("carbon: {path}: landed manifest {landed}, the one tested.")
+            }
+            Some(t) => eprintln!(
+                "carbon: {path}: landed manifest {landed}, not the {t} tested; the landing stands, so test what landed."
+            ),
+            None => eprintln!("carbon: {path}: landed manifest {landed}."),
+        }
+    }
 }
 
 /// `--override` rows as lanes.land takes them: a .landing-rules line as a

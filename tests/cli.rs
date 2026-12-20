@@ -28,6 +28,17 @@ fn fresh_cache_dir() -> std::path::PathBuf {
 /// Run the binary off the async runtime, with a clean environment: the token
 /// in CARBON_TOKEN, no keychain, a config path that does not exist.
 async fn carbon(server: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Run {
+    carbon_in(server, None, args, extra_env).await
+}
+
+/// [`carbon`], run in `cwd`.
+async fn carbon_in(
+    server: &str,
+    cwd: Option<&Path>,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Run {
+    let cwd = cwd.map(Path::to_path_buf);
     let server = server.to_string();
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let extra: Vec<(String, String)> = extra_env
@@ -53,6 +64,9 @@ async fn carbon(server: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Run 
             .env("CARBON_SITE_URL", "http://127.0.0.1:9");
         for (k, v) in &extra {
             cmd.env(k, v);
+        }
+        if let Some(d) = &cwd {
+            cmd.current_dir(d);
         }
         let Output {
             status,
@@ -3801,5 +3815,260 @@ async fn a_keychain_that_never_answers_exits_within_its_bound_naming_the_way_out
     assert!(
         mock.requests().is_empty(),
         "no request leaves without the token"
+    );
+}
+
+/// A materialized copy of lane `feat/x` of `repos/x` in workspace `ws`, at
+/// composition `a…a` with manifest `b…b`: its root, and a folder inside it.
+fn lane_copy(root: &Path) -> std::path::PathBuf {
+    let copy = root.join("copy");
+    std::fs::create_dir_all(copy.join(".carbon")).unwrap();
+    std::fs::create_dir_all(copy.join("src")).unwrap();
+    let marker = json!({
+        "format": "carbon-materialized/1", "workspace": "ws", "tree": "repos/x",
+        "tree_id": "t-1", "lane": "feat/x", "revision_id": 7, "snapshot": null,
+        "partial": false, "path_prefix": null, "entries": {},
+        "composition_hash": "a".repeat(64), "manifest_sha256": "b".repeat(64),
+    });
+    std::fs::write(copy.join(".carbon/materialized.json"), marker.to_string()).unwrap();
+    copy.join("src")
+}
+
+/// A server whose lanes.land takes `expected_composition_hash` (Carbon MCP
+/// API 3.4.0) and answers a landing of repos/x at manifest `landed`.
+async fn landing_server(landed: &'static str) -> Mock {
+    Mock::builder()
+        .tools(CARBON_TOOLS)
+        .schema(
+            "lanes.land",
+            scoped_schema(&["label", "intent", "dry_run", "expected_composition_hash"]),
+        )
+        .start(move |_, _| {
+            handler(move |name: &str, args: &Value| match name {
+                "lanes.land" if args.get("dry_run").is_none() => Reply::Json(json!({
+                    "lane": args["label"], "changeset_id": "cs-1",
+                    "composition_hash": "a".repeat(64),
+                    "substrate": [{"kind": "tree", "entity_id": "t-1", "path": "repos/x",
+                        "revision_id": 9, "manifest_sha256": landed.repeat(64)}],
+                })),
+                _ => Reply::Json(json!({"moved_count": 0, "would_land": true})),
+            })
+        })
+        .await
+}
+
+fn land_args(calls: &[(String, Value)]) -> Value {
+    calls
+        .iter()
+        .rfind(|(t, _)| t == "lanes.land")
+        .unwrap()
+        .1
+        .clone()
+}
+
+/// carbon-scm ADR-0006 D8 (Update of 2026-12-20, zaru ITEM-993): `carbon lane
+/// land` sends the composition hash the lane's materialized copy recorded, so
+/// a lane or a trunk that changed after the copy was tested is refused, and
+/// prints the manifest landed against the one tested.
+#[tokio::test]
+async fn lane_land_sends_the_composition_its_copy_recorded() {
+    let mock = landing_server("b").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let inside = lane_copy(tmp.path());
+    let r = carbon_in(
+        &mock.url,
+        Some(&inside),
+        &["-w", "ws", "lane", "land", "feat/x", "--intent", "ship"],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        land_args(&mock.tool_calls())["expected_composition_hash"],
+        "a".repeat(64)
+    );
+    assert!(
+        r.stderr.contains(&format!(
+            "repos/x: landed manifest {}, the one tested",
+            "b".repeat(64)
+        )),
+        "{}",
+        r.stderr
+    );
+
+    // The landed tree is not the one tested: said, though the land stands.
+    let other = landing_server("d").await;
+    let r = carbon_in(
+        &other.url,
+        Some(&inside),
+        &["-w", "ws", "lane", "land", "feat/x", "--intent", "ship"],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains(&format!(
+            "repos/x: landed manifest {}, not the {} tested",
+            "d".repeat(64),
+            "b".repeat(64)
+        )),
+        "{}",
+        r.stderr
+    );
+}
+
+/// The same: `--expect` names the hash, wherever the command runs;
+/// `--no-expect` sends none and says so; a copy of another lane, or none,
+/// gives none and says the landing is not checked.
+#[tokio::test]
+async fn lane_land_expect_and_no_expect() {
+    let mock = landing_server("b").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let inside = lane_copy(tmp.path());
+    let c = "c".repeat(64);
+
+    let r = carbon_in(
+        &mock.url,
+        Some(tmp.path()),
+        &[
+            "-w",
+            "ws",
+            "lane",
+            "land",
+            "feat/x",
+            "--intent",
+            "ship",
+            "--dry-run",
+            "--expect",
+            &c,
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        land_args(&mock.tool_calls())["expected_composition_hash"],
+        c
+    );
+
+    let r = carbon_in(
+        &mock.url,
+        Some(&inside),
+        &[
+            "-w",
+            "ws",
+            "lane",
+            "land",
+            "feat/x",
+            "--intent",
+            "ship",
+            "--dry-run",
+            "--no-expect",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        land_args(&mock.tool_calls())
+            .get("expected_composition_hash")
+            .is_none()
+    );
+    assert!(
+        r.stderr.contains("--no-expect: the landing is not checked"),
+        "{}",
+        r.stderr
+    );
+
+    for (cwd, label) in [(inside.as_path(), "feat/y"), (tmp.path(), "feat/x")] {
+        let r = carbon_in(
+            &mock.url,
+            Some(cwd),
+            &[
+                "-w",
+                "ws",
+                "lane",
+                "land",
+                label,
+                "--intent",
+                "ship",
+                "--dry-run",
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert!(
+            land_args(&mock.tool_calls())
+                .get("expected_composition_hash")
+                .is_none()
+        );
+        assert!(
+            r.stderr.contains(&format!(
+                "no materialized copy of lane {label} here records its composition"
+            )),
+            "{}",
+            r.stderr
+        );
+    }
+
+    // --expect and --no-expect together are refused before any call.
+    let before = mock.tool_calls().len();
+    let r = carbon_in(
+        &mock.url,
+        Some(&inside),
+        &[
+            "-w",
+            "ws",
+            "lane",
+            "land",
+            "feat/x",
+            "--intent",
+            "ship",
+            "--expect",
+            &c,
+            "--no-expect",
+        ],
+        &[],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+    assert_eq!(mock.tool_calls().len(), before);
+}
+
+/// The same: a server from before Carbon MCP API 3.4.0 does not take the
+/// hash, so it is not sent, and the CLI says the landing is not checked.
+#[tokio::test]
+async fn lane_land_does_not_send_the_hash_to_a_server_that_does_not_take_it() {
+    let mock = echo_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let inside = lane_copy(tmp.path());
+    let r = carbon_in(
+        &mock.url,
+        Some(&inside),
+        &[
+            "-w",
+            "ws",
+            "lane",
+            "land",
+            "feat/x",
+            "--intent",
+            "ship",
+            "--dry-run",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        land_args(&mock.tool_calls())
+            .get("expected_composition_hash")
+            .is_none()
+    );
+    assert!(
+        r.stderr
+            .contains("the server does not take expected_composition_hash"),
+        "{}",
+        r.stderr
     );
 }

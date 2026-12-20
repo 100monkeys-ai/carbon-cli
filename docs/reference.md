@@ -667,6 +667,8 @@ Options:
 - `--dry-run`: Check that the lane would land; land nothing
 - `--override <ROW>`: A workspace admin's waiver of a landing rule (R5.37b): a .landing-rules row by line, trunk_clearance, fork_clearance, or all. Repeat for several; needs --override-reason
 - `--override-reason <REASON>`: Why the rules are waived, one line: kept on the changeset intent, the audit row and the webhook
+- `--expect <HEX>`: The composition hash you tested (Carbon SCM R5.35): refused when the lane or the trunk under it changed since. Default: the one recorded by a materialized copy of the lane at or above this directory
+- `--no-expect`: Send no composition hash: the landing is not checked against what you tested
 - `--idempotency-key <IDEMPOTENCY_KEY>`: Retry key: a repeat with the same arguments answers the first result
 
 ### `carbon lane abandon`

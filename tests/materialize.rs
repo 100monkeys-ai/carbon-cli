@@ -24,6 +24,9 @@ struct Fixture {
     /// Answer the whole lane even when asked through a checkpoint, as a
     /// server from before lane checkpoints does.
     ignore_through: bool,
+    /// Answer another composition hash on every page after the first, as a
+    /// lane written to while its pages are read is.
+    drift_composition: bool,
 }
 
 impl Fixture {
@@ -43,6 +46,7 @@ impl Fixture {
             corrupt: None,
             wrong_manifest: false,
             ignore_through: false,
+            drift_composition: false,
         }
     }
 
@@ -106,6 +110,7 @@ impl Fixture {
                     wire.push(v);
                 }
                 let ignore_through = fixture.ignore_through;
+                let drift = fixture.drift_composition;
                 common::handler(move |name: &str, args: &Value| {
                     assert_eq!(name, "trees.materialize");
                     assert_eq!(args["workspace"], "ws");
@@ -123,7 +128,8 @@ impl Fixture {
                         "lane": args.get("lane").cloned(),
                     });
                     if args.get("lane").is_some() {
-                        reply["composition_hash"] = json!("c".repeat(64));
+                        let c = if drift && offset > 0 { "d" } else { "c" };
+                        reply["composition_hash"] = json!(c.repeat(64));
                     }
                     if let Some(t) = args.get("through").filter(|_| !ignore_through) {
                         reply["through"] = json!({"name": t, "sequence": 1});
@@ -429,6 +435,46 @@ async fn a_through_read_names_its_checkpoint_on_every_page_and_in_the_marker() {
     .unwrap();
     assert_eq!(marker["through"], "red", "{marker}");
     assert_eq!(marker["lane"], "cli/initial", "{marker}");
+}
+
+/// carbon-scm ADR-0006 D8 (Update of 2026-12-20, zaru ITEM-993): a lane's
+/// copy records the composition hash it was read at (Carbon SCM R5.35) and
+/// the manifest written, so `carbon lane land` can land that composition and
+/// nothing else.
+#[tokio::test]
+async fn a_lane_copy_records_its_composition_and_manifest_in_the_marker() {
+    let (mock, manifest) = Fixture::standard().serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    materialize::materialize(&session(&mock), &request(), &dir, &Options::default())
+        .await
+        .unwrap();
+    let marker: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(".carbon/materialized.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(marker["composition_hash"], "c".repeat(64), "{marker}");
+    assert_eq!(marker["manifest_sha256"], manifest, "{marker}");
+}
+
+/// The same: a lane whose composition hash changes between the pages of one
+/// read was written to meanwhile, so the copy would be no one composition.
+#[tokio::test]
+async fn a_lane_whose_composition_changes_between_pages_writes_nothing() {
+    let mut fixture = Fixture::standard();
+    fixture.drift_composition = true;
+    let (mock, _) = fixture.serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    let err = materialize::materialize(&session(&mock), &request(), &dir, &Options::default())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("the lane changed while its pages were read"),
+        "{err}"
+    );
+    assert!(!dir.exists());
 }
 
 #[tokio::test]

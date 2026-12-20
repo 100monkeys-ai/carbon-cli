@@ -1102,6 +1102,18 @@
         },
         {
           "multiple": false,
+          "name": "--expect",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--no-expect",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
           "name": "--idempotency-key",
           "required": false,
           "takes_value": true

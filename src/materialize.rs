@@ -239,6 +239,12 @@ pub async fn fetch_answer(session: &Session, req: &Request) -> Result<(Value, Ve
                     "the tree changed while its pages were read; nothing was written, run it again"
                 );
             }
+            // carbon-scm ADR-0006 D8: a copy is of one composition, or none.
+            if h.get("composition_hash") != page.get("composition_hash") {
+                bail!(
+                    "the lane changed while its pages were read; nothing was written, run it again"
+                );
+            }
         }
         if let Some(Value::Array(list)) = page.get_mut("entries").map(Value::take) {
             entries.extend(list);
@@ -628,6 +634,13 @@ fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Repo
         path_prefix: req.path_prefix.clone(),
         perspective: req.perspective.clone(),
         through: req.through.clone(),
+        composition_hash: match &req.selector {
+            Selector::Lane(_) => report.composition_hash.clone(),
+            _ => None,
+        },
+        manifest_sha256: report
+            .manifest_verified
+            .then(|| report.manifest_sha256.clone()),
         entries,
         submodules,
     };

@@ -47,6 +47,16 @@ pub struct Marker {
     /// of an entry a later lane row changed is refused by its expected base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through: Option<String>,
+    /// On a lane: the composition hash read (Carbon SCM R5.35), which
+    /// `carbon lane land` sends as `expected_composition_hash`, so that only
+    /// the composition this copy holds lands (carbon-scm ADR-0006 D8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition_hash: Option<String>,
+    /// The digest of the whole manifest read, when the whole tree was read
+    /// and verified against it: what `carbon lane land` compares the landed
+    /// tree with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
     /// Entry path to the SHA-256 of its bytes as read (or as this CLI last wrote it).
     pub entries: BTreeMap<String, String>,
     /// Entry path to the submodule link (mode 160000) read there, or written
@@ -248,6 +258,8 @@ mod tests {
             path_prefix: prefix.map(str::to_owned),
             perspective: None,
             through: None,
+            composition_hash: None,
+            manifest_sha256: None,
             entries: BTreeMap::from([("src/a.rs".to_string(), "aa".repeat(32))]),
             submodules: BTreeMap::new(),
         }
