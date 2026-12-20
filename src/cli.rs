@@ -1037,6 +1037,47 @@ pub enum LaneCmd {
         #[arg(long)]
         offset: Option<u64>,
     },
+    /// Resolve one conflicting tree patch (lanes.resolve): the entries it
+    /// names are rewritten against the trunk, and every other entry of the
+    /// patch is carried unchanged. The old patch stays on the lane. Page,
+    /// atom, library and move resolutions go through `carbon call`.
+    Resolve {
+        /// The conflicting patch's id, as `carbon lane conflicts` gives it.
+        patch_id: String,
+        /// The trunk revision you computed the resolution from, or `none`
+        /// when the trunk held none: refused when the trunk changed a file
+        /// the resolution writes since.
+        #[arg(long, value_name = "REVISION|none")]
+        computed_against: String,
+        /// Why this resolution: kept on the new patch.
+        #[arg(long)]
+        note: Option<String>,
+        /// Substitute text in an entry; pairs with the next --old and --new.
+        #[arg(long = "replace", value_name = "PATH", requires_all = ["old", "new"])]
+        replace: Vec<String>,
+        /// The text --replace finds; it must occur once.
+        #[arg(long = "old", allow_hyphen_values = true)]
+        old: Vec<String>,
+        /// The text --replace writes.
+        #[arg(long = "new", allow_hyphen_values = true)]
+        new: Vec<String>,
+        /// Write an entry from a file's bytes, stored as a blob first:
+        /// <entry_path>=@<file> (repeatable).
+        #[arg(long = "upsert", value_name = "PATH=@FILE")]
+        upsert: Vec<String>,
+        /// The mode of an upserted entry: <entry_path>=<100644|100755|120000>.
+        #[arg(long = "mode", value_name = "PATH=MODE")]
+        mode: Vec<String>,
+        /// Remove an entry (repeatable).
+        #[arg(long = "remove", value_name = "PATH")]
+        remove: Vec<String>,
+        /// Take an entry the patch writes out of it (repeatable).
+        #[arg(long = "drop", value_name = "PATH")]
+        drop: Vec<String>,
+        /// Retry key: a repeat with the same arguments answers the first result.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
     /// What moved under a lane since its patches were taken, and its
     /// conflicts: each with the trunk changesets since (their intents) and the
     /// trunk's diff (lanes.conflicts with include_moved).
@@ -3610,6 +3651,81 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
             } else {
                 ExitCode::SUCCESS
             });
+        }
+        LaneCmd::Resolve {
+            patch_id,
+            computed_against,
+            note,
+            replace,
+            old,
+            new,
+            upsert,
+            mode,
+            remove,
+            drop,
+            idempotency_key,
+        } => {
+            let mut a = Map::new();
+            a.insert("patch_id".into(), json!(patch_id));
+            let against = match computed_against.as_str() {
+                "none" => Value::Null,
+                r => json!(r.parse::<u64>().map_err(|_| anyhow!(
+                    "--computed-against takes a trunk revision or `none`, not `{r}`"
+                ))?),
+            };
+            a.insert("computed_against".into(), against);
+            put(&mut a, "note", note.map(|n| json!(n)));
+            if old.len() != replace.len() || new.len() != replace.len() {
+                bail!("each --replace takes one --old and one --new");
+            }
+            let patches: Vec<Value> = replace
+                .iter()
+                .zip(&old)
+                .zip(&new)
+                .map(|((p, o), n)| json!({"entry_path": p, "old_string": o, "new_string": n}))
+                .collect();
+            let mut modes = BTreeMap::new();
+            for spec in &mode {
+                let (p, m) = patch::parse_mode(spec)?;
+                modes.insert(p, m);
+            }
+            let mut upserts = Vec::with_capacity(upsert.len());
+            for spec in &upsert {
+                let (p, file) = patch::parse_upsert(spec)?;
+                if marker::is_marker_path(&p) {
+                    bail!("{p} is the materialize marker; it is never uploaded");
+                }
+                let bytes = match patch::read_content(&file)? {
+                    Content::Text(t) => t.into_bytes(),
+                    Content::Binary(b) => b,
+                };
+                let mut u = json!({"path": p, "sha256": put_blob(&s, &bytes).await?});
+                if let Some(m) = modes.remove(&p) {
+                    u["mode"] = json!(m);
+                }
+                upserts.push(u);
+            }
+            if let Some(p) = modes.keys().next() {
+                bail!("--mode {p}: no --upsert writes it");
+            }
+            if patches.is_empty() && upserts.is_empty() && remove.is_empty() && drop.is_empty() {
+                bail!("the resolution names nothing: pass --replace, --upsert, --remove or --drop");
+            }
+            for (key, v) in [
+                ("patches", patches),
+                ("upserts", upserts),
+                ("removals", remove.into_iter().map(Value::String).collect()),
+                (
+                    "drop_entries",
+                    drop.into_iter().map(Value::String).collect(),
+                ),
+            ] {
+                if !v.is_empty() {
+                    a.insert(key.into(), Value::Array(v));
+                }
+            }
+            put(&mut a, "idempotency_key", idempotency_key.map(|k| json!(k)));
+            ("lanes.resolve", a)
         }
         LaneCmd::Approve {
             label,

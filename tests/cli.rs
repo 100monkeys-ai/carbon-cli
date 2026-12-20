@@ -4072,3 +4072,130 @@ async fn lane_land_does_not_send_the_hash_to_a_server_that_does_not_take_it() {
         r.stderr
     );
 }
+
+/// carbon-scm ITEM-1: `carbon lane resolve` answers one conflicting tree
+/// patch as lanes.resolve takes it. Substitutions, upserts (each stored as a
+/// blob first), removals and drop_entries go in command-line order, with the
+/// trunk revision the resolution was computed from and its note.
+#[tokio::test]
+async fn lane_resolve_sends_a_tree_resolution() {
+    let mut tools = CARBON_TOOLS.to_vec();
+    tools.push("lanes.resolve");
+    let mock = Mock::builder()
+        .tools(&tools)
+        .start(|_, _| {
+            handler(|name, args| match name {
+                "blobs.put" => Reply::Json(json!({"sha256": args["sha256"]})),
+                _ => Reply::Json(json!({"tool": name, "arguments": args})),
+            })
+        })
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("b.txt");
+    std::fs::write(&file, "resolved\n").unwrap();
+    let upsert = format!("docs/b.txt=@{}", file.display());
+    let patch = "6f1c2f0e-6b1e-4c39-9a51-3a0f5f0f2a11";
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws",
+            "--json",
+            "lane",
+            "resolve",
+            patch,
+            "--computed-against",
+            "8188",
+            "--note",
+            "keep both",
+            "--replace",
+            "src/lib.rs",
+            "--old",
+            "fn x",
+            "--new",
+            "fn y",
+            "--upsert",
+            &upsert,
+            "--mode",
+            "docs/b.txt=100755",
+            "--remove",
+            "old.txt",
+            "--drop",
+            "scratch.txt",
+            "--idempotency-key",
+            "k1",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    let sha = carbon_cli::seal::sha256_hex(b"resolved\n");
+    assert_eq!(calls[0].0, "blobs.put");
+    assert_eq!(calls[0].1["sha256"], sha.as_str());
+    let (tool, sent) = calls.last().unwrap();
+    assert_eq!(tool, "lanes.resolve");
+    assert_eq!(
+        *sent,
+        json!({
+            "workspace": "ws",
+            "patch_id": patch,
+            "computed_against": 8188,
+            "note": "keep both",
+            "patches": [{"entry_path": "src/lib.rs", "old_string": "fn x", "new_string": "fn y"}],
+            "upserts": [{"path": "docs/b.txt", "sha256": sha, "mode": "100755"}],
+            "removals": ["old.txt"],
+            "drop_entries": ["scratch.txt"],
+            "idempotency_key": "k1",
+        })
+    );
+}
+
+/// `--computed-against none` sends null, for a file the trunk held none of;
+/// a resolution that names nothing is refused before any call.
+#[tokio::test]
+async fn lane_resolve_takes_none_and_refuses_an_empty_resolution() {
+    let mut tools = CARBON_TOOLS.to_vec();
+    tools.push("lanes.resolve");
+    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
+    let patch = "6f1c2f0e-6b1e-4c39-9a51-3a0f5f0f2a11";
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws",
+            "lane",
+            "resolve",
+            patch,
+            "--computed-against",
+            "none",
+            "--drop",
+            "a.txt",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["computed_against"], Value::Null);
+    assert_eq!(calls[0].1["drop_entries"], json!(["a.txt"]));
+
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws",
+            "lane",
+            "resolve",
+            patch,
+            "--computed-against",
+            "9",
+        ],
+        &[],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+    assert!(r.stderr.contains("names nothing"), "{}", r.stderr);
+    assert_eq!(mock.tool_calls().len(), 1);
+}

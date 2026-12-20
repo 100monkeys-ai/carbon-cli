@@ -874,6 +874,7 @@
         "get",
         "diff",
         "conflicts",
+        "resolve",
         "review",
         "approve",
         "land",
@@ -1005,6 +1006,79 @@
       "command": "carbon lane conflicts",
       "json": "tool:lanes.conflicts",
       "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<PATCH_ID>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--computed-against",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--note",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--replace",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--old",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--new",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--upsert",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--mode",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--remove",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--drop",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--idempotency-key",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon lane resolve",
+      "json": "tool:lanes.resolve",
+      "json_checked": true
     },
     {
       "args": [

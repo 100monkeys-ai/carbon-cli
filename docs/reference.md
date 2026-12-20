@@ -613,6 +613,31 @@ Options:
 - `--limit <LIMIT>`: At most this many conflicts in one answer
 - `--offset <OFFSET>`: Start at this conflict (from a previous answer's next_offset)
 
+### `carbon lane resolve`
+
+Resolve one conflicting tree patch (lanes.resolve): the entries it names are rewritten against the trunk, and every other entry of the patch is carried unchanged. The old patch stays on the lane. Page, atom, library and move resolutions go through `carbon call`
+
+```text
+carbon lane resolve [OPTIONS] --computed-against <REVISION|none> <PATCH_ID>
+```
+
+Arguments:
+
+- `<PATCH_ID>` (required): The conflicting patch's id, as `carbon lane conflicts` gives it
+
+Options:
+
+- `--computed-against <REVISION|none>` (required): The trunk revision you computed the resolution from, or `none` when the trunk held none: refused when the trunk changed a file the resolution writes since
+- `--note <NOTE>`: Why this resolution: kept on the new patch
+- `--replace <PATH>`: Substitute text in an entry; pairs with the next --old and --new
+- `--old <OLD>`: The text --replace finds; it must occur once
+- `--new <NEW>`: The text --replace writes
+- `--upsert <PATH=@FILE>`: Write an entry from a file's bytes, stored as a blob first: <entry_path>=@<file> (repeatable)
+- `--mode <PATH=MODE>`: The mode of an upserted entry: <entry_path>=<100644|100755|120000>
+- `--remove <PATH>`: Remove an entry (repeatable)
+- `--drop <PATH>`: Take an entry the patch writes out of it (repeatable)
+- `--idempotency-key <IDEMPOTENCY_KEY>`: Retry key: a repeat with the same arguments answers the first result
+
 ### `carbon lane review`
 
 What moved under a lane since its patches were taken, and its conflicts: each with the trunk changesets since (their intents) and the trunk's diff (lanes.conflicts with include_moved)

@@ -171,6 +171,7 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     ("lane get", "tool:lanes.get", false),
     ("lane diff", "tool:lanes.diff", false),
     ("lane conflicts", "tool:lanes.conflicts", false),
+    ("lane resolve", "tool:lanes.resolve", true),
     ("lane review", "tool:lanes.conflicts", false),
     ("lane approve", "tool:lanes.approve", false),
     ("lane land", "tool:lanes.land", false),

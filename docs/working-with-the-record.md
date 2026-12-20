@@ -83,6 +83,26 @@ before it lands. A workspace that wants them seen before landing uses
 landing rules: an approval binds to the lane's composition hash, which any
 trunk move under the lane changes, so it must be given again.
 
+### Resolving a conflict
+
+A patch is in conflict when the trunk has changed an entry it writes since it
+was stored. `carbon lane conflicts` names the patch and each entry in
+conflict. `carbon lane resolve` answers it with a new patch that rewrites only
+the entries it names, computed against a trunk revision you give. Every other
+entry of the old patch is carried unchanged, `--drop` takes one out of it, and
+the old patch stays on the lane.
+
+```sh
+carbon lane conflicts feat/x                     # the patch id, and what the trunk changed
+carbon lane resolve <patch-id> --computed-against 8188 \
+  --replace src/lib.rs --old "fn x" --new "fn y" --note "kept both changes"
+```
+
+The resolution is refused when the trunk changed an entry it writes after
+`--computed-against`. `--upsert`, `--remove` and `--drop` resolve whole
+entries. A server older than Carbon MCP API 3.6.0 takes no `--drop`, and keeps
+only the entries a resolution names.
+
 ### Land what you tested
 
 Because a lane's view is live, the trunk can move under it between the build
