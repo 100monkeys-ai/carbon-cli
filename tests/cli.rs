@@ -46,7 +46,9 @@ async fn carbon(server: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Run 
             .env("CARBON_TOKEN", TOKEN)
             .env("CARBON_KEYRING", "off")
             .env("CARBON_CONFIG", cfg.join("config.toml"))
-            .env("CARBON_CACHE_DIR", fresh_cache_dir());
+            .env("CARBON_CACHE_DIR", fresh_cache_dir())
+            // No test reaches the network: the release index is not served here.
+            .env("CARBON_SITE_URL", "http://127.0.0.1:9");
         for (k, v) in &extra {
             cmd.env(k, v);
         }
@@ -1254,9 +1256,12 @@ async fn version_against_a_server() {
     assert_eq!(v["carbon"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["server"]["mcp_api"], "2.999.0");
     assert_eq!(v["server"]["compat"]["status"], "server_newer");
-    assert!(r.stderr.contains(
-        "Upgrade with `cargo install --locked carbon-scm-cli` or from https://github.com/100monkeys-ai/carbon-cli/releases"
-    ));
+    assert!(
+        r.stderr
+            .contains("`carbon upgrade` installs the newest carbon that speaks Carbon MCP API 2.x"),
+        "{}",
+        r.stderr
+    );
 }
 
 #[tokio::test]

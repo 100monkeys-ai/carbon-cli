@@ -91,11 +91,6 @@ mod notices {
 /// separate (`CARGO_PKG_VERSION`): a CLI release need not change the API, and
 /// an API version is not bumped for a CLI change.
 pub const MCP_API_VERSION: &str = crate::mcp_api_version!();
-/// Where releases of this client are published: binaries on GitHub Releases,
-/// the crate on crates.io.
-pub const RELEASES_URL: &str = "https://github.com/100monkeys-ai/carbon-cli/releases";
-/// How to install a release from crates.io.
-pub const CARGO_INSTALL: &str = concat!("cargo install --locked ", env!("CARGO_PKG_NAME"));
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
@@ -124,10 +119,11 @@ pub enum McpError {
         "the server does not offer the tool `{0}` (checked against its tools/list); `carbon tools` lists what it offers"
     )]
     UnknownTool(String),
+    /// A server of another Carbon MCP API MAJOR (ADR-0004 D4). The command
+    /// line reports it as [`crate::release::Refusal`], which names the release
+    /// that speaks the server's MAJOR.
     #[error(
-        "the server speaks Carbon MCP API {server}, a different major version from this carbon ({client}); install a matching carbon with `{install}` or from {releases}, or pass --ignore-version",
-        install = CARGO_INSTALL,
-        releases = RELEASES_URL
+        "the server speaks Carbon MCP API {server}, a different major version from this carbon ({client}); `carbon upgrade` installs a carbon that speaks it. At your own risk, --ignore-version proceeds anyway"
     )]
     Incompatible { server: String, client: String },
 }
@@ -230,7 +226,8 @@ pub fn compat_warning(verdict: &Compat, client: &str) -> Option<String> {
     match verdict {
         Compat::Equal { .. } | Compat::MajorMismatch { .. } => None,
         Compat::ServerNewer { server } => Some(format!(
-            "warning: the server speaks Carbon MCP API {server}; this carbon is {client}. Upgrade with `{CARGO_INSTALL}` or from {RELEASES_URL}"
+            "warning: the server speaks Carbon MCP API {server}; this carbon is {client}. `carbon upgrade` installs the newest carbon that speaks Carbon MCP API {major}.x",
+            major = parse_semver(server).map_or(0, |v| v.0)
         )),
         Compat::ServerOlder { server } => Some(format!(
             "warning: the server speaks Carbon MCP API {server}, older than this carbon ({client}); typed commands still check the server's tools/list"
@@ -972,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn compat_warnings_name_the_releases_page() {
+    fn compat_warnings_name_carbon_upgrade() {
         let w = compat_warning(
             &Compat::ServerNewer {
                 server: "1.1.0".into(),
@@ -981,8 +978,8 @@ mod tests {
         )
         .unwrap();
         assert!(w.contains("Carbon MCP API 1.1.0"));
-        assert!(w.contains(RELEASES_URL));
-        assert!(w.contains("cargo install --locked carbon-scm-cli"));
+        assert!(w.contains("`carbon upgrade`"), "{w}");
+        assert!(w.contains("Carbon MCP API 1.x"), "{w}");
         assert!(
             compat_warning(
                 &Compat::Equal {

@@ -384,3 +384,28 @@ pub fn handler(f: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static) -> Han
 pub fn echo() -> Handler {
     handler(|name, args| Reply::Json(json!({"tool": name, "arguments": args})))
 }
+
+/// The files a [`static_site`] serves, by URL path; a test may add to them
+/// once it knows the site's base URL.
+pub type Files = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+/// A static site on 127.0.0.1 serving these paths (`/cli/releases.json`,
+/// release assets, catalogs); anything else is 404. Answers its base URL.
+pub async fn static_site(files: Files) -> String {
+    let app = Router::new().fallback(move |uri: axum::http::Uri| {
+        let files = files.clone();
+        async move {
+            let found = files.lock().unwrap().get(uri.path()).cloned();
+            match found {
+                Some(b) => (StatusCode::OK, b).into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    base
+}

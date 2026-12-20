@@ -187,6 +187,19 @@ Print this client's version; with --server, the server's too
 carbon version [OPTIONS]
 ```
 
+## `carbon upgrade`
+
+Install another carbon release for this platform from GitHub Releases, in place of this one: with no --to, the newest release whose Carbon MCP API has the server's MAJOR (from carbon-scm.com/cli/releases.json). The asset must match the release's SHA256SUMS; releases are checksummed, not signed. The binary is replaced atomically
+
+```text
+carbon upgrade [OPTIONS]
+```
+
+Options:
+
+- `--to <VERSION>`: The release to install (`X.Y.Z`). Without it, the newest release that speaks the server's Carbon MCP API MAJOR
+- `--path <FILE>`: Replace this file instead of the running carbon
+
 ## `carbon ground`
 
 Orientation for the workspace (cortex.ground)

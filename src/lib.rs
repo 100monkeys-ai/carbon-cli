@@ -32,6 +32,7 @@ pub mod oauth;
 pub mod output;
 pub mod patch;
 pub mod reference;
+pub mod release;
 pub mod review;
 pub mod rules;
 pub mod seal;

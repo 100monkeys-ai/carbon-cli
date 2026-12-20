@@ -1,6 +1,6 @@
 ---
 title: Install
-description: Install carbon from crates.io with cargo, or download a binary from GitHub Releases with SHA-256 checksums; carbon's own version is separate from the Carbon MCP API version it speaks.
+description: Install carbon from crates.io with cargo, or download a binary from GitHub Releases with SHA-256 checksums; upgrade it in place with carbon upgrade; carbon's own version is separate from the Carbon MCP API version it speaks.
 ---
 
 ## From crates.io
@@ -11,7 +11,8 @@ With Rust 1.85 or later:
 cargo install --locked carbon-scm-cli
 ```
 
-The crate is `carbon-scm-cli`; the command it installs is `carbon`. Run the
+The crate is [`carbon-scm-cli`](https://crates.io/crates/carbon-scm-cli); the
+command it installs is `carbon`. Every release is published there. Run the
 same command again to upgrade, or pin a version with `--version X.Y.Z`.
 
 ## A binary from GitHub Releases
@@ -28,6 +29,28 @@ sha256sum --ignore-missing -c SHA256SUMS
 tar xzf carbon-2.0.0-x86_64-unknown-linux-musl.tar.gz
 install carbon-2.0.0-x86_64-unknown-linux-musl/carbon ~/.local/bin/
 ```
+
+Releases are **checksummed, not signed**: `SHA256SUMS` proves a download is
+the file the release published, not who published it.
+
+## Upgrading
+
+`carbon upgrade` replaces the running `carbon` with another release, for this
+platform, from GitHub Releases:
+
+```sh
+carbon upgrade               # the newest release that speaks the server's Carbon MCP API MAJOR
+carbon upgrade --to 2.0.0    # this release
+carbon upgrade --to 2.0.0 --path ~/bin/carbon   # replace another file
+```
+
+It reads which release speaks which Carbon MCP API version from the release
+index, `https://carbon-scm.com/cli/releases.json`, which carbon-scm.com
+generates from the release cuts (`CARBON_SITE_URL` names another site). It
+downloads the platform's asset and the release's `SHA256SUMS`, refuses an
+asset that `SHA256SUMS` does not list or whose hash differs, and replaces the
+binary atomically: the new file is written beside the old one, then renamed
+over it. It says, every time, that releases are checksummed and not signed.
 
 ## From source
 
@@ -65,14 +88,33 @@ compares it with the Carbon MCP API version it speaks:
 | Server advertises | What carbon does |
 | --- | --- |
 | the same version | proceeds |
-| same MAJOR, newer MINOR/PATCH | warns once on stderr (*upgrade with `cargo install --locked carbon-scm-cli` or from GitHub Releases*) and proceeds |
+| same MAJOR, newer MINOR/PATCH | warns once on stderr (*`carbon upgrade` installs the newest carbon that speaks it*) and proceeds |
 | same MAJOR, older | warns once and proceeds; typed commands still check the server's `tools/list` |
-| another MAJOR | refuses, unless `--ignore-version` |
+| another MAJOR | refuses, naming the release that speaks the server's MAJOR and the command that installs it (`carbon upgrade --to X.Y.Z`); `--ignore-version` proceeds anyway, at your own risk |
 | no semantic version (e.g. a git SHA) | warns once that the server does not advertise a Carbon MCP API version, and proceeds |
 
 "Once" means once per server and advertised version, not once per command:
 carbon remembers the notices it has shown in `<user cache dir>/carbon/version-notices`
 (or `$CARBON_CACHE_DIR`), and `--debug` always shows them.
+
+The refusal is meant for agents as much as people. Under `--json`, the error
+object on stdout carries a stable code and fields beside the message:
+
+```json
+{
+  "error": "the server speaks Carbon MCP API 3.0.0, a different major version …",
+  "code": "api_major_mismatch",
+  "server": "3.0.0",
+  "client": "2.1.0",
+  "upgrade_to": "3.0.0",
+  "command": "carbon upgrade --to 3.0.0"
+}
+```
+
+When no release speaks the server's MAJOR yet, `upgrade_to` and `command` are
+null, and the message says so. `--ignore-version` lets every command proceed,
+but a typed command written for another MAJOR may send calls the server
+refuses or reads differently.
 
 `carbon version --server` (with no value, the configured server; or
 `--server <url>`) and `carbon auth status --check` show both versions.

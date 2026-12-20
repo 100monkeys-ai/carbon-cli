@@ -107,6 +107,12 @@ pub enum Command {
     },
     /// Print this client's version; with --server, the server's too.
     Version,
+    /// Install another carbon release for this platform from GitHub Releases,
+    /// in place of this one: with no --to, the newest release whose Carbon MCP
+    /// API has the server's MAJOR (from carbon-scm.com/cli/releases.json). The
+    /// asset must match the release's SHA256SUMS; releases are checksummed,
+    /// not signed. The binary is replaced atomically.
+    Upgrade(UpgradeArgs),
     /// Orientation for the workspace (cortex.ground).
     Ground,
     /// List the tools the server offers (tools/list).
@@ -449,6 +455,17 @@ pub enum ApiCmd {
         /// The catalog file.
         file: PathBuf,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct UpgradeArgs {
+    /// The release to install (`X.Y.Z`). Without it, the newest release that
+    /// speaks the server's Carbon MCP API MAJOR.
+    #[arg(long, value_name = "VERSION")]
+    pub to: Option<String>,
+    /// Replace this file instead of the running carbon.
+    #[arg(long, value_name = "FILE")]
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1418,7 +1435,13 @@ pub fn main() -> ExitCode {
             return ExitCode::from(EXIT_ERROR);
         }
     };
-    match runtime.block_on(run(cli, &matches)) {
+    let result = runtime.block_on(async {
+        match run(cli, &matches).await {
+            Err(e) => Err(crate::release::explain(e).await),
+            ok => ok,
+        }
+    });
+    match result {
         Ok(code) => code,
         Err(e) => {
             report_error(&e, json_errors);
@@ -1442,6 +1465,14 @@ fn report_error(e: &anyhow::Error, as_json: bool) {
         let mut v = json!({ "error": message });
         if let Some(McpError::Tool { result, .. }) = e.downcast_ref::<McpError>() {
             v["result"] = result.clone();
+        }
+        // The major-version refusal's stable code and fields (ADR-0004 D4,
+        // as amended 2026-12-19), beside the message, on the one channel
+        // every error uses.
+        if let Some(r) = e.downcast_ref::<crate::release::Refusal>() {
+            if let (Some(obj), Value::Object(fields)) = (v.as_object_mut(), r.fields()) {
+                obj.extend(fields);
+            }
         }
         println!("{}", output::json(&v));
     }
@@ -1502,6 +1533,7 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             cmd: ConfigCmd::Profiles { .. } | ConfigCmd::Path
         } | Command::Reference
             | Command::Version
+            | Command::Upgrade(_)
     );
     let settings = match config.settings(&profile) {
         Some(s) => s,
@@ -1530,6 +1562,7 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         Command::Auth { cmd } => auth_cmd(&ctx, cmd).await,
         Command::Config { cmd } => config_cmd(&ctx, cmd).await,
         Command::Version => version_cmd(&ctx).await,
+        Command::Upgrade(a) => upgrade_cmd(&ctx, a).await,
         Command::Ground => {
             let s = ctx.session().await?;
             let v = s.call("cortex.ground", json!({})).await?;
@@ -2150,6 +2183,118 @@ async fn version_cmd(ctx: &Ctx) -> Result<ExitCode> {
             ));
         }
         s
+    });
+    ok()
+}
+
+/// `carbon upgrade`: choose the release, download this platform's asset and
+/// `SHA256SUMS`, check the one against the other, and replace the binary.
+async fn upgrade_cmd(ctx: &Ctx, a: UpgradeArgs) -> Result<ExitCode> {
+    use crate::release;
+    let site = release::site();
+    let http = release::http()?;
+    let index = release::index(&http, &site).await?;
+    let (chosen, server_api) = match &a.to {
+        Some(want) => {
+            let r = index.find(want).ok_or_else(|| {
+                anyhow!(
+                    "no carbon release {want} in {}; the releases are {}",
+                    release::index_url(&site),
+                    index
+                        .releases
+                        .iter()
+                        .map(|r| r.version.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?;
+            (r, None)
+        }
+        None => {
+            let client = ctx.client().await?;
+            let server = match client.version_check().await {
+                Ok((v, _)) => v,
+                Err(McpError::Incompatible { server, .. }) => Some(server),
+                Err(e) => return Err(e.into()),
+            };
+            let Some(major) = server.as_deref().and_then(mcp::parse_semver).map(|v| v.0) else {
+                bail!(
+                    "the server {} does not advertise a Carbon MCP API version, so no release can be chosen for it; name one with --to",
+                    ctx.server()
+                );
+            };
+            let server = server.unwrap_or_default();
+            let r = index.newest_speaking(major).ok_or_else(|| {
+                anyhow!(
+                    "no carbon release speaks Carbon MCP API {major}.x, which the server {} speaks ({server}); {} lists none",
+                    ctx.server(),
+                    release::index_url(&site)
+                )
+            })?;
+            (r, Some(server))
+        }
+    };
+    let current = env!("CARGO_PKG_VERSION");
+    let target = match &a.path {
+        Some(p) => p.clone(),
+        None => {
+            let exe = std::env::current_exe().context("cannot find the running carbon")?;
+            std::fs::canonicalize(&exe).unwrap_or(exe)
+        }
+    };
+    let mut v = json!({
+        "from": current,
+        "to": chosen.version,
+        "api_version": chosen.api_version,
+        "server_api_version": server_api,
+        "path": target.display().to_string(),
+        "signed": false,
+    });
+    if a.path.is_none() && mcp::parse_semver(&chosen.version) == mcp::parse_semver(current) {
+        v["installed"] = json!(false);
+        emit(ctx.json, &v, |_| {
+            format!("carbon {current} is already this release; nothing to do")
+        });
+        return ok();
+    }
+    let platform = release::platform().ok_or_else(|| {
+        anyhow!(
+            "no release binary is published for this platform; build carbon {} from source (`cargo install --locked carbon-scm-cli --version {}`)",
+            chosen.version,
+            chosen.version
+        )
+    })?;
+    let asset = release::asset_name(&chosen.version, platform);
+    let base = if chosen.assets_url.ends_with('/') {
+        chosen.assets_url.clone()
+    } else {
+        format!("{}/", chosen.assets_url)
+    };
+    let sums = release::get(&http, &format!("{base}SHA256SUMS")).await?;
+    let sums = String::from_utf8(sums).context("SHA256SUMS is not text")?;
+    let bytes = release::get(&http, &format!("{base}{asset}")).await?;
+    let digest = release::check_sum(&sums, &asset, &bytes)?;
+    let binary = release::extract(
+        &asset,
+        &bytes,
+        &release::binary_in_asset(&chosen.version, platform),
+    )?;
+    release::replace(&target, &binary)?;
+    v["installed"] = json!(true);
+    v["asset"] = json!(asset);
+    v["sha256"] = json!(digest);
+    emit(ctx.json, &v, |v| {
+        format!(
+            "carbon {current} -> {} (Carbon MCP API {}) installed at {}
+{} matches SHA256SUMS ({})
+note: {}",
+            field(v, "to"),
+            v["api_version"].as_str().unwrap_or("not recorded"),
+            field(v, "path"),
+            field(v, "asset"),
+            field(v, "sha256"),
+            release::NOT_SIGNED
+        )
     });
     ok()
 }
