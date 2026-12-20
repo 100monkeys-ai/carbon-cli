@@ -80,6 +80,8 @@ pub const SCM_TOOLS: &[&str] = &[
     "clearances.review",
     "clearances.comment",
     "clearances.resolve_thread",
+    // R8.19: needs a session on a seat as well (Carbon MCP API 3.5.0)
+    "sessions.report_usage",
     // editor: every write that lands or stores
     "trees.put",
     "trees.apply_patch",
@@ -107,6 +109,9 @@ pub const SCM_TOOLS: &[&str] = &[
     "clearances.request",
     "clearances.withdraw",
     "clearances.apply_suggestion",
+    // lane checkpoints (Carbon MCP API 3.3.0)
+    "lanes.set_checkpoint",
+    "lanes.unset_checkpoint",
     // admin
     "trees.set_visibility",
     "trees.blame_truncate",
@@ -124,6 +129,8 @@ pub const SCM_TOOLS: &[&str] = &[
     "tokens.exchange",
     "tokens.spawn",
     "tokens.end_spawn",
+    // R8.18 (Carbon MCP API 3.1.0)
+    "tokens.renew",
 ];
 
 /// Whether `tools/list` marks this tool as part of the Carbon MCP API.

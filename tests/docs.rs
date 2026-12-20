@@ -117,21 +117,52 @@ fn the_catalog_is_exactly_the_scm_tools() {
     );
 }
 
-/// Carbon MCP API 3.0.0 (carbon-scm ADR-0010 D5 to D7, zaru ITEM-901): the
-/// catalog this carbon carries is the one nuclear-notes serves, pinned by its
-/// hash: `snapshots.cut` requires `name` and `scope`, `snapshots.void` is
-/// added, on 2.2.0's seen bases (Carbon Forge ADR-0235), 2.1.0's child seats
-/// and 2.0.0's `lanes.resolve`, which requires `computed_against`.
+/// Carbon MCP API 3.6.0: the catalog this carbon carries is the one
+/// production serves, pinned by its hash, which nuclear-notes records in
+/// `api-catalogs/3.6.0.sha256`. A tree resolution amends its row
+/// (`lanes.resolve` takes `drop_entries`, 3.6.0), on 3.5.0's
+/// `sessions.report_usage`, 3.4.0's `expected_composition_hash`, 3.3.0's lane
+/// checkpoints, 3.2.0's spawn `brief`, 3.1.0's `tokens.renew`, 3.0.0's named
+/// cuts, 2.1.0's child seats and 2.0.0's `lanes.resolve`, which requires
+/// `computed_against`.
 #[test]
-fn the_catalog_is_api_3_0_0_whose_cuts_name_themselves() {
+fn the_catalog_is_api_3_6_0_whose_tree_resolutions_amend_their_rows() {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root().join("api/catalog.json")).unwrap())
             .unwrap();
-    assert_eq!(v["api_version"], "3.0.0");
+    assert_eq!(v["api_version"], "3.6.0");
     assert_eq!(
         v["catalog_sha256"],
-        "880e66dd15de4887183b78d60e03540a359961464f5a58607be3aabb46d01b16"
+        "2cbd6d7f7c735f27eab8b928d0f78570560ec16b27738b55de97f924de1010c3"
     );
+    let tool = |name: &str| {
+        v["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is in the catalog"))
+            .clone()
+    };
+    for name in [
+        "tokens.renew",
+        "sessions.report_usage",
+        "lanes.set_checkpoint",
+        "lanes.unset_checkpoint",
+    ] {
+        tool(name);
+    }
+    for (name, arg) in [
+        ("lanes.resolve", "drop_entries"),
+        ("lanes.land", "expected_composition_hash"),
+        ("trees.materialize", "through"),
+        ("tokens.spawn", "brief"),
+    ] {
+        assert!(
+            tool(name)["inputSchema"]["properties"].get(arg).is_some(),
+            "{name} takes {arg}"
+        );
+    }
     let spawn = v["tools"]
         .as_array()
         .unwrap()

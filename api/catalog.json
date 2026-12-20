@@ -1,6 +1,6 @@
 {
-  "api_version": "3.0.0",
-  "catalog_sha256": "880e66dd15de4887183b78d60e03540a359961464f5a58607be3aabb46d01b16",
+  "api_version": "3.6.0",
+  "catalog_sha256": "2cbd6d7f7c735f27eab8b928d0f78570560ec16b27738b55de97f924de1010c3",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-11-25",
@@ -10,7 +10,7 @@
   },
   "server": {
     "name": "carbon-forge",
-    "version": "3.0.0"
+    "version": "3.6.0"
   },
   "tools": [
     {
@@ -1450,6 +1450,8 @@
                 "label.removed",
                 "label.updated",
                 "lane.approved",
+                "lane.checkpoint_set",
+                "lane.checkpoint_unset",
                 "lane.created",
                 "lane.owner_set",
                 "lane.patch_dropped",
@@ -1550,7 +1552,7 @@
               ],
               "type": "string"
             },
-            "maxItems": 115,
+            "maxItems": 117,
             "minItems": 1,
             "type": "array"
           },
@@ -2160,12 +2162,17 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Land an open lane: replay every patch onto the current trunk as one changeset whose intent is `intent` under the lane's label, then mark the lane landed. Refused whole on a conflict or rule conflict (the error lists each), a lane not open, and an owned lane to anyone but its owner. `dry_run` predicts; an admin's `override` waives rules (R5.37b).Details: https://carbon-scm.com/docs/api/lanes",
+      "description": "Land an open lane: its patches become one trunk changeset with `intent` under the lane's label. Refused whole on a conflict or rule conflict (each listed), a lane not open, or an owned lane to anyone but its owner. `dry_run` predicts; an admin's `override` waives rules (R5.37b); `expected_composition_hash` refuses a lane changed since you tested it.Details: https://carbon-scm.com/docs/api/lanes",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "dry_run": {
             "type": "boolean"
+          },
+          "expected_composition_hash": {
+            "description": "The composition hash (R5.35) of what you tested, as lanes.get answers it: refused, naming the changesets that moved the trunk under the lane, when the lane or the trunk under it changed since.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
           },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
@@ -2372,7 +2379,7 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Resolve one conflicting lane patch: old_string and new_string for a page or atom, upserts, removals or patches for a tree, sha256 for a library entry, to_path and title for a move; a note; computed_against, the trunk revision you computed it from, refused if the trunk changed what it writes since. The old patch stays as history. Details: https://carbon-scm.com/docs/api/lanes",
+      "description": "Resolve one conflicting lane patch: old_string/new_string (page, atom); upserts, removals, patches (tree; entries it does not name carry, drop_entries drops some); sha256 (library); to_path, title (move); a note; computed_against, the trunk revision you computed it from, refused if the trunk changed what it writes since. The old patch stays. Details: https://carbon-scm.com/docs/api/lanes",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -2388,6 +2395,17 @@
               }
             ],
             "description": "The trunk revision of the conflicting row's tree, library entry, page or atom that you computed this resolution from, null when the trunk held none. Refused when the trunk changed a file this resolution writes after that revision (the files and the revisions that changed them are named); the new row's base is this revision."
+          },
+          "drop_entries": {
+            "description": "A tree resolution: paths the patch writes that leave it. Every other entry of the patch the resolution does not name is carried unchanged.",
+            "items": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "type": "array"
           },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
@@ -2577,6 +2595,52 @@
       "annotations": {
         "destructiveHint": false
       },
+      "description": "Name one live row of an open lane as a checkpoint, by `sequence` (default the lane's last live row): trees.get and trees.materialize with `through` read the lane as though it ended there, lanes.compact never folds the row, and its resolution keeps it. At most 64 a lane. By id or label. Details: https://carbon-scm.com/docs/api/lanes",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "lane": {
+            "description": "The lane's id or label; an open lane.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "name": {
+            "description": "The checkpoint name: 1 to 64 lowercase letters, digits, \".\", \"_\" and \"-\", starting with a letter.",
+            "maxLength": 256,
+            "type": "string"
+          },
+          "sequence": {
+            "description": "The live row's sequence; default the lane's last live row.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "lane",
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "lanes.set_checkpoint"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false
+      },
       "description": "Set or clear (`owner: null`) an open lane's owner, by `label` or `lane_id`. An owned lane takes writes and its landing from its owner only. Only the current owner, the lane's creator while it is unowned, or a workspace admin may set it; the owner must be a member of the workspace. Details: https://carbon-scm.com/docs/api/lanes",
       "inputSchema": {
         "additionalProperties": false,
@@ -2627,6 +2691,47 @@
     },
     {
       "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "description": "Stop naming a checkpoint on an open lane; the row is not touched. A name not set answers `already_unset` and writes nothing. By id or label. Details: https://carbon-scm.com/docs/api/lanes",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "lane": {
+            "description": "The lane's id or label; an open lane.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "name": {
+            "description": "The checkpoint name: 1 to 64 lowercase letters, digits, \".\", \"_\" and \"-\", starting with a letter.",
+            "maxLength": 256,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "lane",
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "lanes.unset_checkpoint"
+    },
+    {
+      "annotations": {
         "readOnlyHint": true
       },
       "description": "List library entries at logical paths in path order, optionally at or under `path_prefix` (e.g. \"images\"), each with its current revision.",
@@ -2672,6 +2777,11 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "checkpoint": {
+            "description": "With `lane`: name the row this call stores as a checkpoint, in the same transaction; refused as lanes.set_checkpoint is.",
+            "maxLength": 256,
+            "type": "string"
+          },
           "expected_revision_id": {
             "anyOf": [
               {
@@ -2848,6 +2958,119 @@
         "type": "object"
       },
       "name": "library.revisions"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "seated": true
+      },
+      "description": "Report this session's usage since its last report: input and output tokens, cost with its currency, the harness's window figures (a snapshot) and free fields. Kept as reported, never measured. A seat's usage sums its children's. Crossing a threshold a person set notifies once a period. Details: https://carbon-scm.com/docs/api/sessions",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cost": {
+            "description": "Cost since the last report, in currency.",
+            "maximum": 1000000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "currency": {
+            "description": "ISO 4217, such as USD.",
+            "pattern": "^[A-Z]{3}$",
+            "type": "string"
+          },
+          "fields": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "maxLength": 500,
+                  "type": "string"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "Free fields of this harness's, kept as reported.",
+            "propertyNames": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "idempotency_key": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "input_tokens": {
+            "default": 0,
+            "description": "Input tokens since this session last reported.",
+            "maximum": 1000000000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "output_tokens": {
+            "default": 0,
+            "description": "Output tokens since this session last reported.",
+            "maximum": 1000000000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "maxLength": 500,
+                  "type": "string"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "The harness's own window figures as it shows them now, e.g. {used_percent: 42, resets_at: '2026-12-21T00:00:00Z'}: a snapshot, never summed.",
+            "propertyNames": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "input_tokens",
+          "output_tokens"
+        ],
+        "type": "object"
+      },
+      "name": "sessions.report_usage"
     },
     {
       "annotations": {
@@ -3433,6 +3656,20 @@
     },
     {
       "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "laneless": true
+      },
+      "description": "Renew this child's own token for the same child seat and session: its reach, tools and role as its seat grant holds them now, for the grant's token life, never past the grant. The old token is revoked; presenting it again ends the child. A refusal names its reason in fields.renew. Answers the secret once. Details: https://carbon-scm.com/docs/api/tokens",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "tokens.renew"
+    },
+    {
+      "annotations": {
         "destructiveHint": true,
         "idempotentHint": true,
         "laneless": true
@@ -3464,6 +3701,58 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "brief": {
+            "additionalProperties": false,
+            "description": "What the child is spawned to do: a page or record, by reference, set as its brief in the same act. With label only.",
+            "properties": {
+              "anchor": {
+                "description": "A heading of the page.",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "target": {
+                "description": "A page path, or a record key (ITEM-12) or UUID.",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "target_kind": {
+                "description": "A page, or an item or other record.",
+                "enum": [
+                  "page",
+                  "record"
+                ],
+                "type": "string"
+              },
+              "target_workspace": {
+                "additionalProperties": false,
+                "description": "The workspace the brief is in, when it is not the seat's own.",
+                "properties": {
+                  "instance": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "workspace": {
+                    "description": "Its slug or UUID.",
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "workspace"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "target_kind",
+              "target"
+            ],
+            "type": "object"
+          },
           "client": {
             "description": "The client the child calls through.",
             "maxLength": 100,
@@ -3564,6 +3853,11 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "checkpoint": {
+            "description": "With `lane`: name the row this call stores as a checkpoint, in the same transaction; refused as lanes.set_checkpoint is.",
+            "maxLength": 256,
+            "type": "string"
+          },
           "dry_run": {
             "description": "Predict each operation and write nothing: no blob, no revision, no lane patch. Default false.",
             "type": "boolean"
@@ -4032,6 +4326,11 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
+          "through": {
+            "description": "With `lane`: read the lane through this checkpoint, as though it ended there; answers `through` and that read's `composition_hash`.",
+            "maxLength": 256,
+            "type": "string"
+          },
           "workspace": {
             "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
             "maxLength": 36,
@@ -4220,6 +4519,11 @@
             ],
             "type": "string"
           },
+          "through": {
+            "description": "With `lane`: read the lane through this checkpoint, as though it ended there; answers `through` and that read's `composition_hash`.",
+            "maxLength": 256,
+            "type": "string"
+          },
           "url_ttl_seconds": {
             "description": "Lifetime of each signed URL in seconds (60 to 3600, default 900).",
             "maximum": 3600,
@@ -4248,6 +4552,11 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "checkpoint": {
+            "description": "With `lane`: name the row this call stores as a checkpoint, in the same transaction; refused as lanes.set_checkpoint is.",
+            "maxLength": 256,
+            "type": "string"
+          },
           "entries": {
             "items": {
               "additionalProperties": false,

@@ -142,6 +142,56 @@ What each Carbon MCP API version changed from the one before it, since 1.17.0,
 the version `carbon` 1.11.0 spoke. Each server's own catalog page keeps the
 whole history.
 
+- **3.6.0** (MINOR). A tree resolution amends its row (Carbon Forge ADR-0204,
+  Update of 2026-12-20, Carbon SCM R5.43a): `lanes.resolve` carries every entry
+  of the patch it does not name, with its recorded base, takes `drop_entries`
+  to take entries out (refused for a path the patch does not write), and
+  answers `carried` and `dropped`. A tree row's conflicts name every failing
+  sub-file substitution, not only the first. `carbon lane resolve <patch-id>
+  --computed-against <revision|none>` resolves one conflicting tree patch with
+  it: the entries it names are rewritten against the trunk, and every other
+  entry of the patch is carried unchanged. 78 SCM tools.
+- **3.5.0** (MINOR, a tool added). `sessions.report_usage` (Carbon Forge
+  ADR-0234, Carbon SCM R8.19): a session's usage since its last report (input
+  and output tokens, a cost with its currency, the harness's window figures
+  and free fields), stored as reported and counted up the seat's chain, so the
+  reference client reports for the children it spawns (R13.24). 78 SCM tools.
+- **3.4.0** (MINOR). Land what you tested (carbon-scm ADR-0006, Update of
+  2026-12-20, Carbon SCM R5.29a): `lanes.land` takes
+  `expected_composition_hash` and refuses (code `conflict`), writing nothing, a
+  lane whose composition hash (R5.35) has changed since, naming the current
+  hash and the changesets that moved the trunk under the lane. `lanes.get` and
+  the dry run answer `composition_hash`; a landing answers it and each tree's
+  `manifest_sha256`. `carbon materialize --lane` records the hash in its
+  marker, and `carbon lane land` sends it (`--expect`, `--no-expect`); see
+  [Land what you tested](working-with-the-record.md#land-what-you-tested).
+  77 SCM tools.
+- **3.3.0** (MINOR, two tools added). Lane checkpoints (carbon-scm ADR-0014):
+  `lanes.set_checkpoint` and `lanes.unset_checkpoint` name a live lane patch;
+  `trees.put`, `trees.apply_patch`, `library.put_at_path` and
+  `pages.apply_patch` with `lane` take `checkpoint`; `trees.get` and
+  `trees.materialize` read a lane `through` a checkpoint and answer `through`
+  and `composition_hash`; a perspective ref may be `lane:<label>@<checkpoint>`;
+  `lanes.get` answers `checkpoints`. A checkpointed row is never folded, and
+  leaves the lane only by its resolution. `carbon materialize --through`
+  reads through one. 77 SCM tools.
+- **3.2.0** (MINOR). `tokens.spawn` takes an optional `brief`, a page or record
+  by reference, set on the child seat in the spawn's transaction (carbon-scm
+  ADR-0015, Carbon SCM R8.15a); refused with `renew`, and a target it cannot
+  resolve mints nothing. Its reply answers `brief`. `carbon spawn --brief
+  <KEY|ID|PATH[#HEADING]>` sets it, naming a record or page in the child
+  seat's own workspace. From carbon 3.1.0 the harness command comes only
+  after `--` (`carbon spawn [OPTIONS] --seat <LABEL> -- <COMMAND>...`): a
+  flag before it is no longer taken as the command. 75 SCM tools.
+- **3.1.0** (MINOR, a tool added). `tokens.renew` (Carbon Forge ADR-0234,
+  Update of 2026-12-20): a spawned child renews its own token for the same
+  child seat and session, with its reach, tools and role as its seat grant
+  holds them now, for the grant's token life and never past the grant. It
+  refuses naming the reason in `fields.renew` (`seat_ended`, `grant_revoked`,
+  `grant_expired`, `spawn_off`, `seat_out_of_reach`, `parent_stopped`,
+  `parent_silent`); the replaced token is revoked, and presented again it ends
+  the child. A leaked child token lives while it is renewed, up to its grant's
+  expiry; revoking the grant stops it. 75 SCM tools.
 - **3.0.0** (MAJOR, a narrowing). A cut says what it is (carbon-scm ADR-0010
   D5 to D7): `snapshots.cut` requires `name` and `scope: "workspace"`, each
   refused with a sentence naming it, where an unnamed cut sealed a permanent
