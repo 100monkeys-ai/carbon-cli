@@ -1048,9 +1048,10 @@ pub enum LaneCmd {
         /// the resolution writes since.
         #[arg(long, value_name = "REVISION|none")]
         computed_against: String,
-        /// Why this resolution: kept on the new patch.
+        /// Why this resolution: kept on the new patch. lanes.resolve
+        /// requires one.
         #[arg(long)]
-        note: Option<String>,
+        note: String,
         /// Substitute text in an entry; pairs with the next --old and --new.
         #[arg(long = "replace", value_name = "PATH", requires_all = ["old", "new"])]
         replace: Vec<String>,
@@ -3673,7 +3674,7 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
                 ))?),
             };
             a.insert("computed_against".into(), against);
-            put(&mut a, "note", note.map(|n| json!(n)));
+            a.insert("note".into(), json!(note));
             if old.len() != replace.len() || new.len() != replace.len() {
                 bail!("each --replace takes one --old and one --new");
             }

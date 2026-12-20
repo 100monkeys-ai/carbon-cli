@@ -618,7 +618,7 @@ Options:
 Resolve one conflicting tree patch (lanes.resolve): the entries it names are rewritten against the trunk, and every other entry of the patch is carried unchanged. The old patch stays on the lane. Page, atom, library and move resolutions go through `carbon call`
 
 ```text
-carbon lane resolve [OPTIONS] --computed-against <REVISION|none> <PATCH_ID>
+carbon lane resolve [OPTIONS] --computed-against <REVISION|none> --note <NOTE> <PATCH_ID>
 ```
 
 Arguments:
@@ -628,7 +628,7 @@ Arguments:
 Options:
 
 - `--computed-against <REVISION|none>` (required): The trunk revision you computed the resolution from, or `none` when the trunk held none: refused when the trunk changed a file the resolution writes since
-- `--note <NOTE>`: Why this resolution: kept on the new patch
+- `--note <NOTE>` (required): Why this resolution: kept on the new patch. lanes.resolve requires one
 - `--replace <PATH>`: Substitute text in an entry; pairs with the next --old and --new
 - `--old <OLD>`: The text --replace finds; it must occur once
 - `--new <NEW>`: The text --replace writes

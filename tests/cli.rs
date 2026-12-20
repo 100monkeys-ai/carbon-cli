@@ -4169,6 +4169,8 @@ async fn lane_resolve_takes_none_and_refuses_an_empty_resolution() {
             patch,
             "--computed-against",
             "none",
+            "--note",
+            "n",
             "--drop",
             "a.txt",
         ],
@@ -4191,6 +4193,8 @@ async fn lane_resolve_takes_none_and_refuses_an_empty_resolution() {
             patch,
             "--computed-against",
             "9",
+            "--note",
+            "n",
         ],
         &[],
     )
@@ -4198,4 +4202,32 @@ async fn lane_resolve_takes_none_and_refuses_an_empty_resolution() {
     assert_ne!(r.code, 0);
     assert!(r.stderr.contains("names nothing"), "{}", r.stderr);
     assert_eq!(mock.tool_calls().len(), 1);
+}
+
+/// carbon-scm ITEM-20: lanes.resolve requires a note, so `--note` is
+/// required: a resolution without one is a usage error and calls nothing.
+#[tokio::test]
+async fn lane_resolve_requires_a_note() {
+    let mut tools = CARBON_TOOLS.to_vec();
+    tools.push("lanes.resolve");
+    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws",
+            "lane",
+            "resolve",
+            "6f1c2f0e-6b1e-4c39-9a51-3a0f5f0f2a11",
+            "--computed-against",
+            "9",
+            "--drop",
+            "a.txt",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(r.stderr.contains("--note"), "{}", r.stderr);
+    assert!(mock.tool_calls().is_empty());
 }

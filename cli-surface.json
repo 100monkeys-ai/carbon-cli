@@ -1024,7 +1024,7 @@
         {
           "multiple": false,
           "name": "--note",
-          "required": false,
+          "required": true,
           "takes_value": true
         },
         {
