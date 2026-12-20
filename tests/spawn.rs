@@ -408,6 +408,121 @@ async fn a_refused_spawn_runs_nothing() {
     assert_eq!(names, ["tokens.exchange", "tokens.spawn"]);
 }
 
+/// The `tokens.spawn` arguments the server was sent, in order.
+fn spawn_args(mock: &Mock) -> Vec<Value> {
+    mock.tool_calls()
+        .into_iter()
+        .filter(|(n, _)| n == "tokens.spawn")
+        .map(|(_, a)| a)
+        .collect()
+}
+
+// Carbon SCM R8.15a, carbon-scm ADR-0015 (DEC-15), Carbon Forge ADR-0243 D5:
+// a child is spawned with its brief, in the same act; a renewal keeps it.
+#[tokio::test]
+async fn spawn_sends_its_brief_once_and_never_on_a_renewal() {
+    let mock = spawn_server(None, 4).await;
+    let work = tempfile::tempdir().unwrap();
+    let out = work.path().join("seen.txt");
+    let script = harness(work.path(), &out, 3, 0);
+    let (r, _cfg) = carbon(
+        &mock.url,
+        &[
+            "spawn", "--seat", "worker-a", "--brief", "ITEM-12", "--", &script,
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let spawns = spawn_args(&mock);
+    assert_eq!(
+        spawns[0]["brief"],
+        json!({"target_kind": "record", "target": "ITEM-12"}),
+        "{spawns:?}"
+    );
+    assert!(spawns.len() >= 2, "no renewal in the run: {spawns:?}");
+    for renewal in &spawns[1..] {
+        assert!(renewal.get("renew").is_some(), "{renewal}");
+        assert!(renewal.get("brief").is_none(), "{renewal}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_brief_names_its_heading_and_workspace() {
+    let mock = spawn_server(None, 3600).await;
+    let (r, _cfg) = carbon(
+        &mock.url,
+        &[
+            "spawn",
+            "--seat",
+            "worker-b",
+            "--brief",
+            "plans/the-job#The rules",
+            "--brief-workspace",
+            "ops",
+            "--",
+            "true",
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        spawn_args(&mock)[0]["brief"],
+        json!({
+            "target_kind": "page",
+            "target": "plans/the-job",
+            "anchor": "The rules",
+            "target_workspace": {"workspace": "ops"}
+        })
+    );
+    // A record by id; no brief sends none.
+    let mock = spawn_server(None, 3600).await;
+    let id = "6f1c2a3b-0000-4000-8000-0000000000c3";
+    let (r, _cfg) = carbon(
+        &mock.url,
+        &["spawn", "--seat", "worker-c", "--brief", id, "--", "true"],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        spawn_args(&mock)[0]["brief"],
+        json!({"target_kind": "record", "target": id})
+    );
+    let mock = spawn_server(None, 3600).await;
+    let (r, _cfg) = carbon(&mock.url, &["spawn", "--seat", "worker-d", "--", "true"]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(spawn_args(&mock)[0].get("brief").is_none());
+}
+
+#[tokio::test]
+async fn a_bad_brief_is_refused_before_any_call() {
+    let mock = spawn_server(None, 3600).await;
+    // --brief-workspace names where a brief is, so it needs one.
+    let (r, _cfg) = carbon(
+        &mock.url,
+        &[
+            "spawn",
+            "--seat",
+            "w",
+            "--brief-workspace",
+            "ops",
+            "--",
+            "true",
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    for bad in ["#The rules", "plans/the-job#", " "] {
+        let (r, _cfg) = carbon(
+            &mock.url,
+            &["spawn", "--seat", "w", "--brief", bad, "--", "true"],
+        )
+        .await;
+        assert_eq!(r.code, 1, "{bad:?}: {}", r.stderr);
+        assert!(r.stderr.contains("--brief"), "{bad:?}: {}", r.stderr);
+    }
+    assert!(mock.tool_calls().is_empty(), "{:?}", mock.tool_calls());
+}
+
 #[tokio::test]
 async fn spawn_needs_a_grant_backed_profile_and_a_good_reach() {
     let mock = spawn_server(None, 3600).await;

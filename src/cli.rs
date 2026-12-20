@@ -617,6 +617,15 @@ pub struct SpawnArgs {
     /// The model the child runs, recorded on its session.
     #[arg(long, value_name = "NAME")]
     pub model: Option<String>,
+    /// What the child is spawned to do, set as its seat's brief in the same
+    /// act (Carbon SCM R8.15a): a record by key (`ITEM-12`) or id, or a page
+    /// by path, with `#<heading>` for one section of it. Renewals keep it.
+    #[arg(long, value_name = "KEY|ID|PATH[#HEADING]")]
+    pub brief: Option<String>,
+    /// The workspace the brief is in (slug or UUID), when it is not the
+    /// child seat's own.
+    #[arg(long, value_name = "WORKSPACE", requires = "brief")]
+    pub brief_workspace: Option<String>,
     /// The harness command and its arguments, after `--`.
     #[arg(
         trailing_var_arg = true,
@@ -4054,6 +4063,56 @@ fn reach_arg(raw: &str) -> Result<Value> {
     }
 }
 
+/// A record's key, `ITEM-12`: uppercase letters and digits, a dash, a number.
+#[cfg(unix)]
+fn is_record_key(s: &str) -> bool {
+    match s.split_once('-') {
+        Some((kind, n)) => {
+            kind.starts_with(|c: char| c.is_ascii_uppercase())
+                && kind
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && !n.is_empty()
+                && n.chars().all(|c| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// `--brief` as `tokens.spawn` takes `brief` (Carbon SCM R8.15a): a record
+/// by key or id, or else a page by path with an optional `#<heading>`; and
+/// `--brief-workspace`, the workspace it is in when not the child's own.
+#[cfg(unix)]
+fn brief_arg(raw: &str, workspace: Option<&str>) -> Result<Value> {
+    let named = raw.trim();
+    let (target, anchor) = match named.split_once('#') {
+        Some((t, a)) => (t.trim(), Some(a.trim())),
+        None => (named, None),
+    };
+    if target.is_empty() || anchor == Some("") {
+        bail!(
+            "--brief {raw:?}: name a record by key (ITEM-12) or id, or a page by path, with #<heading> for one section"
+        );
+    }
+    let record = is_record_key(target) || is_uuid(target);
+    if record && anchor.is_some() {
+        bail!("--brief {raw:?}: a #<heading> names a section of a page, not of a record");
+    }
+    let mut brief = Map::new();
+    brief.insert(
+        "target_kind".into(),
+        json!(if record { "record" } else { "page" }),
+    );
+    brief.insert("target".into(), json!(target));
+    if let Some(a) = anchor {
+        brief.insert("anchor".into(), json!(a));
+    }
+    if let Some(w) = workspace {
+        brief.insert("target_workspace".into(), json!({"workspace": w}));
+    }
+    Ok(Value::Object(brief))
+}
+
 /// The child's own directory: private to this user (0700), named at random
 /// under the temporary directory.
 #[cfg(unix)]
@@ -4240,6 +4299,10 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
     }
     if let Some(m) = &a.model {
         args.insert("model".into(), json!(m));
+    }
+    // R8.15a: the brief goes with the spawn only; a renewal keeps it.
+    if let Some(b) = &a.brief {
+        args.insert("brief".into(), brief_arg(b, a.brief_workspace.as_deref())?);
     }
 
     // The session's token mints the child; no answer is ever traced.
