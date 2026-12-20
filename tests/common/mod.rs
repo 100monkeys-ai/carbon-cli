@@ -418,8 +418,14 @@ pub fn check_json_shape(args: &[String], stdout: &str) {
     if !args.iter().any(|a| a == "--json") {
         return;
     }
-    let Ok(out) = serde_json::from_str::<Value>(stdout) else {
-        return;
+    // carbon-scm ITEM-6: with --json, stdout holds one JSON value and
+    // nothing else; notes and progress go to stderr.
+    let out = match serde_json::from_str::<Value>(stdout) {
+        Ok(out) => out,
+        Err(e) => panic!(
+            "`carbon {}` printed stdout that is not one JSON value ({e}):\n{stdout}",
+            args.join(" ")
+        ),
     };
     let root = carbon_cli::cli::Cli::command();
     let Some(path) = carbon_cli::surface::command_path(&root, args) else {
