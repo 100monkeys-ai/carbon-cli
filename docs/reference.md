@@ -1183,12 +1183,12 @@ Arguments:
 Spawn a child of this session and run a harness as it (Carbon Forge ADR-0234 D4.1): under a profile backed by a seat grant that allows spawning, mint a child seat and a narrowed child token (`tokens.spawn`), write the child's CLI profile and MCP client config into a private directory of its own, run the command with them, and end the child (`tokens.end_spawn`) and remove the directory when it exits. While the command runs, carbon is the child's token broker: it renews the child's token before it expires and answers it on a Unix socket in that directory, so the token is in no environment and no file, and carbon never prints it. Not isolated: the child runs as this user, where this user's credentials can be read
 
 ```text
-carbon spawn [OPTIONS] --seat <LABEL> <COMMAND>...
+carbon spawn [OPTIONS] --seat <LABEL> -- <COMMAND>...
 ```
 
 Arguments:
 
-- `<COMMAND>...` (required): The harness command and its arguments, after `--`
+- `<COMMAND>...` (required): The harness command and its arguments, after `--`. Only after it: a mistyped flag before `--` is a usage error, never the command, so it spawns no child
 
 Options:
 
@@ -1199,8 +1199,7 @@ Options:
 - `--lifetime <SECONDS>`: Seconds the child's token lives; default and most: this session's token's remaining life
 - `--harness <NAME>`: The harness the child runs, recorded on its session (default: the command's file name)
 - `--model <NAME>`: The model the child runs, recorded on its session
-- `--brief <KEY|ID|PATH[#HEADING]>`: What the child is spawned to do, set as its seat's brief in the same act (Carbon SCM R8.15a): a record by key (`ITEM-12`) or id, or a page by path, with `#<heading>` for one section of it. Renewals keep it
-- `--brief-workspace <WORKSPACE>`: The workspace the brief is in (slug or UUID), when it is not the child seat's own
+- `--brief <KEY|ID|PATH[#HEADING]>`: What the child is spawned to do, set as its seat's brief in the same act (Carbon SCM R8.15a): a record by key (`ITEM-12`) or id, or a page by path, with `#<heading>` for one section of it, in the child seat's own workspace. Renewals keep it
 
 ## `carbon mcp`
 

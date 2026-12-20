@@ -619,16 +619,15 @@ pub struct SpawnArgs {
     pub model: Option<String>,
     /// What the child is spawned to do, set as its seat's brief in the same
     /// act (Carbon SCM R8.15a): a record by key (`ITEM-12`) or id, or a page
-    /// by path, with `#<heading>` for one section of it. Renewals keep it.
+    /// by path, with `#<heading>` for one section of it, in the child seat's
+    /// own workspace. Renewals keep it.
     #[arg(long, value_name = "KEY|ID|PATH[#HEADING]")]
     pub brief: Option<String>,
-    /// The workspace the brief is in (slug or UUID), when it is not the
-    /// child seat's own.
-    #[arg(long, value_name = "WORKSPACE", requires = "brief")]
-    pub brief_workspace: Option<String>,
-    /// The harness command and its arguments, after `--`.
+    /// The harness command and its arguments, after `--`. Only after it: a
+    /// mistyped flag before `--` is a usage error, never the command, so it
+    /// spawns no child.
     #[arg(
-        trailing_var_arg = true,
+        last = true,
         allow_hyphen_values = true,
         required = true,
         value_name = "COMMAND"
@@ -4284,10 +4283,11 @@ fn is_record_key(s: &str) -> bool {
 }
 
 /// `--brief` as `tokens.spawn` takes `brief` (Carbon SCM R8.15a): a record
-/// by key or id, or else a page by path with an optional `#<heading>`; and
-/// `--brief-workspace`, the workspace it is in when not the child's own.
+/// by key or id, or else a page by path with an optional `#<heading>`, in
+/// the child seat's own workspace. A brief elsewhere (`target_workspace`)
+/// waits for the server to honour it (zaru ITEM-1019).
 #[cfg(unix)]
-fn brief_arg(raw: &str, workspace: Option<&str>) -> Result<Value> {
+fn brief_arg(raw: &str) -> Result<Value> {
     let named = raw.trim();
     let (target, anchor) = match named.split_once('#') {
         Some((t, a)) => (t.trim(), Some(a.trim())),
@@ -4310,9 +4310,6 @@ fn brief_arg(raw: &str, workspace: Option<&str>) -> Result<Value> {
     brief.insert("target".into(), json!(target));
     if let Some(a) = anchor {
         brief.insert("anchor".into(), json!(a));
-    }
-    if let Some(w) = workspace {
-        brief.insert("target_workspace".into(), json!({"workspace": w}));
     }
     Ok(Value::Object(brief))
 }
@@ -4506,7 +4503,7 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
     }
     // R8.15a: the brief goes with the spawn only; a renewal keeps it.
     if let Some(b) = &a.brief {
-        args.insert("brief".into(), brief_arg(b, a.brief_workspace.as_deref())?);
+        args.insert("brief".into(), brief_arg(b)?);
     }
 
     // The session's token mints the child; no answer is ever traced.

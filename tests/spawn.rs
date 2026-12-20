@@ -579,7 +579,7 @@ async fn spawn_sends_its_brief_once_and_never_on_a_renewal() {
 }
 
 #[tokio::test]
-async fn a_page_brief_names_its_heading_and_workspace() {
+async fn a_page_brief_names_its_heading() {
     let mock = spawn_server(None, 3600).await;
     let (r, _cfg) = carbon(
         &mock.url,
@@ -589,8 +589,6 @@ async fn a_page_brief_names_its_heading_and_workspace() {
             "worker-b",
             "--brief",
             "plans/the-job#The rules",
-            "--brief-workspace",
-            "ops",
             "--",
             "true",
         ],
@@ -602,8 +600,7 @@ async fn a_page_brief_names_its_heading_and_workspace() {
         json!({
             "target_kind": "page",
             "target": "plans/the-job",
-            "anchor": "The rules",
-            "target_workspace": {"workspace": "ops"}
+            "anchor": "The rules"
         })
     );
     // A record by id; no brief sends none.
@@ -628,13 +625,17 @@ async fn a_page_brief_names_its_heading_and_workspace() {
 #[tokio::test]
 async fn a_bad_brief_is_refused_before_any_call() {
     let mock = spawn_server(None, 3600).await;
-    // --brief-workspace names where a brief is, so it needs one.
+    // A brief is in the child seat's own workspace: there is no
+    // --brief-workspace until the server honours a brief elsewhere
+    // (zaru ITEM-1019), so naming one is a usage error.
     let (r, _cfg) = carbon(
         &mock.url,
         &[
             "spawn",
             "--seat",
             "w",
+            "--brief",
+            "ITEM-12",
             "--brief-workspace",
             "ops",
             "--",
@@ -643,6 +644,7 @@ async fn a_bad_brief_is_refused_before_any_call() {
     )
     .await;
     assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(r.stderr.contains("--brief-workspace"), "{}", r.stderr);
     for bad in ["#The rules", "plans/the-job#", " "] {
         let (r, _cfg) = carbon(
             &mock.url,
