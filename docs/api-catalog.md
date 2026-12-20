@@ -180,7 +180,8 @@ whole history.
   ADR-0015, Carbon SCM R8.15a); refused with `renew`, and a target it cannot
   resolve mints nothing. Its reply answers `brief`. `carbon spawn --brief
   <KEY|ID|PATH[#HEADING]>` sets it, naming a record or page in the child
-  seat's own workspace. From carbon 3.1.0 the harness command comes only
+  seat's own workspace, or with `--brief-workspace <WORKSPACE>` (slug or
+  UUID) in another, as `brief.target_workspace`. From carbon 3.1.0 the harness command comes only
   after `--` (`carbon spawn [OPTIONS] --seat <LABEL> -- <COMMAND>...`): a
   flag before it is no longer taken as the command. 75 SCM tools.
 - **3.1.0** (MINOR, a tool added). `tokens.renew` (Carbon Forge ADR-0234,

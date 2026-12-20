@@ -622,12 +622,53 @@ async fn a_page_brief_names_its_heading() {
     assert!(spawn_args(&mock)[0].get("brief").is_none());
 }
 
+// --brief-workspace names the workspace the brief is in, by slug or UUID,
+// when it is not the child seat's own (zaru ITEM-1019).
 #[tokio::test]
-async fn a_bad_brief_is_refused_before_any_call() {
+async fn a_brief_elsewhere_names_its_workspace() {
+    let ws = "9cdb44d4-8f08-4972-9482-2f1b895ee432";
+    for (brief, workspace, want) in [
+        (
+            "plans/the-job#The rules",
+            "operations",
+            json!({
+                "target_kind": "page",
+                "target": "plans/the-job",
+                "anchor": "The rules",
+                "target_workspace": {"workspace": "operations"}
+            }),
+        ),
+        (
+            "ITEM-12",
+            ws,
+            json!({
+                "target_kind": "record",
+                "target": "ITEM-12",
+                "target_workspace": {"workspace": ws}
+            }),
+        ),
+    ] {
+        let mock = spawn_server(None, 3600).await;
+        let (r, _cfg) = carbon(
+            &mock.url,
+            &[
+                "spawn",
+                "--seat",
+                "worker-e",
+                "--brief",
+                brief,
+                "--brief-workspace",
+                workspace,
+                "--",
+                "true",
+            ],
+        )
+        .await;
+        assert_eq!(r.code, 0, "{brief}: {}", r.stderr);
+        assert_eq!(spawn_args(&mock)[0]["brief"], want);
+    }
+    // A blank workspace is refused before any call.
     let mock = spawn_server(None, 3600).await;
-    // A brief is in the child seat's own workspace: there is no
-    // --brief-workspace until the server honours a brief elsewhere
-    // (zaru ITEM-1019), so naming one is a usage error.
     let (r, _cfg) = carbon(
         &mock.url,
         &[
@@ -637,6 +678,29 @@ async fn a_bad_brief_is_refused_before_any_call() {
             "--brief",
             "ITEM-12",
             "--brief-workspace",
+            " ",
+            "--",
+            "true",
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(r.stderr.contains("--brief-workspace"), "{}", r.stderr);
+    assert!(mock.tool_calls().is_empty(), "{:?}", mock.tool_calls());
+}
+
+#[tokio::test]
+async fn a_bad_brief_is_refused_before_any_call() {
+    let mock = spawn_server(None, 3600).await;
+    // --brief-workspace says where the brief is: without a brief it is a
+    // usage error.
+    let (r, _cfg) = carbon(
+        &mock.url,
+        &[
+            "spawn",
+            "--seat",
+            "w",
+            "--brief-workspace",
             "ops",
             "--",
             "true",
@@ -644,7 +708,7 @@ async fn a_bad_brief_is_refused_before_any_call() {
     )
     .await;
     assert_eq!(r.code, 2, "{}", r.stderr);
-    assert!(r.stderr.contains("--brief-workspace"), "{}", r.stderr);
+    assert!(r.stderr.contains("--brief"), "{}", r.stderr);
     for bad in ["#The rules", "plans/the-job#", " "] {
         let (r, _cfg) = carbon(
             &mock.url,

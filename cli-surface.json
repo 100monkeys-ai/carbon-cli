@@ -2151,6 +2151,12 @@
           "takes_value": true
         },
         {
+          "multiple": false,
+          "name": "--brief-workspace",
+          "required": false,
+          "takes_value": true
+        },
+        {
           "multiple": true,
           "name": "<COMMAND>",
           "required": true,

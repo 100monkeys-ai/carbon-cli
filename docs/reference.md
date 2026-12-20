@@ -1199,7 +1199,8 @@ Options:
 - `--lifetime <SECONDS>`: Seconds the child's token lives; default and most: this session's token's remaining life
 - `--harness <NAME>`: The harness the child runs, recorded on its session (default: the command's file name)
 - `--model <NAME>`: The model the child runs, recorded on its session
-- `--brief <KEY|ID|PATH[#HEADING]>`: What the child is spawned to do, set as its seat's brief in the same act (Carbon SCM R8.15a): a record by key (`ITEM-12`) or id, or a page by path, with `#<heading>` for one section of it, in the child seat's own workspace. Renewals keep it
+- `--brief <KEY|ID|PATH[#HEADING]>`: What the child is spawned to do, set as its seat's brief in the same act (Carbon SCM R8.15a): a record by key (`ITEM-12`) or id, or a page by path, with `#<heading>` for one section of it, in the child seat's own workspace unless `--brief-workspace` names another. Renewals keep it
+- `--brief-workspace <WORKSPACE>`: The workspace the brief is in, by slug or UUID, when it is not the child seat's own
 
 ## `carbon mcp`
 
