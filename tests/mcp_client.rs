@@ -250,17 +250,20 @@ async fn version_not_semver_proceeds() {
     assert_eq!(v, Compat::NotAdvertised { server: None });
 }
 
-/// Carbon MCP API 2.0.0 is a MAJOR (zaru ITEM-846), and 2.1.0 a MINOR on it
-/// (Carbon Forge ADR-0234: tokens.spawn and tokens.end_spawn): this carbon
-/// speaks 2.1.0, works with a 2.0.0 server, and refuses every 1.x server
-/// unless --ignore-version (ADR-0004 D4).
+/// Carbon MCP API 2.0.0 is a MAJOR (zaru ITEM-846), 2.1.0 a MINOR on it
+/// (Carbon Forge ADR-0234: tokens.spawn and tokens.end_spawn), and 2.2.0 a
+/// MINOR on that (Carbon Forge ADR-0235, zaru ITEM-900: no write without a
+/// seen base): this carbon speaks 2.2.0, works with a 2.1.0 or 2.0.0 server,
+/// and refuses every 1.x server unless --ignore-version (ADR-0004 D4).
 #[tokio::test]
-async fn speaks_2_1_0_and_refuses_every_1x_server() {
-    assert_eq!(carbon_cli::mcp::MCP_API_VERSION, "2.1.0");
-    let v = verdict_for(Some("2.1.0"), false).await.unwrap();
+async fn speaks_2_2_0_and_refuses_every_1x_server() {
+    assert_eq!(carbon_cli::mcp::MCP_API_VERSION, "2.2.0");
+    let v = verdict_for(Some("2.2.0"), false).await.unwrap();
     assert!(matches!(v, Compat::Equal { .. }), "{v:?}");
-    let v = verdict_for(Some("2.0.0"), false).await.unwrap();
-    assert!(matches!(v, Compat::ServerOlder { .. }), "{v:?}");
+    for older in ["2.1.0", "2.0.0"] {
+        let v = verdict_for(Some(older), false).await.unwrap();
+        assert!(matches!(v, Compat::ServerOlder { .. }), "{older}: {v:?}");
+    }
     for old in ["1.17.0", "1.18.1"] {
         let e = verdict_for(Some(old), false).await.unwrap_err();
         assert!(matches!(e, McpError::Incompatible { .. }), "{old}: {e}");

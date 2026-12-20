@@ -62,19 +62,18 @@ fn the_catalog_is_exactly_the_73_scm_tools() {
     );
 }
 
-/// Carbon MCP API 2.1.0 (Carbon Forge ADR-0234 D1, D2): the catalog this
-/// carbon carries is the one nuclear-notes serves with child seats, pinned by
-/// its hash: `tokens.spawn` and `tokens.end_spawn` added to 2.0.0, in which
-/// `lanes.resolve` requires `computed_against`, the trunk revision a
-/// resolution was computed from. Carbon Forge ADR-0235 on code trees (zaru
-/// ITEM-900) shares 2.1.0: `trees.put` and `trees.apply_patch` name each
-/// whole entry's base in `expected_entries`.
+/// Carbon MCP API 2.2.0 (Carbon Forge ADR-0235, zaru ITEM-900): the catalog
+/// this carbon carries is the one nuclear-notes serves, pinned by its hash:
+/// `trees.put` and `trees.apply_patch` name each whole entry's base in
+/// `expected_entries`, on 2.1.0's child seats (`tokens.spawn`,
+/// `tokens.end_spawn`) and 2.0.0's `lanes.resolve`, which requires
+/// `computed_against`, the trunk revision a resolution was computed from.
 #[test]
-fn the_catalog_is_api_2_1_0_with_spawn_whose_resolve_requires_computed_against() {
+fn the_catalog_is_api_2_2_0_with_spawn_whose_resolve_requires_computed_against() {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root().join("api/catalog.json")).unwrap())
             .unwrap();
-    assert_eq!(v["api_version"], "2.1.0");
+    assert_eq!(v["api_version"], "2.2.0");
     assert_eq!(
         v["catalog_sha256"],
         "c23bb0d76623c42d9686a66d30b01ae204162c8da6142061594fde659dc330f8"
