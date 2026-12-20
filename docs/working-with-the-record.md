@@ -83,6 +83,40 @@ before it lands. A workspace that wants them seen before landing uses
 landing rules: an approval binds to the lane's composition hash, which any
 trunk move under the lane changes, so it must be given again.
 
+### Land what you tested
+
+Because a lane's view is live, the trunk can move under it between the build
+that tested it and its landing; the landing would then write a composition
+nobody tested. A landing can name the composition it tested, and is refused
+when the lane or the trunk under it has changed since (carbon-scm ADR-0006,
+Carbon MCP API 3.4.0). The composition hash covers every live patch of the lane
+and every trunk entity they touch: `carbon lane get` shows it as
+`composition_hash`.
+
+```sh
+carbon materialize -t repos/app --lane feat/x ./app     # records the lane's composition hash
+(cd ./app && make test && carbon lane land feat/x --intent "feat: the thing")
+```
+
+`carbon materialize --lane` records the hash `trees.materialize` answers in the
+copy's marker, with the manifest it verified; a lane written to while its pages
+are read writes nothing. `carbon lane land`, run in that copy, sends the hash as
+`expected_composition_hash`. If another lane landed in between, the landing is
+refused, nothing is written, and the error names the hash the lane is at now
+and the changesets that moved the trunk under it (`moved.<i>`):
+
+```text
+Lane feat/x is at composition 5d1…, not 9a7…: the lane or the trunk under it changed after the composition you tested. Nothing was written; test the current composition and land it.
+```
+
+Materialize again, test, and land from the new copy. After a landing, `carbon
+lane land` prints each tree's landed manifest against the one tested. `--expect
+<hash>` names the hash yourself, from anywhere; `--no-expect` sends none. Run
+outside a copy of the lane, with neither, the landing is sent unchecked and the
+CLI says so on standard error, as it does against a server before 3.4.0, which
+does not take the hash. `--dry-run` with a hash answers `would_land: false` when
+it is stale.
+
 ## Patch operations
 
 ```sh
@@ -163,7 +197,8 @@ non-empty `<dir>` is refused unless `--replace`. It writes one marker,
 `.carbon/materialized.json`: the tree, what
 was read, each file's SHA-256 and each submodule link's commit and reference,
 so that `carbon patch` can refuse an upload
-of a stale copy. Nothing ever diffs or syncs the directory, and
+of a stale copy, and, for a lane, its composition hash and the manifest
+verified, so that `carbon lane land` lands only what the copy holds. Nothing ever diffs or syncs the directory, and
 `carbon seal verify` skips the marker; `--no-marker` leaves it out. Only that
 one path is the CLI's: a tree's own `.carbon/` files, such as its pipelines at
 `.carbon/pipelines/*.yaml`, are read, verified and uploaded like any other, and
