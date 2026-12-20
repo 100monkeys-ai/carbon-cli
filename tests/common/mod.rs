@@ -409,3 +409,46 @@ pub async fn static_site(files: Files) -> String {
     });
     base
 }
+
+/// carbon-scm ADR-0004 (Update 2026-12-19): every command this suite runs
+/// with `--json` prints what cli-surface.json declares for it, and the
+/// declaration says it is checked (`json_checked`).
+pub fn check_json_shape(args: &[String], stdout: &str) {
+    use clap::CommandFactory as _;
+    if !args.iter().any(|a| a == "--json") {
+        return;
+    }
+    let Ok(out) = serde_json::from_str::<Value>(stdout) else {
+        return;
+    };
+    let root = carbon_cli::cli::Cli::command();
+    let Some(path) = carbon_cli::surface::command_path(&root, args) else {
+        return;
+    };
+    let Some((spec, checked)) = carbon_cli::surface::output_of(&path) else {
+        panic!("`carbon {path}` has no --json declaration in surface::OUTPUTS");
+    };
+    if let Ok(f) = std::env::var("CARBON_SURFACE_RECORD") {
+        use std::io::Write as _;
+        let fits = carbon_cli::surface::fits(spec, &out);
+        let keys: Vec<String> = out
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(f)
+            .unwrap();
+        writeln!(file, "{path}\t{fits}\t{}", keys.join(",")).unwrap();
+        return;
+    }
+    assert!(
+        carbon_cli::surface::fits(spec, &out),
+        "`carbon {path} --json` printed {out}, which is not its declared {spec}"
+    );
+    assert!(
+        checked,
+        "`carbon {path} --json` is checked by the tests: mark it checked in surface::OUTPUTS"
+    );
+}

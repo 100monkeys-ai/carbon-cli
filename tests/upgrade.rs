@@ -46,9 +46,13 @@ async fn carbon(server: &str, site: &str, args: &[&str]) -> Run {
             .env("CARBON_SITE_URL", &site)
             .output()
             .unwrap();
+        let out = String::from_utf8_lossy(&stdout).into_owned();
+        if status.success() {
+            common::check_json_shape(&args, &out);
+        }
         Run {
             code: status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stdout: out,
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
         }
     })

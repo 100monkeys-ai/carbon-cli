@@ -215,9 +215,22 @@ pub enum Command {
         #[command(subcommand)]
         cmd: McpCmd,
     },
-    /// Print this command-line reference as Markdown (docs/reference.md).
+    /// Compare two carbon releases: their CLI surfaces (commands, flags,
+    /// environment variables, exit codes, `--json` output shapes, from each
+    /// release's cli-surface.json), the Carbon MCP API versions they speak,
+    /// and the notes of every release in between, from carbon-scm.com. Each
+    /// change is marked breaking or compatible; exit 3 on any breaking change.
+    /// A release from before cli-surface.json existed has its surface "not
+    /// recorded".
+    Changes(ChangesArgs),
+    /// Print this command-line reference as Markdown (docs/reference.md), or
+    /// with --surface the CLI surface as JSON (cli-surface.json).
     #[command(hide = true)]
-    Reference,
+    Reference {
+        /// Print cli-surface.json instead.
+        #[arg(long)]
+        surface: bool,
+    },
     /// Any other command runs the extension `carbon-<name>` found on PATH,
     /// with the environment of `carbon exec` (ADR-0009 D6).
     #[command(external_subcommand)]
@@ -450,11 +463,33 @@ pub enum ApiCmd {
         file: PathBuf,
     },
     /// Compare a catalog file with the server's Carbon MCP API now: tools
-    /// added, removed or changed. Exit 3 when they differ.
+    /// added, removed or changed; exit 3 when they differ. Or, with --from,
+    /// compare two Carbon MCP API versions as carbon-scm.com serves them
+    /// (`/api/carbon-mcp-api-X.Y.Z.json`), or one with the server: `+`
+    /// added, `-` removed, `~` changed, per tool and argument, each marked
+    /// breaking or compatible by ADR-0004 D2; exit 3 on any breaking change.
     Diff {
         /// The catalog file.
-        file: PathBuf,
+        #[arg(required_unless_present = "from", conflicts_with_all = ["from", "to"])]
+        file: Option<PathBuf>,
+        /// The older Carbon MCP API version (`X.Y.Z`).
+        #[arg(long, value_name = "API-VERSION")]
+        from: Option<String>,
+        /// The newer Carbon MCP API version, or `server` for the server's
+        /// API now [default: server].
+        #[arg(long, value_name = "API-VERSION|server", requires = "from")]
+        to: Option<String>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct ChangesArgs {
+    /// The older carbon release (`X.Y.Z`).
+    #[arg(long, value_name = "CLI-VERSION")]
+    pub from: String,
+    /// The newer carbon release, or `latest` [default: latest].
+    #[arg(long, value_name = "CLI-VERSION|latest", default_value = "latest")]
+    pub to: String,
 }
 
 #[derive(Debug, Args)]
@@ -1531,9 +1566,15 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             cmd: AuthCmd::Login { .. } | AuthCmd::List
         } | Command::Config {
             cmd: ConfigCmd::Profiles { .. } | ConfigCmd::Path
-        } | Command::Reference
+        } | Command::Reference { .. }
             | Command::Version
             | Command::Upgrade(_)
+            | Command::Changes(_)
+    ) || matches!(
+        &cli.command,
+        Command::Api {
+            cmd: ApiCmd::Diff { to: Some(t), .. }
+        } if t != "server"
     );
     let settings = match config.settings(&profile) {
         Some(s) => s,
@@ -1571,10 +1612,18 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         }
         Command::Tools => tools_cmd(&ctx).await,
         Command::Api { cmd } => api_cmd(&ctx, cmd).await,
-        Command::Reference => {
-            print!("{}", crate::reference::markdown(&Cli::command()));
+        Command::Reference { surface } => {
+            if surface {
+                print!(
+                    "{}",
+                    crate::catalog::pretty(&crate::surface::surface(&Cli::command()))
+                );
+            } else {
+                print!("{}", crate::reference::markdown(&Cli::command()));
+            }
             ok()
         }
+        Command::Changes(a) => changes_cmd(&ctx, a).await,
         Command::Tree { cmd } => match cmd {
             TreeCmd::Get(a) => tree_get(&ctx, a).await,
             TreeCmd::Grep(a) => tree_grep(&ctx, a).await,
@@ -2418,7 +2467,13 @@ async fn api_cmd(ctx: &Ctx, cmd: ApiCmd) -> Result<ExitCode> {
                 ExitCode::from(EXIT_VERIFY)
             })
         }
-        ApiCmd::Diff { file } => {
+        ApiCmd::Diff {
+            from: Some(from),
+            to,
+            ..
+        } => api_versions_diff(ctx, &from, to.as_deref().unwrap_or("server")).await,
+        ApiCmd::Diff { file, .. } => {
+            let file = file.ok_or_else(|| anyhow!("name a catalog file, or --from"))?;
             let bytes = std::fs::read_to_string(&file)
                 .with_context(|| format!("cannot read {}", file.display()))?;
             let old: Value = serde_json::from_str(&bytes)
@@ -2464,6 +2519,222 @@ async fn api_cmd(ctx: &Ctx, cmd: ApiCmd) -> Result<ExitCode> {
             })
         }
     }
+}
+
+/// A Carbon MCP API catalog as carbon-scm.com serves it, checked.
+async fn served_catalog(http: &reqwest::Client, site: &str, version: &str) -> Result<Value> {
+    let v = mcp::parse_semver(version)
+        .map(|(a, b, c)| format!("{a}.{b}.{c}"))
+        .ok_or_else(|| anyhow!("{version:?} is not an API version (X.Y.Z)"))?;
+    let url = format!("{site}/api/carbon-mcp-api-{v}.json");
+    let bytes = crate::release::get(http, &url)
+        .await
+        .with_context(|| format!("Carbon MCP API {v} as carbon-scm.com serves it"))?;
+    let text = String::from_utf8(bytes).with_context(|| format!("{url} is not text"))?;
+    let cat: Value = serde_json::from_str(&text).with_context(|| format!("{url} is not JSON"))?;
+    if cat.get("format").and_then(Value::as_str) != Some(catalog::FORMAT) {
+        bail!("{url} is not a {} catalog", catalog::FORMAT);
+    }
+    if cat.get("catalog_sha256").and_then(Value::as_str)
+        != Some(catalog::surface_hash(&cat).as_str())
+    {
+        bail!("{url}: its catalog_sha256 does not match its surface");
+    }
+    Ok(cat)
+}
+
+fn change_lines(changes: &[crate::surface::Change]) -> String {
+    changes.iter().map(|c| format!("{}\n", c.line())).collect()
+}
+
+fn exit_for(breaking: bool) -> Result<ExitCode> {
+    Ok(if breaking {
+        ExitCode::from(EXIT_VERIFY)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// `carbon api diff --from X [--to Y|server]`.
+async fn api_versions_diff(ctx: &Ctx, from: &str, to: &str) -> Result<ExitCode> {
+    let site = crate::release::site();
+    let http = crate::release::http()?;
+    let old = served_catalog(&http, &site, from).await?;
+    let new = if to == "server" {
+        let client = ctx.client().await?;
+        captured_api(&client).await?
+    } else {
+        served_catalog(&http, &site, to).await?
+    };
+    let changes = catalog::compare(&old, &new);
+    let breaking = changes.iter().any(|c| c.breaking);
+    let to_label = if to == "server" {
+        format!(
+            "server ({})",
+            new["api_version"].as_str().unwrap_or("no version")
+        )
+    } else {
+        to.to_string()
+    };
+    let v = json!({
+        "from": old["api_version"],
+        "to": if to == "server" { new["api_version"].clone() } else { json!(to) },
+        "breaking": breaking,
+        "changes": changes,
+    });
+    emit(ctx.json, &v, |_| {
+        let verdict = match (changes.is_empty(), breaking) {
+            (true, _) => "no change",
+            (false, true) => "breaking",
+            (false, false) => "compatible",
+        };
+        format!(
+            "Carbon MCP API {from} -> {to_label}: {verdict}\n{}",
+            change_lines(&changes)
+        )
+    });
+    exit_for(breaking)
+}
+
+/// `carbon changes --from X [--to Y|latest]`.
+async fn changes_cmd(ctx: &Ctx, a: ChangesArgs) -> Result<ExitCode> {
+    use crate::release;
+    let site = release::site();
+    let http = release::http()?;
+    let index = release::index(&http, &site).await?;
+    let find = |v: &str| -> Result<&release::Release> {
+        let r = if v == "latest" {
+            index.latest()
+        } else {
+            index.find(v)
+        };
+        r.ok_or_else(|| {
+            anyhow!(
+                "no carbon release {v} in {}; the releases are {}",
+                release::index_url(&site),
+                index
+                    .releases
+                    .iter()
+                    .map(|r| r.version.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+    };
+    let (from, to) = (find(&a.from)?, find(&a.to)?);
+    if mcp::parse_semver(&from.version) > mcp::parse_semver(&to.version) {
+        bail!(
+            "--from {} is newer than --to {}; compare the older release with the newer",
+            from.version,
+            to.version
+        );
+    }
+    let surface_of = |r: &release::Release| -> Option<String> {
+        r.surface.as_ref().map(|p| {
+            if p.starts_with("http://") || p.starts_with("https://") {
+                p.clone()
+            } else {
+                format!("{site}{p}")
+            }
+        })
+    };
+    let mut unrecorded = Vec::new();
+    let mut surfaces = Vec::new();
+    for r in [from, to] {
+        match surface_of(r) {
+            None => unrecorded.push(r.version.clone()),
+            Some(url) => {
+                let bytes = release::get(&http, &url).await?;
+                let v: Value =
+                    serde_json::from_slice(&bytes).with_context(|| format!("{url} is not JSON"))?;
+                if v.get("format").and_then(Value::as_str) != Some(crate::surface::FORMAT) {
+                    bail!("{url} is not a {} file", crate::surface::FORMAT);
+                }
+                surfaces.push(v);
+            }
+        }
+    }
+    let surface_changes = match surfaces.as_slice() {
+        [old, new] => Some(crate::surface::compare(old, new)),
+        _ => None,
+    };
+    let api_changes = match (&from.api_version, &to.api_version) {
+        (Some(x), Some(y)) if x != y => {
+            let old = served_catalog(&http, &site, x).await?;
+            let new = served_catalog(&http, &site, y).await?;
+            Some(catalog::compare(&old, &new))
+        }
+        (Some(_), Some(_)) => Some(Vec::new()),
+        _ => None,
+    };
+    let breaking = surface_changes
+        .iter()
+        .chain(api_changes.iter())
+        .flatten()
+        .any(|c| c.breaking);
+    let notes: Vec<Value> = index
+        .between(&from.version, &to.version)
+        .iter()
+        .map(|r| json!({"version": r.version, "date": r.date, "notes": r.notes}))
+        .collect();
+    let v = json!({
+        "from": from.version,
+        "to": to.version,
+        "from_api_version": from.api_version,
+        "to_api_version": to.api_version,
+        "breaking": breaking,
+        "surface": match &surface_changes {
+            Some(c) => json!({"recorded": true, "changes": c}),
+            None => json!({"recorded": false, "not_recorded": unrecorded}),
+        },
+        "api": match &api_changes {
+            Some(c) => json!({"recorded": true, "changes": c}),
+            None => json!({"recorded": false}),
+        },
+        "notes": notes,
+    });
+    emit(ctx.json, &v, |_| {
+        let api = |o: &Option<String>| o.clone().unwrap_or_else(|| "not recorded".into());
+        let mut s = format!(
+            "carbon {} -> {} (Carbon MCP API {} -> {}): {}\n",
+            from.version,
+            to.version,
+            api(&from.api_version),
+            api(&to.api_version),
+            if breaking { "breaking" } else { "compatible" }
+        );
+        match &surface_changes {
+            Some(c) if c.is_empty() => s.push_str("\nCLI surface: no change\n"),
+            Some(c) => s.push_str(&format!("\nCLI surface:\n{}", change_lines(c))),
+            None => s.push_str(&format!(
+                "\nCLI surface: not recorded for {} (released before cli-surface.json)\n",
+                unrecorded.join(", ")
+            )),
+        }
+        match &api_changes {
+            Some(c) if c.is_empty() => s.push_str("\nCarbon MCP API: no change\n"),
+            Some(c) => s.push_str(&format!(
+                "\nCarbon MCP API {} -> {}:\n{}",
+                api(&from.api_version),
+                api(&to.api_version),
+                change_lines(c)
+            )),
+            None => s.push_str("\nCarbon MCP API: not recorded\n"),
+        }
+        if !notes.is_empty() {
+            s.push_str("\nRelease notes:\n");
+            for n in &notes {
+                s.push_str(&format!(
+                    "\n## {} ({})\n{}\n",
+                    field(n, "version"),
+                    field(n, "date"),
+                    field(n, "notes").trim()
+                ));
+            }
+        }
+        s
+    });
+    exit_for(breaking)
 }
 
 // ------------------------------------------------------------------ trees

@@ -43,6 +43,33 @@ archives.push, archives.set_remote, …
 A server of another major version (reached with `--ignore-version`) may define
 another set of tools, and is captured as it marks them.
 
+## Compare two API versions
+
+carbon-scm.com serves every released Carbon MCP API version at
+`/api/carbon-mcp-api-X.Y.Z.json`. `carbon api diff --from` compares two of
+them, or one with the server, before you move to it:
+
+```sh
+carbon api diff --from 2.0.0 --to 2.1.0   # two released versions
+carbon api diff --from 2.1.0              # 2.1.0 against the server's API now (--to server)
+```
+
+```text
+Carbon MCP API 2.0.0 -> 2.1.0: compatible
++ compatible tokens.end_spawn: tool added
++ compatible tokens.spawn: tool added
+```
+
+Each change to a tool or an argument is marked `+` added, `-` removed or `~`
+changed, and **breaking** or **compatible** by the rules that move the API's
+own version (ADR-0004 D2): a removed tool or argument, a newly required
+argument and a narrowed schema are breaking; an added tool, an optional
+argument, a widened schema (an `enum` value or a type added, a bound relaxed)
+and a description are compatible. A schema change that is not plainly a
+widening is reported as breaking. The command exits `3` on any breaking change,
+so CI can gate on it. `--json` prints `{from, to, breaking, changes: [{mark,
+subject, breaking, detail}]}`. `CARBON_SITE_URL` names another site.
+
 ## What the document holds
 
 ```json

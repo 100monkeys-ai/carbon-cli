@@ -37,4 +37,5 @@ pub mod review;
 pub mod rules;
 pub mod seal;
 pub mod session;
+pub mod surface;
 pub mod verify;

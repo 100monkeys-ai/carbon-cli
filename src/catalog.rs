@@ -28,7 +28,7 @@
 //! surface always gives the same file. `tools/list` answers what the
 //! calling token may see: capture with a token that holds every SCM tool.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -507,6 +507,199 @@ pub fn diff(old: &Value, new: &Value) -> Diff {
         }
     }
     d
+}
+
+// ------------------------------------------------------------------ breaking or compatible
+
+/// A schema without its prose: `description`, `title` and `examples` at
+/// every depth, which no client's call depends on.
+fn without_prose(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "description" | "title" | "examples"))
+                .map(|(k, v)| (k.clone(), without_prose(v)))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(without_prose).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Whether a changed argument schema still takes every value the old one
+/// took (D2: a widening is MINOR, a narrowing MAJOR). Only the changes that
+/// are plainly wider count: values added to an `enum`, a `type` that gained
+/// a type, an upper bound raised or dropped, a lower bound lowered or
+/// dropped. Anything else is a narrowing, or may be.
+fn widens(old: &Value, new: &Value) -> bool {
+    let (Some(a), Some(b)) = (old.as_object(), new.as_object()) else {
+        return false;
+    };
+    let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    keys.into_iter().all(|k| {
+        let (x, y) = (a.get(k), b.get(k));
+        if x == y {
+            return true;
+        }
+        let num = |v: Option<&Value>| v.and_then(Value::as_f64);
+        match k.as_str() {
+            "enum" => match (x.and_then(Value::as_array), y.and_then(Value::as_array)) {
+                (Some(xa), Some(ya)) => xa.iter().all(|v| ya.contains(v)),
+                (Some(_), None) => true,
+                _ => false,
+            },
+            "type" => {
+                let set = |v: Option<&Value>| -> Option<BTreeSet<String>> {
+                    match v? {
+                        Value::String(s) => Some([s.clone()].into()),
+                        Value::Array(a) => Some(
+                            a.iter()
+                                .filter_map(|t| t.as_str().map(str::to_owned))
+                                .collect(),
+                        ),
+                        _ => None,
+                    }
+                };
+                match (set(x), set(y)) {
+                    (Some(xs), Some(ys)) => xs.is_subset(&ys),
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            }
+            "maxLength" | "maximum" | "maxItems" | "exclusiveMaximum" => {
+                y.is_none() || matches!((num(x), num(y)), (Some(p), Some(q)) if q >= p)
+            }
+            "minLength" | "minimum" | "minItems" | "exclusiveMinimum" => {
+                y.is_none() || matches!((num(x), num(y)), (Some(p), Some(q)) if q <= p)
+            }
+            "pattern" | "format" => y.is_none(),
+            _ => false,
+        }
+    })
+}
+
+/// What changed from one catalog to another, tool by tool and argument by
+/// argument, each change marked breaking or compatible by ADR-0004 D2: a
+/// removal or a narrowing is breaking (MAJOR); an addition, a widening, a
+/// description is compatible (MINOR or PATCH).
+pub fn compare(old: &Value, new: &Value) -> Vec<crate::surface::Change> {
+    use crate::surface::Change;
+    let tools = |v: &Value| -> BTreeMap<String, Value> {
+        v.get("tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["name"].as_str().map(|n| (n.to_string(), api_tool(t))))
+            .collect()
+    };
+    let (a, b) = (tools(old), tools(new));
+    let mut out = Vec::new();
+    for (name, n) in &b {
+        let Some(o) = a.get(name) else {
+            out.push(Change::new('+', name.clone(), false, "tool added"));
+            continue;
+        };
+        let props = |t: &Value| -> BTreeMap<String, Value> {
+            t["inputSchema"]["properties"]
+                .as_object()
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default()
+        };
+        let required = |t: &Value| -> BTreeSet<String> {
+            t["inputSchema"]["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.as_str().map(str::to_owned))
+                .collect()
+        };
+        let (pa, pb) = (props(o), props(n));
+        let (ra, rb) = (required(o), required(n));
+        for (arg, schema) in &pb {
+            let subject = format!("{name}.{arg}");
+            match pa.get(arg) {
+                None => {
+                    let req = rb.contains(arg);
+                    out.push(Change::new(
+                        '+',
+                        subject,
+                        req,
+                        if req {
+                            "argument added, required"
+                        } else {
+                            "argument added, optional"
+                        },
+                    ));
+                }
+                Some(prev) => {
+                    if !ra.contains(arg) && rb.contains(arg) {
+                        out.push(Change::new('~', &subject, true, "argument now required"));
+                    }
+                    if ra.contains(arg) && !rb.contains(arg) {
+                        out.push(Change::new(
+                            '~',
+                            &subject,
+                            false,
+                            "argument no longer required",
+                        ));
+                    }
+                    if prev != schema {
+                        let (x, y) = (without_prose(prev), without_prose(schema));
+                        if x == y {
+                            out.push(Change::new(
+                                '~',
+                                &subject,
+                                false,
+                                "argument description changed",
+                            ));
+                        } else if widens(&x, &y) {
+                            out.push(Change::new('~', &subject, false, "argument schema widened"));
+                        } else {
+                            out.push(Change::new(
+                                '~',
+                                &subject,
+                                true,
+                                "argument schema narrowed or changed",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for arg in pa.keys() {
+            if !pb.contains_key(arg) {
+                out.push(Change::new(
+                    '-',
+                    format!("{name}.{arg}"),
+                    true,
+                    "argument removed",
+                ));
+            }
+        }
+        let rest = |t: &Value| -> Value {
+            let mut s = without_prose(&t["inputSchema"]);
+            if let Some(m) = s.as_object_mut() {
+                m.remove("properties");
+                m.remove("required");
+            }
+            s
+        };
+        if rest(o) != rest(n) {
+            out.push(Change::new('~', name.clone(), true, "input schema changed"));
+        }
+        if o.get("description") != n.get("description") {
+            out.push(Change::new('~', name.clone(), false, "description changed"));
+        }
+        if o.get("annotations") != n.get("annotations") {
+            out.push(Change::new('~', name.clone(), false, "annotations changed"));
+        }
+    }
+    for name in a.keys() {
+        if !b.contains_key(name) {
+            out.push(Change::new('-', name.clone(), true, "tool removed"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -1,0 +1,2120 @@
+{
+  "commands": [
+    {
+      "command": "carbon auth",
+      "subcommands": [
+        "login",
+        "logout",
+        "status",
+        "list"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--with-token",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--no-browser",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--note",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--no-verify",
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "command": "carbon auth login",
+      "json": "fields:server,profile,stored,verified,store,kind?,expires_at?",
+      "json_checked": false
+    },
+    {
+      "args": [],
+      "command": "carbon auth logout",
+      "json": "fields:server,profile,removed",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--check",
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "command": "carbon auth status",
+      "json": "fields:server,profile,workspace,token_source,keychain_error,oauth_expires_at,carbon,mcp_api,grant?,via?,server_mcp_api?,compat?,tools?,authenticated?",
+      "json_checked": true
+    },
+    {
+      "args": [],
+      "command": "carbon auth list",
+      "json": "fields:active,profiles",
+      "json_checked": true
+    },
+    {
+      "command": "carbon config",
+      "subcommands": [
+        "show",
+        "path",
+        "set",
+        "unset",
+        "profiles"
+      ]
+    },
+    {
+      "args": [],
+      "command": "carbon config show",
+      "json": "fields:profile,active,server,workspace,instance,grant,via",
+      "json_checked": false
+    },
+    {
+      "args": [],
+      "command": "carbon config path",
+      "json": "fields:path",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<KEY>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "<VALUE>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon config set",
+      "json": "fields:active?,server?,workspace?,instance?,profiles?",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<KEY>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon config unset",
+      "json": "fields:active?,server?,workspace?,instance?,profiles?",
+      "json_checked": false
+    },
+    {
+      "command": "carbon config profiles",
+      "subcommands": [
+        "list",
+        "create",
+        "activate",
+        "delete"
+      ]
+    },
+    {
+      "args": [],
+      "command": "carbon config profiles list",
+      "json": "fields:active,profiles",
+      "json_checked": true
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<NAME>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--activate",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--grant",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--via",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon config profiles create",
+      "json": "fields:created,active,grant",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<NAME>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon config profiles activate",
+      "json": "fields:active",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<NAME>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon config profiles delete",
+      "json": "fields:deleted,signed_out,active",
+      "json_checked": false
+    },
+    {
+      "args": [],
+      "command": "carbon version",
+      "json": "fields:carbon,mcp_api,server?",
+      "json_checked": true
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--to",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--path",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon upgrade",
+      "json": "fields:from,to,api_version,server_api_version,path,signed,installed,asset?,sha256?",
+      "json_checked": true
+    },
+    {
+      "args": [],
+      "command": "carbon ground",
+      "json": "tool:cortex.ground",
+      "json_checked": false
+    },
+    {
+      "args": [],
+      "command": "carbon tools",
+      "json": "items:name,description?,inputSchema?",
+      "json_checked": false
+    },
+    {
+      "command": "carbon api",
+      "subcommands": [
+        "catalog",
+        "verify",
+        "diff"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--out",
+          "required": false,
+          "short": "-o",
+          "takes_value": true
+        }
+      ],
+      "command": "carbon api catalog",
+      "json": "none | fields:file,api_version,server_version,protocol_version,tools,catalog_sha256",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<FILE>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon api verify",
+      "json": "fields:file,valid,failures,notes",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<FILE>",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--from",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--to",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon api diff",
+      "json": "fields:file,same,file_sha256,server_sha256,file_api_version,server_api_version,added,removed,changed,other | fields:from,to,breaking,changes",
+      "json_checked": true
+    },
+    {
+      "command": "carbon tree",
+      "subcommands": [
+        "get",
+        "grep",
+        "materialize",
+        "archive",
+        "unarchive",
+        "delete",
+        "restore",
+        "fork",
+        "sync"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--lane",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--revision",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--snapshot",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--prefix",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--limit",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--offset",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--all",
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "command": "carbon tree get",
+      "json": "tool:trees.get",
+      "json_checked": true
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<PATTERN>",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--regex",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--lane",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--revision",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--snapshot",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--glob",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--context",
+          "required": false,
+          "short": "-C",
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--case-sensitive",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--limit",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--cursor",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon tree grep",
+      "json": "tool:trees.grep",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<DIR>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--lane",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--revision",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--snapshot",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--replace",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--read-only",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--recurse",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--depth",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--path-prefix",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--surface",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "8"
+          ],
+          "multiple": false,
+          "name": "--jobs",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--no-marker",
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "command": "carbon tree materialize",
+      "json": "fields:tree_id,path,dir,lane?,revision_id?,snapshot_id?,manifest_sha256,manifest_verified,partial,files,executables,symlinks,bytes,skipped,notes,marker?,entries",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--note",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon tree archive",
+      "json": "tool:trees.archive",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--note",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon tree unarchive",
+      "json": "tool:trees.unarchive",
+      "json_checked": false
+    },
+    {
+      "args": [],
+      "command": "carbon tree delete",
+      "json": "tool:trees.soft_delete",
+      "json_checked": false
+    },
+    {
+      "args": [],
+      "command": "carbon tree restore",
+      "json": "tool:trees.restore",
+      "json_checked": true
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<UPSTREAM>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--upstream-workspace",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--into",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--intent",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--idempotency-key",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon tree fork",
+      "json": "tool:trees.fork",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--label",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--idempotency-key",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon tree sync",
+      "json": "tool:trees.sync_from_upstream",
+      "json_checked": true
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<DIR>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--lane",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--revision",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--snapshot",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--replace",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--read-only",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--recurse",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--depth",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--path-prefix",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--surface",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "8"
+          ],
+          "multiple": false,
+          "name": "--jobs",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--no-marker",
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "command": "carbon materialize",
+      "json": "fields:tree_id,path,dir,lane?,revision_id?,snapshot_id?,manifest_sha256,manifest_verified,partial,files,executables,symlinks,bytes,skipped,notes,marker?,entries",
+      "json_checked": true
+    },
+    {
+      "command": "carbon blob",
+      "subcommands": [
+        "get"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<SHA256>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--output",
+          "required": false,
+          "short": "-o",
+          "takes_value": true
+        }
+      ],
+      "command": "carbon blob get",
+      "json": "none | fields:sha256,size,content_base64 | fields:sha256,size,written_to",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--lane",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--intent",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--upsert",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--remove",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--move",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--replace",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--old",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--new",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--mode",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--submodule",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--ops",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--dry-run",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--expected-revision",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--expect",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--base",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--idempotency-key",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon patch",
+      "json": "tool:trees.apply_patch",
+      "json_checked": true
+    },
+    {
+      "command": "carbon lane",
+      "subcommands": [
+        "list",
+        "create",
+        "get",
+        "diff",
+        "conflicts",
+        "review",
+        "approve",
+        "land",
+        "abandon"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--status",
+          "required": false,
+          "takes_value": true,
+          "values": [
+            "open",
+            "landed",
+            "merged",
+            "abandoned",
+            "all"
+          ]
+        },
+        {
+          "multiple": false,
+          "name": "--actor",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--execution",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon lane list",
+      "json": "tool:lanes.list",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LABEL>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--owner",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon lane create",
+      "json": "tool:lanes.create",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LABEL>",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--id",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--status",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon lane get",
+      "json": "tool:lanes.get",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LABEL>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--limit",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--offset",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon lane diff",
+      "json": "tool:lanes.diff",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LABEL>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--limit",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--offset",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon lane conflicts",
+      "json": "tool:lanes.conflicts",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LABEL>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--no-diff",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--limit",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--offset",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon lane review",
+      "json": "tool:lanes.conflicts",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LABEL>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--failure",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--composition-hash",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--note",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon lane approve",
+      "json": "tool:lanes.approve",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LABEL>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--intent",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--dry-run",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": true,
+          "name": "--override",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--override-reason",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--idempotency-key",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon lane land",
+      "json": "tool:lanes.land",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LABEL>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--reason",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon lane abandon",
+      "json": "tool:lanes.abandon",
+      "json_checked": false
+    },
+    {
+      "command": "carbon clearance",
+      "subcommands": [
+        "request"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LANE>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--title",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--description",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--reviewer",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--upstream",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--idempotency-key",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon clearance request",
+      "json": "tool:clearances.request",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<NAME>",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--candidate",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon cut",
+      "json": "tool:snapshots.cut",
+      "json_checked": false,
+      "subcommands": [
+        "notes",
+        "prepare",
+        "approve",
+        "list"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--to",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--from",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--glob",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--limit",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--offset",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon cut notes",
+      "json": "tool:cuts.notes",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<NAME>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon cut prepare",
+      "json": "tool:snapshots.prepare",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<CANDIDATE>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--failure",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--note",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon cut approve",
+      "json": "tool:snapshots.approve",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--limit",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--offset",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon cut list",
+      "json": "tool:cuts.list",
+      "json_checked": false
+    },
+    {
+      "command": "carbon archive",
+      "subcommands": [
+        "render",
+        "push",
+        "publish",
+        "verify",
+        "deploy-status"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--revision",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon archive render",
+      "json": "tool:archives.render",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--rewrite-history",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--expect-remote-main",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--wait",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "default": [
+            "30m"
+          ],
+          "multiple": false,
+          "name": "--timeout",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "5s"
+          ],
+          "multiple": false,
+          "name": "--interval",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "3m"
+          ],
+          "multiple": false,
+          "name": "--no-runs-grace",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon archive push",
+      "json": "tool:archives.push | fields:deploys,success",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--cut",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "<TREE>",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--wait",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "default": [
+            "30m"
+          ],
+          "multiple": false,
+          "name": "--timeout",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "5s"
+          ],
+          "multiple": false,
+          "name": "--interval",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "3m"
+          ],
+          "multiple": false,
+          "name": "--no-runs-grace",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon archive publish",
+      "json": "fields:published | fields:deploys,success",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--revision",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon archive verify",
+      "json": "tool:archives.verify",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--wait",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "default": [
+            "30m"
+          ],
+          "multiple": false,
+          "name": "--timeout",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "5s"
+          ],
+          "multiple": false,
+          "name": "--interval",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "3m"
+          ],
+          "multiple": false,
+          "name": "--no-runs-grace",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon archive deploy-status",
+      "json": "tool:archives.deploy_status | fields:deploys,success",
+      "json_checked": false
+    },
+    {
+      "command": "carbon seal",
+      "subcommands": [
+        "verify"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<DIR>",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--manifest",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--manifest-file",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--commit",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--commit-id",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--seal-file",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--seal-hash",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--signature",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--public-key",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--key-id",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon seal verify",
+      "json": "fields:valid,checks,computed,not_verified",
+      "json_checked": true
+    },
+    {
+      "command": "carbon ledger",
+      "subcommands": [
+        "import",
+        "archive",
+        "unarchive",
+        "delete",
+        "restore"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LEDGER>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "<FILE>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--dry-run",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "default": [
+            "1000"
+          ],
+          "multiple": false,
+          "name": "--batch",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon ledger import",
+      "json": "fields:ok,dry_run,lines,imported,skipped_count,first_seq,last_seq,error",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LEDGER>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--note",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon ledger archive",
+      "json": "tool:ledgers.archive",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LEDGER>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--note",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon ledger unarchive",
+      "json": "tool:ledgers.unarchive",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LEDGER>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon ledger delete",
+      "json": "tool:ledgers.soft_delete",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LEDGER>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon ledger restore",
+      "json": "tool:ledgers.restore",
+      "json_checked": false
+    },
+    {
+      "command": "carbon grounding",
+      "subcommands": [
+        "patch"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--instance-document",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--old",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--new",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--replace-all",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--edits",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--expected-updated-at",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--dry-run",
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "command": "carbon grounding patch",
+      "json": "tool:workspaces.update_grounding | tool:cortex.update_grounding",
+      "json_checked": false
+    },
+    {
+      "command": "carbon import",
+      "subcommands": [
+        "git"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<URL>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--ref",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--into",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--history",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": true,
+          "name": "--branch",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--cut-from-tag",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--no-wait",
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "command": "carbon import git",
+      "json": "tool:imports.start_git | tool:imports.get",
+      "json_checked": false
+    },
+    {
+      "command": "carbon grant",
+      "subcommands": [
+        "request"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--seat",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--via",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "record_writer"
+          ],
+          "multiple": false,
+          "name": "--tools",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--reach",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--read-only",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--days",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--source",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--proposal",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "900"
+          ],
+          "multiple": false,
+          "name": "--wait",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "5"
+          ],
+          "multiple": false,
+          "name": "--interval",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon grant request",
+      "json": "fields:proposal,grant,created,via",
+      "json_checked": true
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<TOOL>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "<ARGUMENTS>",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--args-file",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon call",
+      "json": "tool:<the tool named>",
+      "json_checked": true
+    },
+    {
+      "args": [
+        {
+          "multiple": true,
+          "name": "<COMMAND>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon exec",
+      "json": "none",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--seat",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--reach",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--tools",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--role-cap",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--lifetime",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--harness",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--model",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "<COMMAND>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon spawn",
+      "json": "none",
+      "json_checked": false
+    },
+    {
+      "command": "carbon mcp",
+      "subcommands": [
+        "proxy"
+      ]
+    },
+    {
+      "args": [],
+      "command": "carbon mcp proxy",
+      "json": "none",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--from",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "latest"
+          ],
+          "multiple": false,
+          "name": "--to",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon changes",
+      "json": "fields:from,to,from_api_version,to_api_version,breaking,surface,api,notes",
+      "json_checked": true
+    }
+  ],
+  "env": {
+    "reads": {
+      "CARBON_CACHE_DIR": "the cache directory (version notices)",
+      "CARBON_CONFIG": "the config file's path",
+      "CARBON_INSTANCE": "named by the parser (an option's value)",
+      "CARBON_KEYRING": "`off` keeps carbon away from the OS keychain",
+      "CARBON_PROFILE": "named by the parser (an option's value)",
+      "CARBON_SERVER": "named by the parser (an option's value)",
+      "CARBON_SITE_URL": "the site serving the release index, API catalogs and CLI surfaces (default https://carbon-scm.com)",
+      "CARBON_TOKEN": "the bearer token, ahead of the keychain",
+      "CARBON_TREE": "named by the parser (an option's value)",
+      "CARBON_WORKSPACE": "named by the parser (an option's value)"
+    },
+    "sets": [
+      {
+        "for": "exec, extensions: the token, for the child only",
+        "name": "CARBON_TOKEN"
+      },
+      {
+        "for": "exec, extensions: the server",
+        "name": "CARBON_SERVER"
+      },
+      {
+        "for": "exec, extensions: the profile",
+        "name": "CARBON_PROFILE"
+      },
+      {
+        "for": "exec, extensions: the workspace",
+        "name": "CARBON_WORKSPACE"
+      },
+      {
+        "for": "exec, extensions: the instance",
+        "name": "CARBON_INSTANCE"
+      },
+      {
+        "for": "exec, extensions: the tree",
+        "name": "CARBON_TREE"
+      },
+      {
+        "for": "spawn: the child's own config file",
+        "name": "CARBON_CONFIG"
+      },
+      {
+        "for": "spawn: the child's MCP client config",
+        "name": "CARBON_MCP_CONFIG"
+      },
+      {
+        "for": "spawn: the child's private directory",
+        "name": "CARBON_SPAWN_DIR"
+      },
+      {
+        "for": "spawn: the child seat's label",
+        "name": "CARBON_SEAT"
+      }
+    ]
+  },
+  "exit_codes": [
+    {
+      "code": 0,
+      "meaning": "success"
+    },
+    {
+      "code": 1,
+      "meaning": "error"
+    },
+    {
+      "code": 2,
+      "meaning": "usage: the command line could not be parsed"
+    },
+    {
+      "code": 3,
+      "meaning": "a verification failed (a digest, manifest, seal, signature, catalog, an archive in conflict), or a comparison found a breaking change (`api diff`, `changes`)"
+    }
+  ],
+  "format": "carbon-cli-surface/1",
+  "global_args": [
+    {
+      "env": "CARBON_SERVER",
+      "multiple": false,
+      "name": "--server",
+      "required": false,
+      "takes_value": true
+    },
+    {
+      "env": "CARBON_WORKSPACE",
+      "multiple": false,
+      "name": "--workspace",
+      "required": false,
+      "short": "-w",
+      "takes_value": true
+    },
+    {
+      "env": "CARBON_INSTANCE",
+      "multiple": false,
+      "name": "--instance",
+      "required": false,
+      "takes_value": true
+    },
+    {
+      "env": "CARBON_TREE",
+      "multiple": false,
+      "name": "--tree",
+      "required": false,
+      "short": "-t",
+      "takes_value": true
+    },
+    {
+      "env": "CARBON_PROFILE",
+      "multiple": false,
+      "name": "--profile",
+      "required": false,
+      "takes_value": true
+    },
+    {
+      "multiple": false,
+      "name": "--token-stdin",
+      "required": false,
+      "takes_value": false
+    },
+    {
+      "multiple": false,
+      "name": "--json",
+      "required": false,
+      "takes_value": false
+    },
+    {
+      "multiple": false,
+      "name": "--debug",
+      "required": false,
+      "takes_value": false
+    },
+    {
+      "multiple": false,
+      "name": "--ignore-version",
+      "required": false,
+      "takes_value": false
+    }
+  ]
+}

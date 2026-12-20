@@ -250,15 +250,20 @@ Arguments:
 
 ### `carbon api diff`
 
-Compare a catalog file with the server's Carbon MCP API now: tools added, removed or changed. Exit 3 when they differ
+Compare a catalog file with the server's Carbon MCP API now: tools added, removed or changed; exit 3 when they differ. Or, with --from, compare two Carbon MCP API versions as carbon-scm.com serves them (`/api/carbon-mcp-api-X.Y.Z.json`), or one with the server: `+` added, `-` removed, `~` changed, per tool and argument, each marked breaking or compatible by ADR-0004 D2; exit 3 on any breaking change
 
 ```text
-carbon api diff [OPTIONS] <FILE>
+carbon api diff [OPTIONS] [FILE]
 ```
 
 Arguments:
 
-- `<FILE>` (required): The catalog file
+- `<FILE>`: The catalog file
+
+Options:
+
+- `--from <API-VERSION>`: The older Carbon MCP API version (`X.Y.Z`)
+- `--to <API-VERSION|server>`: The newer Carbon MCP API version, or `server` for the server's API now [default: server]
 
 ## `carbon tree`
 
@@ -1131,3 +1136,16 @@ An MCP server on stdio that forwards to this server's Carbon MCP endpoint with t
 ```text
 carbon mcp proxy [OPTIONS]
 ```
+
+## `carbon changes`
+
+Compare two carbon releases: their CLI surfaces (commands, flags, environment variables, exit codes, `--json` output shapes, from each release's cli-surface.json), the Carbon MCP API versions they speak, and the notes of every release in between, from carbon-scm.com. Each change is marked breaking or compatible; exit 3 on any breaking change. A release from before cli-surface.json existed has its surface "not recorded"
+
+```text
+carbon changes [OPTIONS] --from <CLI-VERSION>
+```
+
+Options:
+
+- `--from <CLI-VERSION>` (required): The older carbon release (`X.Y.Z`)
+- `--to <CLI-VERSION|latest>` (default `latest`): The newer carbon release, or `latest` [default: latest]

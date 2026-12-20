@@ -52,6 +52,42 @@ asset that `SHA256SUMS` does not list or whose hash differs, and replaces the
 binary atomically: the new file is written beside the old one, then renamed
 over it. It says, every time, that releases are checksummed and not signed.
 
+### What changes before you upgrade
+
+`carbon changes` compares two releases before you switch, so a script can be
+checked against the new one first:
+
+```sh
+carbon changes --from 2.0.0 --to 2.1.0
+carbon changes --from 2.0.0             # to the latest release
+```
+
+It reports three things, each change marked `+` added, `-` removed or `~`
+changed, and **breaking** or **compatible**:
+
+- **The CLI's surface**: commands, flags and arguments, the environment
+  variables carbon reads, its exit codes, and each command's `--json` output
+  shape. Every release carries `cli-surface.json`, generated from carbon's own
+  parser (`carbon reference --surface`), and a test fails if the file drifts
+  from the binary. carbon-scm.com serves it per release at
+  `/cli/surface-X.Y.Z.json`. A removed command or flag, a newly required
+  argument, a removed output field or a removed exit code is breaking. Releases
+  cut before the file existed (1.11.0 and 2.0.0) report their surface as
+  *not recorded*.
+- **The Carbon MCP API** between the versions the two releases speak, as
+  `carbon api diff --from --to` reports it.
+- **The notes** of every release after `--from` up to `--to`, from the release
+  cuts' notes.
+
+It exits `3` on any breaking change.
+
+Each command's `--json` shape is declared beside the parser, since the parser
+cannot know it: `tool:<name>` is the server tool's result unchanged,
+`fields:a,b,c?` an object with those top-level fields (`?` may be absent),
+`items:…` an array of them, `none` no JSON. Every command has a declaration. The
+end-to-end tests check each command they run with `--json` against its own, and
+`json_checked` in the file says which ones they check.
+
 ## From source
 
 The latest commit on the GitHub mirror, with Rust 1.85 or later:

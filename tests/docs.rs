@@ -146,3 +146,44 @@ fn every_guide_page_is_listed_and_has_a_title() {
         }
     }
 }
+
+/// carbon-scm ADR-0004 (Update 2026-12-19): `cli-surface.json` is what the
+/// parser says, so a release's surface cannot drift from its binary.
+#[test]
+fn the_cli_surface_is_what_the_parser_says() {
+    let out = Command::new(env!("CARGO_BIN_EXE_carbon"))
+        .args(["reference", "--surface"])
+        .env("CARBON_KEYRING", "off")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let now = String::from_utf8(out.stdout).unwrap();
+    let file = std::fs::read_to_string(root().join("cli-surface.json")).unwrap();
+    assert!(
+        file == now,
+        "cli-surface.json is stale: run `carbon reference --surface > cli-surface.json` and patch the file in"
+    );
+}
+
+/// Every command that runs declares its `--json` output, and every
+/// declaration names a command that runs.
+#[test]
+fn every_command_declares_its_json_output() {
+    use clap::CommandFactory as _;
+    let s = carbon_cli::surface::surface(&carbon_cli::cli::Cli::command());
+    let runnable = carbon_cli::surface::runnable(&s);
+    let undeclared: Vec<&String> = runnable
+        .iter()
+        .filter(|c| carbon_cli::surface::output_of(c).is_none())
+        .collect();
+    assert!(
+        undeclared.is_empty(),
+        "no --json declaration in surface::OUTPUTS: {undeclared:?}"
+    );
+    let stray: Vec<&str> = carbon_cli::surface::OUTPUTS
+        .iter()
+        .map(|(p, _, _)| *p)
+        .filter(|p| !runnable.iter().any(|r| r == p))
+        .collect();
+    assert!(stray.is_empty(), "declared, but no such command: {stray:?}");
+}

@@ -57,9 +57,13 @@ async fn carbon(server: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Run 
             stdout,
             stderr,
         } = cmd.output().unwrap();
+        let out = String::from_utf8_lossy(&stdout).into_owned();
+        if status.success() {
+            common::check_json_shape(&args, &out);
+        }
         Run {
             code: status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stdout: out,
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
         }
     })
