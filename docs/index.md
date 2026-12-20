@@ -63,7 +63,7 @@ carbon lane land fix/typo --intent "fix: a typo"
 | `carbon blob get <sha256> [-o file]` | `blobs.get` | a blob's bytes, verified |
 | `carbon patch --lane <l> --intent <why> [ops] [--dry-run] [--expected-revision n]` | `trees.apply_patch` | change a tree on a lane |
 | `carbon lane list [--status open\|landed\|merged\|abandoned\|all]` | `lanes.list` | the workspace's lanes, newest first |
-| `carbon lane create\|get\|diff\|conflicts\|review\|approve\|land\|abandon` | `lanes.*` | lanes |
+| `carbon lane create\|get\|diff\|conflicts\|review\|resolve\|approve\|land\|abandon` | `lanes.*` | lanes |
 | `carbon clearance request <lane> --title <t> [--description <d>] [--reviewer <id>]...` | `clearances.request` | ask for clearance to land a lane |
 | `carbon clearance request <lane> --upstream [--title <t>]` | `clearances.request` | from a lane on a fork, ask on its upstream; again, push the lane's change since |
 | `carbon cut <name>` | `snapshots.cut` | a sealed snapshot of the whole workspace, named; a cut never moves, and the same name over the same state answers it (`replayed`) |
