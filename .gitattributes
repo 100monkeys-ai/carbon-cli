@@ -3,3 +3,4 @@
 # CRLF).
 api/** -text
 docs/** -text
+cli-surface.json -text
