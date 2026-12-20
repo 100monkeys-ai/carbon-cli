@@ -1939,7 +1939,7 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
     listed.extend(["pages.read", "vendor.tool"]);
     let mock = Mock::builder()
         .tools(&listed)
-        .marked(&scm)
+        .marked(scm)
         .server_version(Some(carbon_cli::mcp::MCP_API_VERSION))
         .start(|_, _| echo())
         .await;
@@ -1971,7 +1971,8 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
     let wrote = carbon(&mock.url, &["api", "catalog", "-o", f], &[]).await;
     assert_eq!(wrote.code, 0, "{}", wrote.stderr);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), printed.stdout);
-    assert!(wrote.stdout.contains("tools: 74"), "{}", wrote.stdout);
+    let count = format!("tools: {}", carbon_cli::catalog::SCM_TOOLS.len());
+    assert!(wrote.stdout.contains(&count), "{}", wrote.stdout);
 
     let ok = carbon(&mock.url, &["api", "verify", f], &[]).await;
     assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
@@ -2002,7 +2003,10 @@ async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f.as_str().unwrap().contains("lacks 1 of the 74 SCM tools")),
+            .any(|f| f.as_str().unwrap().contains(&format!(
+                "lacks 1 of the {} SCM tools",
+                carbon_cli::catalog::SCM_TOOLS.len()
+            ))),
         "{r}"
     );
     let differs = carbon(&mock.url, &["api", "diff", f], &[]).await;
@@ -2033,9 +2037,9 @@ async fn api_catalog_refuses_a_server_that_marks_no_tool() {
 #[tokio::test]
 async fn api_catalog_and_diff_refuse_a_token_that_sees_part_of_the_api() {
     // tools/list answers what the token may see: a token without the full
-    // preset is offered 59 of the 74 SCM tools. Within one major version the
-    // API only adds, so the server serves all 74, and a capture of 59 would be
-    // a catalog that is not the API.
+    // preset is offered only some of the SCM tools. Within one major version
+    // the API only adds, so the server serves them all, and a partial capture
+    // would be a catalog that is not the API.
     let hidden = [
         "archives.push",
         "hooks.create",
@@ -2058,7 +2062,15 @@ async fn api_catalog_and_diff_refuse_a_token_that_sees_part_of_the_api() {
         .copied()
         .filter(|t| !hidden.contains(t))
         .collect();
-    assert_eq!(seen.len(), 59);
+    assert_eq!(
+        seen.len(),
+        carbon_cli::catalog::SCM_TOOLS.len() - hidden.len()
+    );
+    let sees = format!(
+        "this token sees {} of the {} SCM tools",
+        seen.len(),
+        carbon_cli::catalog::SCM_TOOLS.len()
+    );
     let mock = Mock::builder()
         .tools(&seen)
         .marked(&seen)
@@ -2073,11 +2085,7 @@ async fn api_catalog_and_diff_refuse_a_token_that_sees_part_of_the_api() {
         "no partial catalog is printed: {}",
         r.stdout
     );
-    assert!(
-        r.stderr.contains("this token sees 59 of the 74 SCM tools"),
-        "{}",
-        r.stderr
-    );
+    assert!(r.stderr.contains(&sees), "{}", r.stderr);
     assert!(r.stderr.contains("hooks.test"), "{}", r.stderr);
     assert!(r.stderr.contains("every SCM tool"), "{}", r.stderr);
 
@@ -2095,11 +2103,7 @@ async fn api_catalog_and_diff_refuse_a_token_that_sees_part_of_the_api() {
     std::fs::write(&file, "{}").unwrap();
     let d = carbon(&mock.url, &["api", "diff", file.to_str().unwrap()], &[]).await;
     assert_eq!(d.code, 1, "{}", d.stdout);
-    assert!(
-        d.stderr.contains("this token sees 59 of the 74 SCM tools"),
-        "{}",
-        d.stderr
-    );
+    assert!(d.stderr.contains(&sees), "{}", d.stderr);
 }
 
 #[tokio::test]

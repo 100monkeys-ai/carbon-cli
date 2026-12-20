@@ -3,7 +3,7 @@ title: The API catalog
 description: The Carbon MCP API as one canonical JSON document: what it holds, how it is hashed, and how carbon captures, checks and compares it.
 ---
 
-The Carbon MCP API is the SCM tools: the 74 tools the role table of
+The Carbon MCP API is the SCM tools: the tools the role table of
 [specification chapter 8.2](https://carbon-scm.com/spec/identity-tokens-and-reach)
 names, with their input schemas and descriptions (R8.3a). It holds no resource
 and no prompt (ADR-0009 D1). A conforming server marks each of them in
@@ -20,7 +20,7 @@ with a [browsable reference](https://carbon-scm.com/docs/api).
 
 ```sh
 carbon api catalog -o api/catalog.json   # capture the tools the server marks as the API
-carbon api verify api/catalog.json       # offline: format, canonical form, hash, the 74 tools, version
+carbon api verify api/catalog.json       # offline: format, canonical form, hash, the SCM tools, version
 carbon api diff api/catalog.json         # against the server now: + added, - removed, ~ changed
 ```
 
@@ -29,12 +29,12 @@ from the server. `tools/list` answers what the calling token may see, so
 capture with a token that holds every SCM tool (the full preset). `api catalog`
 refuses a server that marks no tool as the API. Within one major version the
 API only adds tools, so when the server speaks this carbon's major version and
-the capture lacks any of the 74 SCM tools, `api catalog` and `api diff` refuse,
+the capture lacks any of the SCM tools, `api catalog` and `api diff` refuse,
 naming how many the token sees and which it is not offered, rather than write
 or compare a partial catalog:
 
 ```text
-error: this token sees 59 of the 74 SCM tools, so the capture would not be the
+error: this token sees <seen> of the <all> SCM tools, so the capture would not be the
 Carbon MCP API (tools/list answers what the token may see). Capture with a
 token that holds every SCM tool (the full preset). Not offered to this token:
 archives.push, archives.set_remote, …
@@ -93,7 +93,7 @@ subject, breaking, detail}]}`. `CARBON_SITE_URL` names another site.
 - `tools` are exactly the tools the server marked, each as it was listed
   without the marker. `resources` and `prompts` are always empty: the API
   defines none.
-- `api verify` and the CLI's tests fail unless `tools` names exactly the 74 SCM
+- `api verify` and the CLI's tests fail unless `tools` names exactly the SCM
   tools.
 
 ## Canonical form

@@ -46,4 +46,4 @@ token.
 
 A vendor's tools need no extension to be reached: `carbon call <tool> '<json>'`
 calls any tool a server offers. They are not part of the Carbon MCP API, which
-is the 74 SCM tools of the specification ([The API catalog](api-catalog.md)).
+is the SCM tools of the specification ([The API catalog](api-catalog.md)).

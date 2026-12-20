@@ -89,7 +89,7 @@ fn every_trees_materialize_argument_has_a_materialize_flag() {
 }
 
 #[test]
-fn the_catalog_is_exactly_the_73_scm_tools() {
+fn the_catalog_is_exactly_the_scm_tools() {
     // ADR-0009 D1, D4: the Carbon MCP API is the SCM tools of specification
     // chapter 8.2, with no resource and no prompt.
     let v: serde_json::Value =
@@ -157,6 +157,49 @@ fn the_catalog_is_api_3_0_0_whose_cuts_name_themselves() {
         .map(|r| r.as_str().unwrap())
         .collect();
     assert!(required.contains(&"computed_against"), "{required:?}");
+}
+
+/// zaru ITEM-978: the number of SCM tools is `SCM_TOOLS.len()`, never written
+/// by hand, so a lane that adds a tool edits only its own entries. The
+/// changelog of `docs/api-catalog.md` is history: each version's count stays.
+#[test]
+fn the_scm_tool_count_is_written_nowhere_by_hand() {
+    let n = carbon_cli::catalog::SCM_TOOLS.len();
+    let pins = [
+        format!("{n} SCM tools"),
+        format!("the {n} tools"),
+        format!("of the {n}"),
+        format!("all {n}"),
+        format!("tools: {n}"),
+        format!("; {n}]"),
+        format!("len(), {n})"),
+    ];
+    let mut files = vec![root().join("README.md")];
+    for dir in ["src", "tests", "docs"] {
+        for e in std::fs::read_dir(root().join(dir)).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "rs" || x == "md") {
+                files.push(p);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for p in files {
+        let mut text = std::fs::read_to_string(&p).unwrap();
+        if p.ends_with("docs/api-catalog.md") {
+            text.truncate(text.find("## Changes by API version").unwrap());
+        }
+        for (i, line) in text.lines().enumerate() {
+            if pins.iter().any(|pin| line.contains(pin.as_str())) {
+                found.push(format!("{}:{}: {}", p.display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "the SCM tool count written by hand:\n{}",
+        found.join("\n")
+    );
 }
 
 #[test]

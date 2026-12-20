@@ -208,7 +208,7 @@ preset both allow it. The Carbon MCP API names the role each tool needs
 | `lane land` | `lanes.land` | editor | `scm_agent` or `scm_release` |
 | `cut`, `cut prepare`, `archive render` | `snapshots.cut`, `snapshots.prepare`, `archives.render` | editor | `scm_agent` or `scm_release` |
 | `archive push`, `archive publish` | `archives.push` | admin | `scm_release` |
-| `api catalog`, `api diff` | `tools/list` with every SCM tool | any | `full` (no SCM preset holds all 74) |
+| `api catalog`, `api diff` | `tools/list` with every SCM tool | any | `full` (no SCM preset holds them all) |
 
 So an agent that writes lanes signs in with the editor role and `scm_agent`,
 and a separate `release` profile with the admin role and `scm_release` cuts
