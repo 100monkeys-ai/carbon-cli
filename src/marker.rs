@@ -42,6 +42,11 @@ pub struct Marker {
     /// gives no base for any entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perspective: Option<String>,
+    /// The lane checkpoint read through, when one was (carbon-scm ADR-0014
+    /// D4). Each entry's hash is the bytes as of that checkpoint, so a patch
+    /// of an entry a later lane row changed is refused by its expected base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
     /// Entry path to the SHA-256 of its bytes as read (or as this CLI last wrote it).
     pub entries: BTreeMap<String, String>,
     /// Entry path to the submodule link (mode 160000) read there, or written
@@ -242,6 +247,7 @@ mod tests {
             partial,
             path_prefix: prefix.map(str::to_owned),
             perspective: None,
+            through: None,
             entries: BTreeMap::from([("src/a.rs".to_string(), "aa".repeat(32))]),
             submodules: BTreeMap::new(),
         }

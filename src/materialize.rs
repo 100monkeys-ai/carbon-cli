@@ -39,6 +39,9 @@ pub struct Request {
     /// A perspective (perspectives.list) that lenses the answer: only its
     /// files, at their paths with its root stripped (carbon-scm ITEM-2).
     pub perspective: Option<String>,
+    /// With a lane: the checkpoint the lane is read through, as though it
+    /// ended there (carbon-scm ADR-0014 D4; Carbon SCM R5.16b).
+    pub through: Option<String>,
     pub recurse: bool,
     pub depth: Option<u8>,
     pub page_size: u32,
@@ -52,6 +55,7 @@ impl Request {
             path_prefix: None,
             surface: None,
             perspective: None,
+            through: None,
             recurse: false,
             depth: None,
             page_size: 1000,
@@ -115,6 +119,12 @@ pub struct Report {
     pub dir: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lane: Option<Value>,
+    /// The checkpoint read through, `{name, sequence}`, when one was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through: Option<Value>,
+    /// The composition hash of the lane rows read (Carbon SCM R5.35), on a lane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composition_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision_id: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,6 +200,9 @@ pub async fn fetch_answer(session: &Session, req: &Request) -> Result<(Value, Ve
         if let Some(p) = &req.perspective {
             args.insert("perspective".into(), json!(p));
         }
+        if let Some(t) = &req.through {
+            args.insert("through".into(), json!(t));
+        }
         if req.recurse {
             args.insert("recurse".into(), json!(true));
             if let Some(d) = req.depth {
@@ -204,6 +217,16 @@ pub async fn fetch_answer(session: &Session, req: &Request) -> Result<(Value, Ve
                 "the tree is in conflict on this lane; nothing was written:\n{}",
                 crate::output::json(c)
             );
+        }
+        // A server that does not read through checkpoints answers the whole
+        // lane: that is not the read asked for, so nothing is written.
+        if let Some(t) = &req.through {
+            let answered = page.pointer("/through/name").and_then(Value::as_str);
+            if answered != Some(t.as_str()) {
+                bail!(
+                    "trees.materialize answered the lane, not the lane through checkpoint {t}; the server does not read through lane checkpoints (Carbon SCM R5.16b), so nothing was written"
+                );
+            }
         }
         let manifest = page
             .get("manifest_sha256")
@@ -485,6 +508,11 @@ pub async fn materialize(
         path: head.get("path").and_then(Value::as_str).map(str::to_owned),
         dir: abs.display().to_string(),
         lane: head.get("lane").filter(|v| !v.is_null()).cloned(),
+        through: head.get("through").filter(|v| !v.is_null()).cloned(),
+        composition_hash: head
+            .get("composition_hash")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         revision_id: head
             .get("revision_id")
             .or_else(|| head.get("trunk_revision_id"))
@@ -599,6 +627,7 @@ fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Repo
         partial: report.partial,
         path_prefix: req.path_prefix.clone(),
         perspective: req.perspective.clone(),
+        through: req.through.clone(),
         entries,
         submodules,
     };

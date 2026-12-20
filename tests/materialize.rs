@@ -21,6 +21,9 @@ struct Fixture {
     corrupt: Option<(&'static str, Vec<u8>)>,
     /// Claim this manifest digest instead of the true one.
     wrong_manifest: bool,
+    /// Answer the whole lane even when asked through a checkpoint, as a
+    /// server from before lane checkpoints does.
+    ignore_through: bool,
 }
 
 impl Fixture {
@@ -39,6 +42,7 @@ impl Fixture {
             )],
             corrupt: None,
             wrong_manifest: false,
+            ignore_through: false,
         }
     }
 
@@ -101,6 +105,7 @@ impl Fixture {
                     }
                     wire.push(v);
                 }
+                let ignore_through = fixture.ignore_through;
                 common::handler(move |name: &str, args: &Value| {
                     assert_eq!(name, "trees.materialize");
                     assert_eq!(args["workspace"], "ws");
@@ -112,11 +117,18 @@ impl Fixture {
                     } else {
                         Value::Null
                     };
-                    Reply::Json(json!({
+                    let mut reply = json!({
                         "tree_id": "t-1", "path": "repos/x", "manifest_sha256": m2,
                         "entry_count": wire.len(), "entries": page, "next_offset": next,
                         "lane": args.get("lane").cloned(),
-                    }))
+                    });
+                    if args.get("lane").is_some() {
+                        reply["composition_hash"] = json!("c".repeat(64));
+                    }
+                    if let Some(t) = args.get("through").filter(|_| !ignore_through) {
+                        reply["through"] = json!({"name": t, "sequence": 1});
+                    }
+                    Reply::Json(reply)
                 })
             })
             .await;
@@ -386,6 +398,76 @@ async fn a_path_that_escapes_is_refused() {
         .unwrap_err();
     assert!(err.to_string().contains("will not write"), "{err}");
     assert!(!tmp.path().join("evil").exists());
+}
+
+/// carbon-scm DEC-14 clause 6 (ADR-0014 D4): `--through` reads the lane as
+/// though it ended at the checkpoint, on every page, and the copy is verified
+/// and records it.
+#[tokio::test]
+async fn a_through_read_names_its_checkpoint_on_every_page_and_in_the_marker() {
+    let (mock, manifest) = Fixture::standard().serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    let mut req = request();
+    req.through = Some("red".into());
+    let report = materialize::materialize(&session(&mock), &req, &dir, &Options::default())
+        .await
+        .unwrap();
+    assert!(report.manifest_verified);
+    assert_eq!(report.manifest_sha256, manifest);
+    assert_eq!(report.through, Some(json!({"name": "red", "sequence": 1})));
+    assert_eq!(report.composition_hash, Some("c".repeat(64)));
+    let calls = mock.tool_calls();
+    assert!(calls.len() >= 2, "every page is read through it: {calls:?}");
+    for (_, args) in &calls {
+        assert_eq!(args["through"], "red", "{args}");
+        assert_eq!(args["lane"], "cli/initial", "{args}");
+    }
+    let marker: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(".carbon/materialized.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(marker["through"], "red", "{marker}");
+    assert_eq!(marker["lane"], "cli/initial", "{marker}");
+}
+
+#[tokio::test]
+async fn a_whole_lane_answered_for_a_through_read_writes_nothing() {
+    let mut fixture = Fixture::standard();
+    fixture.ignore_through = true;
+    let (mock, _) = fixture.serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    let mut req = request();
+    req.through = Some("red".into());
+    let err = materialize::materialize(&session(&mock), &req, &dir, &Options::default())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("not the lane through checkpoint red"),
+        "{err}"
+    );
+    assert!(!dir.exists());
+}
+
+#[test]
+fn through_is_taken_only_with_a_lane() {
+    use clap::Parser as _;
+    let parse = |args: &[&str]| carbon_cli::cli::Cli::try_parse_from(args);
+    assert!(parse(&["carbon", "materialize", "out", "--through", "red"]).is_err());
+    assert!(
+        parse(&[
+            "carbon",
+            "materialize",
+            "out",
+            "--lane",
+            "fix/x",
+            "--through",
+            "red"
+        ])
+        .is_ok()
+    );
 }
 
 /// carbon-scm ITEM-2: a perspective reaches trees.materialize, the manifest
