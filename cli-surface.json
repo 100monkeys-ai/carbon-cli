@@ -1852,6 +1852,107 @@
       "json_checked": true
     },
     {
+      "command": "carbon decision",
+      "subcommands": [
+        "link",
+        "unlink"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<DECISION>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "<KIND>",
+          "required": true,
+          "takes_value": true,
+          "values": [
+            "supersedes",
+            "amends",
+            "depends_on",
+            "builds_on",
+            "conflicts_with",
+            "related"
+          ]
+        },
+        {
+          "multiple": false,
+          "name": "<TARGET>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--clause",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--target-clause",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--clauses",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--target-workspace",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--target-instance",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--note",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon decision link",
+      "json": "tool:decisions.link",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<DECISION>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "<LINK_ID>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--note",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon decision unlink",
+      "json": "tool:decisions.unlink",
+      "json_checked": false
+    },
+    {
       "args": [
         {
           "multiple": false,

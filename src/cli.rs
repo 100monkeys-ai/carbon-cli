@@ -191,6 +191,13 @@ pub enum Command {
         #[command(subcommand)]
         cmd: GrantCmd,
     },
+    /// Carbon Forge decisions: link one to another, or remove the link
+    /// (Carbon Forge ADR-0240 D1). Decisions are Carbon Forge's own object,
+    /// not part of the Carbon MCP API; a server without them refuses the call.
+    Decision {
+        #[command(subcommand)]
+        cmd: DecisionCmd,
+    },
     /// Call any tool the server offers: `carbon call <tool> '<json arguments>'`.
     Call(CallArgs),
     /// Run a command with this server's token, server and workspace in its
@@ -260,6 +267,60 @@ pub enum LedgerCmd {
     /// Restore a ledger from the trash, by the path or UUID it had
     /// (ledgers.restore). Needs editor.
     Restore(LedgerOneArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DecisionCmd {
+    /// Link a decision, or one of its clauses, to another decision or clause
+    /// (decisions.link): supersedes, amends (name the target's clauses with
+    /// --clauses), depends_on, builds_on, conflicts_with or related (with a
+    /// --note). The target may be in another workspace or instance; one you
+    /// cannot read is linked by reference and reads "no permission", valid
+    /// or not. The target reads the inverse. Needs editor.
+    Link(DecisionLinkArgs),
+    /// Remove a decision's link to another decision, by the link's id as
+    /// the decision shows it (decisions.unlink). Needs editor.
+    Unlink(DecisionUnlinkArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DecisionLinkArgs {
+    /// The decision the link is from: its key (DEC-12), number or UUID.
+    pub decision: String,
+    /// supersedes, amends, depends_on, builds_on, conflicts_with or related.
+    #[arg(value_parser = ["supersedes", "amends", "depends_on", "builds_on", "conflicts_with", "related"])]
+    pub kind: String,
+    /// The decision linked: its key, number or UUID.
+    pub target: String,
+    /// The link is from this clause of the decision.
+    #[arg(long)]
+    pub clause: Option<u32>,
+    /// One clause of the target (not for amends or supersedes).
+    #[arg(long)]
+    pub target_clause: Option<u32>,
+    /// amends: the target's clauses it changes, comma-separated (2,3).
+    #[arg(long, value_delimiter = ',')]
+    pub clauses: Vec<u32>,
+    /// The target's workspace (slug or UUID), when it is not this one.
+    #[arg(long)]
+    pub target_workspace: Option<String>,
+    /// The target workspace's instance (slug or UUID); needs --target-workspace.
+    #[arg(long, requires = "target_workspace")]
+    pub target_instance: Option<String>,
+    /// Why, kept on the event. Required for related.
+    #[arg(long)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DecisionUnlinkArgs {
+    /// The decision the link is from.
+    pub decision: String,
+    /// The link's id, as the decision's `decision_links.out` shows it.
+    pub link_id: String,
+    /// Why, kept on the event.
+    #[arg(long)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1674,6 +1735,10 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             LedgerCmd::Restore(a) => {
                 ledger_lifecycle(&ctx, "ledgers.restore", &a.ledger, None).await
             }
+        },
+        Command::Decision { cmd } => match cmd {
+            DecisionCmd::Link(a) => decision_link_cmd(&ctx, a).await,
+            DecisionCmd::Unlink(a) => decision_unlink_cmd(&ctx, a).await,
         },
         Command::Grounding { cmd } => match cmd {
             GroundingCmd::Patch(a) => grounding_patch_cmd(&ctx, a).await,
@@ -4799,6 +4864,49 @@ async fn ledger_lifecycle(
     args.insert("ledger".into(), json!(ledger));
     put(&mut args, "note", note.map(|n| json!(n)));
     let v = s.call(tool, Value::Object(args)).await?;
+    emit(ctx.json, &v, output::summary);
+    ok()
+}
+
+/// The arguments of `decisions.link`, as `carbon decision link` names them.
+fn decision_link_args(a: DecisionLinkArgs) -> Value {
+    let mut args = Map::new();
+    args.insert("decision".into(), json!(a.decision));
+    args.insert("kind".into(), json!(a.kind));
+    args.insert("target".into(), json!(a.target));
+    put(&mut args, "clause", a.clause.map(|n| json!(n)));
+    put(
+        &mut args,
+        "target_clause",
+        a.target_clause.map(|n| json!(n)),
+    );
+    if !a.clauses.is_empty() {
+        args.insert("clauses".into(), json!(a.clauses));
+    }
+    if let Some(workspace) = a.target_workspace {
+        let mut w = Map::new();
+        w.insert("workspace".into(), json!(workspace));
+        put(&mut w, "instance", a.target_instance.map(|i| json!(i)));
+        args.insert("target_workspace".into(), Value::Object(w));
+    }
+    put(&mut args, "note", a.note.map(|n| json!(n)));
+    Value::Object(args)
+}
+
+async fn decision_link_cmd(ctx: &Ctx, a: DecisionLinkArgs) -> Result<ExitCode> {
+    let s = ctx.session().await?;
+    let v = s.call("decisions.link", decision_link_args(a)).await?;
+    emit(ctx.json, &v, output::summary);
+    ok()
+}
+
+async fn decision_unlink_cmd(ctx: &Ctx, a: DecisionUnlinkArgs) -> Result<ExitCode> {
+    let s = ctx.session().await?;
+    let mut args = Map::new();
+    args.insert("decision".into(), json!(a.decision));
+    args.insert("link_id".into(), json!(a.link_id));
+    put(&mut args, "note", a.note.map(|n| json!(n)));
+    let v = s.call("decisions.unlink", Value::Object(args)).await?;
     emit(ctx.json, &v, output::summary);
     ok()
 }

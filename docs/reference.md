@@ -1070,6 +1070,54 @@ Options:
 - `--wait <SECONDS>` (default `900`): Seconds to wait for the decision before giving up (the proposal keeps waiting; resume with --proposal)
 - `--interval <SECONDS>` (default `5`): Seconds between reads of the proposal
 
+## `carbon decision`
+
+Carbon Forge decisions: link one to another, or remove the link (Carbon Forge ADR-0240 D1). Decisions are Carbon Forge's own object, not part of the Carbon MCP API; a server without them refuses the call
+
+```text
+carbon decision [OPTIONS] <COMMAND>
+```
+
+### `carbon decision link`
+
+Link a decision, or one of its clauses, to another decision or clause (decisions.link): supersedes, amends (name the target's clauses with --clauses), depends_on, builds_on, conflicts_with or related (with a --note). The target may be in another workspace or instance; one you cannot read is linked by reference and reads "no permission", valid or not. The target reads the inverse. Needs editor
+
+```text
+carbon decision link [OPTIONS] <DECISION> <KIND> <TARGET>
+```
+
+Arguments:
+
+- `<DECISION>` (required): The decision the link is from: its key (DEC-12), number or UUID
+- `<KIND>` (required): supersedes, amends, depends_on, builds_on, conflicts_with or related
+- `<TARGET>` (required): The decision linked: its key, number or UUID
+
+Options:
+
+- `--clause <CLAUSE>`: The link is from this clause of the decision
+- `--target-clause <TARGET_CLAUSE>`: One clause of the target (not for amends or supersedes)
+- `--clauses <CLAUSES>`: amends: the target's clauses it changes, comma-separated (2,3)
+- `--target-workspace <TARGET_WORKSPACE>`: The target's workspace (slug or UUID), when it is not this one
+- `--target-instance <TARGET_INSTANCE>`: The target workspace's instance (slug or UUID); needs --target-workspace
+- `--note <NOTE>`: Why, kept on the event. Required for related
+
+### `carbon decision unlink`
+
+Remove a decision's link to another decision, by the link's id as the decision shows it (decisions.unlink). Needs editor
+
+```text
+carbon decision unlink [OPTIONS] <DECISION> <LINK_ID>
+```
+
+Arguments:
+
+- `<DECISION>` (required): The decision the link is from
+- `<LINK_ID>` (required): The link's id, as the decision's `decision_links.out` shows it
+
+Options:
+
+- `--note <NOTE>`: Why, kept on the event
+
 ## `carbon call`
 
 Call any tool the server offers: `carbon call <tool> '<json arguments>'`

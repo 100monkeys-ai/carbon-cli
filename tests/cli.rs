@@ -3274,3 +3274,106 @@ async fn grant_request_refuses_a_profile_that_exists_before_proposing() {
     );
     assert!(mock.tool_calls().is_empty());
 }
+
+/// Carbon Forge ADR-0240 D1: `carbon decision link` and `unlink` are one
+/// call each, naming the target's workspace and instance when given.
+#[tokio::test]
+async fn decision_link_and_unlink_are_one_call_each() {
+    let mut tools: Vec<&str> = CARBON_TOOLS.to_vec();
+    tools.extend(["decisions.link", "decisions.unlink"]);
+    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
+    let runs: Vec<Vec<&str>> = vec![
+        vec![
+            "-w",
+            "ws-9",
+            "decision",
+            "link",
+            "DEC-4",
+            "supersedes",
+            "DEC-2",
+        ],
+        vec![
+            "-w",
+            "ws-9",
+            "decision",
+            "link",
+            "DEC-4",
+            "amends",
+            "DEC-7",
+            "--clauses",
+            "2,3",
+            "--target-workspace",
+            "adrs",
+            "--target-instance",
+            "main",
+        ],
+        vec![
+            "-w",
+            "ws-9",
+            "decision",
+            "link",
+            "DEC-4",
+            "depends_on",
+            "DEC-2",
+            "--clause",
+            "1",
+            "--target-clause",
+            "3",
+        ],
+        vec![
+            "-w", "ws-9", "decision", "link", "DEC-4", "related", "DEC-2", "--note", "seals",
+        ],
+        vec![
+            "-w", "ws-9", "decision", "unlink", "DEC-4", "0b0c", "--note", "wrong",
+        ],
+    ];
+    for args in &runs {
+        let r = carbon(&mock.url, args, &[]).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let got: Vec<(String, Value)> = mock
+        .tool_calls()
+        .into_iter()
+        .map(|(t, mut a)| {
+            a.as_object_mut().unwrap().remove("workspace");
+            (t, a)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "decisions.link".into(),
+                json!({"decision": "DEC-4", "kind": "supersedes", "target": "DEC-2"})
+            ),
+            (
+                "decisions.link".into(),
+                json!({"decision": "DEC-4", "kind": "amends", "target": "DEC-7", "clauses": [2, 3],
+                       "target_workspace": {"workspace": "adrs", "instance": "main"}})
+            ),
+            (
+                "decisions.link".into(),
+                json!({"decision": "DEC-4", "kind": "depends_on", "target": "DEC-2",
+                       "clause": 1, "target_clause": 3})
+            ),
+            (
+                "decisions.link".into(),
+                json!({"decision": "DEC-4", "kind": "related", "target": "DEC-2", "note": "seals"})
+            ),
+            (
+                "decisions.unlink".into(),
+                json!({"decision": "DEC-4", "link_id": "0b0c", "note": "wrong"})
+            ),
+        ]
+    );
+    // A kind the server does not know is refused before any call.
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w", "ws-9", "decision", "link", "DEC-4", "replaces", "DEC-2",
+        ],
+        &[],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+}

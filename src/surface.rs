@@ -208,6 +208,8 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     ("ledger unarchive", "tool:ledgers.unarchive", false),
     ("ledger delete", "tool:ledgers.soft_delete", false),
     ("ledger restore", "tool:ledgers.restore", false),
+    ("decision link", "tool:decisions.link", false),
+    ("decision unlink", "tool:decisions.unlink", false),
     (
         "grounding patch",
         "tool:workspaces.update_grounding | tool:cortex.update_grounding",
