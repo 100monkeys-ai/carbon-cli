@@ -123,28 +123,11 @@ so a `carbon` run there acts with that token as it is.
 
 #### Asking for a grant from the command line
 
-`carbon grant request` asks for the grant instead of you making it in
-Settings › Agent grants (Carbon Forge ADR-0230 D4). It proposes
-`seat_grant.create` for the seat with the credential of the `--via` profile
-(`default` when not given), whether or not that credential holds a seat. The
-proposal waits under Waiting for you for the person the credential belongs
-to, and counts against their five waiting proposals. Once they accept it,
-`carbon` makes the grant-backed profile named by `--profile` (the seat's
-label when not given), exchanging with the via profile's credential:
-
-```sh
-carbon -w council grant request --seat zaru-fleet --profile fleet
-```
-
-Nothing secret is printed: the proposal's key, the grant's id and the
-profile's name. `--tools`, `--read-only`, `--days` and `--reach` set the
-terms asked for, which the person may change before accepting. Without
-`--reach` the grant follows the seat's scope: every workspace of the
-instance you can reach for an instance-scoped seat, the seat's own workspace
-otherwise. A rejected or withdrawn proposal makes no profile. If the
-proposal is still waiting when `--wait` (900 seconds) runs out, it keeps
-waiting, and `--proposal PROP-n` resumes. Seat grants and proposals are
-Carbon Forge's own tools, not part of the Carbon MCP API.
+Seat grants and the proposals that ask for one are Carbon Forge's own tools,
+not part of the Carbon MCP API, so `carbon` has no command for them. Make the
+grant in Settings › Agent grants, or ask for it with Carbon Forge's extension,
+`carbon forge grant request` (see [Extensions](extensions.md)), then create the
+grant-backed profile with `carbon config profiles create <name> --grant <uuid>`.
 
 ### Spawning a child
 
@@ -214,7 +197,7 @@ preset both allow it. The Carbon MCP API names the role each tool needs
 
 | Commands | Tools | Role | Smallest preset |
 | --- | --- | --- | --- |
-| `ground`, `tree get`, `tree grep`, `materialize`, `blob get`, `lane list`, `lane get`, `lane diff`, `lane conflicts`, `lane review`, `cut list`, `cut notes`, `archive verify`, `archive deploy-status` | the reads | viewer | `scm_reader` |
+| `tree get`, `tree grep`, `materialize`, `blob get`, `lane list`, `lane get`, `lane diff`, `lane conflicts`, `lane review`, `cut list`, `cut notes`, `archive verify`, `archive deploy-status` | the reads | viewer | `scm_reader` |
 | `lane approve`, `cut approve` | `lanes.approve`, `snapshots.approve` | viewer | `scm_agent` or `scm_release` |
 | `lane create`, `patch`, `lane abandon`, `clearance request` | lane and tree writes | editor | `scm_agent` |
 | `lane land` | `lanes.land` | editor | `scm_agent` or `scm_release` |

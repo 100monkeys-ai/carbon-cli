@@ -213,14 +213,6 @@ Options:
 - `--to <VERSION>`: The release to install (`X.Y.Z`). Without it, the newest release that speaks the server's Carbon MCP API MAJOR
 - `--path <FILE>`: Replace this file instead of the running carbon
 
-## `carbon ground`
-
-Orientation for the workspace (cortex.ground)
-
-```text
-carbon ground [OPTIONS]
-```
-
 ## `carbon tools`
 
 List the tools the server offers (tools/list)
@@ -280,7 +272,7 @@ Options:
 
 ## `carbon tree`
 
-Read a code tree; fork it or sync a fork; archive it or move it to the trash
+Read a code tree; fork it or sync a fork
 
 ```text
 carbon tree [OPTIONS] <COMMAND>
@@ -358,66 +350,10 @@ Options:
 - `--depth <DEPTH>`: How many references deep --recurse follows (1 to 8)
 - `--path-prefix <PATH_PREFIX>`: Only entries under this prefix (the manifest digest is then not recomputed)
 - `--surface <SURFACE>`: Answer only if the tree's surface is this one (code, adr, public-docs, internal)
-- `--perspective <PERSPECTIVE>`: Only the files this perspective holds (perspectives.list), at their paths with its root stripped; not with --lane or --surface. The manifest digest is then not recomputed, and `carbon patch` from this copy needs --base <revision> or --expect for a whole-entry write
+- `--perspective <PERSPECTIVE>`: Only the files this perspective holds, at their paths with its root stripped; not with --lane or --surface. The manifest digest is then not recomputed, and `carbon patch` from this copy needs --base <revision> or --expect for a whole-entry write
 - `--through <THROUGH>`: With --lane: read the lane through this checkpoint (lanes.set_checkpoint), as though it ended there. The answer must name the checkpoint, or nothing is written
 - `--jobs <JOBS>` (default `8`): Parallel downloads
 - `--no-marker`: Write no .carbon/materialized.json; `carbon patch` from this copy then needs --base <revision> or --expect
-
-### `carbon tree archive`
-
-Archive a tree (trees.archive): read-only, out of the code index, files.list and perspectives, still read by path and captured by every cut. Never purged. Refused while an open lane changes it. A Carbon Forge tool, not part of the Carbon MCP API. Needs editor
-
-```text
-carbon tree archive [OPTIONS] [TREE]
-```
-
-Arguments:
-
-- `<TREE>`: The tree (path or UUID); defaults to --tree
-
-Options:
-
-- `--note <NOTE>`: Why, kept with the audit record
-
-### `carbon tree unarchive`
-
-Make an archived tree writable again (trees.unarchive). Needs editor
-
-```text
-carbon tree unarchive [OPTIONS] [TREE]
-```
-
-Arguments:
-
-- `<TREE>`: The tree (path or UUID); defaults to --tree
-
-Options:
-
-- `--note <NOTE>`: Why, kept with the audit record
-
-### `carbon tree delete`
-
-Move a tree to the trash (trees.soft_delete); `restore` brings it back until the workspace's retention window ends, and a tree a cut names is never purged. Refused while it is archived, while an open lane changes it, or while it has an archive remote. Needs editor
-
-```text
-carbon tree delete [OPTIONS] [TREE]
-```
-
-Arguments:
-
-- `<TREE>`: The tree (path or UUID); defaults to --tree
-
-### `carbon tree restore`
-
-Restore a tree from the trash, by the path or UUID it had (trees.restore). Needs editor
-
-```text
-carbon tree restore [OPTIONS] [TREE]
-```
-
-Arguments:
-
-- `<TREE>`: The tree (path or UUID); defaults to --tree
 
 ### `carbon tree fork`
 
@@ -481,7 +417,7 @@ Options:
 - `--depth <DEPTH>`: How many references deep --recurse follows (1 to 8)
 - `--path-prefix <PATH_PREFIX>`: Only entries under this prefix (the manifest digest is then not recomputed)
 - `--surface <SURFACE>`: Answer only if the tree's surface is this one (code, adr, public-docs, internal)
-- `--perspective <PERSPECTIVE>`: Only the files this perspective holds (perspectives.list), at their paths with its root stripped; not with --lane or --surface. The manifest digest is then not recomputed, and `carbon patch` from this copy needs --base <revision> or --expect for a whole-entry write
+- `--perspective <PERSPECTIVE>`: Only the files this perspective holds, at their paths with its root stripped; not with --lane or --surface. The manifest digest is then not recomputed, and `carbon patch` from this copy needs --base <revision> or --expect for a whole-entry write
 - `--through <THROUGH>`: With --lane: read the lane through this checkpoint (lanes.set_checkpoint), as though it ended there. The answer must name the checkpoint, or nothing is written
 - `--jobs <JOBS>` (default `8`): Parallel downloads
 - `--no-marker`: Write no .carbon/materialized.json; `carbon patch` from this copy then needs --base <revision> or --expect
@@ -512,7 +448,9 @@ Options:
 
 ## `carbon patch`
 
-Change a code tree on a lane: explicit operations with an intent
+Change a code tree on a lane: explicit operations with an intent.
+
+Edit a file in place with --replace PATH --old OLD --new NEW: the edit carries its own anchor. --upsert creates a file; replacing the whole text of a file the tree holds needs --replaces. A copy from `carbon materialize` is for reading, building and testing, never for uploading back (carbon-scm ADR-0017 D6).
 
 ```text
 carbon patch [OPTIONS] --lane <LANE> --intent <INTENT>
@@ -522,7 +460,8 @@ Options:
 
 - `--lane <LANE>` (required): The lane the patch is stored on
 - `--intent <INTENT>` (required): What the change is for: the changeset's message
-- `--upsert <PATH=@FILE>`: Write an entry from a file's bytes: <entry_path>=@<file> (repeatable)
+- `--upsert <PATH=@FILE>`: Create an entry from a file's bytes: <entry_path>=@<file> (repeatable). Replacing the whole text of a file the tree holds needs --replaces
+- `--replaces <REASON>` (one of `generated`, `vendored`, `rewrite`): Why each --upsert of a file the tree holds as text replaces its whole text: generated (a tool's output, such as a lockfile), vendored (a copy of a file kept elsewhere) or rewrite (most of its text changes). Without it such an --upsert is refused before any call; edit a file in place with --replace (carbon-scm ADR-0017 D6)
 - `--remove <PATH>`: Drop an entry (repeatable)
 - `--move <FROM=TO>`: Rename an entry: <from>=<to> (repeatable)
 - `--replace <PATH>`: Substitute text in an entry; pairs with the next --old and --new
@@ -997,220 +936,6 @@ Options:
 - `--signature <SIGNATURE>`: Ed25519 signature over the seal bytes (hex or base64)
 - `--public-key <PUBLIC_KEY>`: The signing key's 32-byte public key (hex or base64), obtained out of band
 - `--key-id <KEY_ID>`: The key id the seal names (first 16 hex of SHA-256 of the public key)
-
-## `carbon ledger`
-
-Carbon Forge ledgers: bulk import of JSON Lines, archive and the trash. Ledgers are Carbon Forge's own object, not part of the Carbon MCP API; a server without them refuses the call
-
-```text
-carbon ledger [OPTIONS] <COMMAND>
-```
-
-### `carbon ledger import`
-
-Import a JSON Lines file into a ledger, in file order (ledgers.import). Each line is one entry: kind, body_md, and optionally title, metadata, tags and refs, plus source_ref (required: the line's idempotency key, so a rerun skips what is already in), source_created_at and source_author. A `ledgers.export` JSON Lines file is in this format. The file is read and sent in batches; the first bad line stops the import and is named by its line number in the file. Needs ledger admin
-
-```text
-carbon ledger import [OPTIONS] <LEDGER> <FILE>
-```
-
-Arguments:
-
-- `<LEDGER>` (required): The ledger, by path or UUID
-- `<FILE>` (required): The JSON Lines file, or `-` for stdin
-
-Options:
-
-- `--dry-run`: Validate every line and report what would be imported; write nothing
-- `--batch <BATCH>` (default `1000`): Lines sent per call (1 to 50000). Each call is one request the server must finish within a deploy's drain, so the default keeps it to about two minutes on a loaded server
-
-### `carbon ledger archive`
-
-Archive a ledger (ledgers.archive): read-only, out of the ledger list, search and the graph, every entry still readable. Never purged. Needs editor
-
-```text
-carbon ledger archive [OPTIONS] <LEDGER>
-```
-
-Arguments:
-
-- `<LEDGER>` (required): The ledger, by path or UUID
-
-Options:
-
-- `--note <NOTE>`: Why, kept with the audit record
-
-### `carbon ledger unarchive`
-
-Make an archived ledger writable again (ledgers.unarchive). Needs editor
-
-```text
-carbon ledger unarchive [OPTIONS] <LEDGER>
-```
-
-Arguments:
-
-- `<LEDGER>` (required): The ledger, by path or UUID
-
-Options:
-
-- `--note <NOTE>`: Why, kept with the audit record
-
-### `carbon ledger delete`
-
-Move a ledger to the trash with its entries (ledgers.soft_delete); `restore` brings it back until the workspace's retention window ends. Refused while it is archived. Needs editor
-
-```text
-carbon ledger delete [OPTIONS] <LEDGER>
-```
-
-Arguments:
-
-- `<LEDGER>` (required): The ledger, by path or UUID
-
-### `carbon ledger restore`
-
-Restore a ledger from the trash, by the path or UUID it had (ledgers.restore). Needs editor
-
-```text
-carbon ledger restore [OPTIONS] <LEDGER>
-```
-
-Arguments:
-
-- `<LEDGER>` (required): The ledger, by path or UUID
-
-## `carbon grounding`
-
-Carbon Forge grounding documents: change part of one in place. Grounding is Carbon Forge's own object, not part of the Carbon MCP API; a server without it refuses the call
-
-```text
-carbon grounding [OPTIONS] <COMMAND>
-```
-
-### `carbon grounding patch`
-
-Change part of a grounding document by find and replace (workspaces.update_grounding, or cortex.update_grounding with --instance-document). The edits are applied in order to the stored text, so the document never passes through the caller. Each edit's old text must match exactly once unless it replaces all; if any edit is missing or ambiguous, nothing is written and the error names it. Give one edit with --old and --new, or several with --edits. The workspace is named by UUID. Needs workspace admin, or instance admin for the instance's document
-
-```text
-carbon grounding patch [OPTIONS]
-```
-
-Options:
-
-- `--instance-document`: Patch the instance's grounding document, not the workspace's
-- `--old <TEXT>`: The text to find in the stored document, byte for byte
-- `--new <TEXT>`: The text that replaces it; may be empty
-- `--replace-all`: Replace every occurrence of --old, not exactly one
-- `--edits <FILE>`: A JSON file holding a list of edits, each `{"old_string", "new_string", "replace_all"?}`, applied in order; `-` for stdin
-- `--expected-updated-at <TIME>`: The document's updatedAt as you read it (`carbon ground --json`): the write is refused if the document was written since
-- `--dry-run`: Answer the size and the replacement counts the write would leave; write nothing
-
-## `carbon import`
-
-Carbon Forge imports: a git repository into this workspace. Imports are Carbon Forge's own tools, not part of the Carbon MCP API; a server without them refuses the call
-
-```text
-carbon import [OPTIONS] <COMMAND>
-```
-
-### `carbon import git`
-
-Import a git repository from any public endpoint (imports.start_git): https://, ssh:// or user@host:path, or git://. Without --into, its files land as pages, media and library files; with --into, as one code tree at that path, onto the trunk. Waits for the import and prints its report; exit 1 when it failed. Needs editor. For a private repository, a wiki or a docs site, call imports.start_git with `carbon call`
-
-```text
-carbon import git [OPTIONS] <URL>
-```
-
-Arguments:
-
-- `<URL>` (required): The repository's url
-
-Options:
-
-- `--ref <REF>`: A branch or tag; the default branch when omitted
-- `--into <TREE PATH>`: Land the repository as one code tree at this path
-- `--history`: Replay the ref's first-parent history, one changeset per commit, each carrying its commit's message and the original commit id. Without it the tree is the tip alone
-- `--branch <BRANCH>`: A branch to bring in as a lane beside the history (repeatable)
-- `--cut-from-tag`: Take a cut named after the newest tag at the end, when it names the tip
-- `--no-wait`: Print the import's id and return without waiting for it
-
-## `carbon grant`
-
-Carbon Forge seat grants: ask for one from the command line, without opening Settings › Agent grants. Seat grants and proposals are Carbon Forge's own tools, not part of the Carbon MCP API; a server without them refuses the call
-
-```text
-carbon grant [OPTIONS] <COMMAND>
-```
-
-### `carbon grant request`
-
-Ask for a seat grant (Carbon Forge ADR-0230 D4; carbon-scm DEC-11): propose `seat_grant.create` for the seat with the credential of the --via profile, wait for its owner to accept it under Waiting for you, then make the grant-backed profile named by --profile (the seat's label when not given). The new profile holds no credential and nothing secret is printed: it exchanges the via profile's credential under the grant on use. A rejected or withdrawn proposal makes no profile; one still waiting when --wait runs out is resumed with --proposal
-
-```text
-carbon grant request [OPTIONS] --seat <LABEL>
-```
-
-Options:
-
-- `--seat <LABEL>` (required): The seat to be granted, by label, key or id
-- `--via <NAME>`: The signed-in profile that proposes, and whose credential the new profile exchanges with; `default` when not given
-- `--tools <PRESET>` (default `record_writer`): The tool preset the grant's tokens get; the person may change it before accepting
-- `--reach <UUID>`: The workspaces the grant reaches, by UUID; repeat for more. Without it the grant follows the seat's scope: every workspace of the instance for an instance-scoped seat, the seat's own otherwise
-- `--read-only`: Ask for a read-only grant
-- `--days <DAYS>`: Days until the grant expires (1 to 30; the server's default is 7)
-- `--source <TEXT>`: Where the request comes from, as the person who decides reads it
-- `--proposal <KEY>`: Wait on a proposal already made (its key, PROP-n) instead of making one
-- `--wait <SECONDS>` (default `900`): Seconds to wait for the decision before giving up (the proposal keeps waiting; resume with --proposal)
-- `--interval <SECONDS>` (default `5`): Seconds between reads of the proposal
-
-## `carbon decision`
-
-Carbon Forge decisions: link one to another, or remove the link (Carbon Forge ADR-0240 D1). Decisions are Carbon Forge's own object, not part of the Carbon MCP API; a server without them refuses the call
-
-```text
-carbon decision [OPTIONS] <COMMAND>
-```
-
-### `carbon decision link`
-
-Link a decision, or one of its clauses, to another decision or clause (decisions.link): supersedes, amends (name the target's clauses with --clauses), depends_on, builds_on, conflicts_with or related (with a --note). The target may be in another workspace or instance; one you cannot read is linked by reference and reads "no permission", valid or not. The target reads the inverse. Needs editor
-
-```text
-carbon decision link [OPTIONS] <DECISION> <KIND> <TARGET>
-```
-
-Arguments:
-
-- `<DECISION>` (required): The decision the link is from: its key (DEC-12), number or UUID
-- `<KIND>` (required): supersedes, amends, depends_on, builds_on, conflicts_with or related
-- `<TARGET>` (required): The decision linked: its key, number or UUID
-
-Options:
-
-- `--clause <CLAUSE>`: The link is from this clause of the decision
-- `--target-clause <TARGET_CLAUSE>`: One clause of the target (not for amends or supersedes)
-- `--clauses <CLAUSES>`: amends: the target's clauses it changes, comma-separated (2,3)
-- `--target-workspace <TARGET_WORKSPACE>`: The target's workspace (slug or UUID), when it is not this one
-- `--target-instance <TARGET_INSTANCE>`: The target workspace's instance (slug or UUID); needs --target-workspace
-- `--note <NOTE>`: Why, kept on the event. Required for related
-
-### `carbon decision unlink`
-
-Remove a decision's link to another decision, by the link's id as the decision shows it (decisions.unlink). Needs editor
-
-```text
-carbon decision unlink [OPTIONS] <DECISION> <LINK_ID>
-```
-
-Arguments:
-
-- `<DECISION>` (required): The decision the link is from
-- `<LINK_ID>` (required): The link's id, as the decision's `decision_links.out` shows it
-
-Options:
-
-- `--note <NOTE>`: Why, kept on the event
 
 ## `carbon seats`
 

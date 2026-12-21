@@ -14,12 +14,15 @@ directory:
 
 - **Reads go to the record**: `carbon tree get`, `carbon tree grep`, `carbon lane diff`, `carbon blob get`.
 - **Writes are explicit operations with an intent**, stored on a lane:
-  `carbon patch --lane <label> --intent "<why>" --upsert src/a.rs=@a.rs`.
-  A patch is never a diff computed from a directory; a file named after `@` is
-  content you chose to send, not a working copy being synced.
-- **Materialize writes a disposable build input**: every entry is checked
-  against its SHA-256 and the whole answer against its `manifest_sha256`
-  before anything is placed, and nothing it writes is ever read back.
+  `carbon patch --lane <label> --intent "<why>" --replace src/a.rs --old "<text>" --new "<text>"`
+  edits a file in place, and `--upsert src/b.rs=@b.rs` creates one. A patch
+  is never a diff computed from a directory, and a file is never edited by
+  uploading an edited copy: replacing the whole text of a file the tree holds
+  needs `--replaces generated|vendored|rewrite` (carbon-scm ADR-0017).
+- **Materialize writes a disposable build input**, for reading, building and
+  testing: every entry is checked against its SHA-256 and the whole answer
+  against its `manifest_sha256` before anything is placed, and nothing it
+  writes is ever read back or uploaded.
 
 `carbon` is the Apache-2.0 tier of Carbon SCM: client SDKs, the CLI and MCP
 adapters. It is a single static binary for Linux, macOS and Windows, built from
@@ -53,7 +56,6 @@ carbon lane land fix/typo --intent "fix: a typo"
 | `carbon config show\|path\|set\|unset` | | the chosen profile's server, workspace and instance |
 | `carbon config profiles list\|create\|activate\|delete` | | the profiles, one per agent |
 | `carbon version [--server]` | `initialize` | this client's version; with `--server`, the server's |
-| `carbon ground` | `cortex.ground` | orientation for the workspace |
 | `carbon tools` | `tools/list` | every tool the server offers |
 | `carbon tree get [TREE] [--lane\|--revision\|--cut\|--snapshot] [--prefix] [--all]` | `trees.get` | a tree's revision and entries |
 | `carbon tree grep <literal> \| --regex <re> [--glob] [-C n]` | `trees.grep` | search a tree's text |

@@ -8,7 +8,7 @@ render, and a render does not push. Each step below is one command:
 
 ```sh
 carbon lane create feat/x
-carbon patch -t repos/app --lane feat/x --intent "feat: ..." --upsert src/a.rs=@src/a.rs
+carbon patch -t repos/app --lane feat/x --intent "feat: ..." --replace src/a.rs --old "a" --new "b"
 carbon materialize -t repos/app --lane feat/x /tmp/app && (cd /tmp/app && make test)
 carbon lane land feat/x --intent "feat: ..."
 carbon cut release-42

@@ -109,7 +109,6 @@ fn scoped_schema(props: &[&str]) -> Value {
 async fn every_command_passes_the_workspace() {
     let mock = echo_server().await;
     let runs: Vec<Vec<&str>> = vec![
-        vec!["-w", "ws-9", "ground"],
         vec!["-w", "ws-9", "--tree", "repos/x", "tree", "get", "--json"],
         vec!["-w", "ws-9", "--tree", "repos/x", "tree", "grep", "fn main"],
         vec!["-w", "ws-9", "lane", "get", "cli/initial"],
@@ -151,7 +150,6 @@ async fn every_command_passes_the_workspace() {
     assert_eq!(
         names,
         vec![
-            "cortex.ground",
             "trees.get",
             "trees.grep",
             "lanes.get",
@@ -164,73 +162,9 @@ async fn every_command_passes_the_workspace() {
             "trees.get"
         ]
     );
-    assert_eq!(calls[4].1["status"], "all");
-    assert_eq!(calls[7].1["name"], "v1");
-    assert_eq!(calls[9].1["cut"], "v1");
-}
-
-/// Carbon Forge ADR-0220: a ledger and a code tree are archived,
-/// unarchived, moved to the trash and restored, each with one call. The
-/// tree defaults to --tree.
-#[tokio::test]
-async fn ledger_and_tree_lifecycle_are_one_call_each() {
-    let mut tools: Vec<&str> = CARBON_TOOLS.to_vec();
-    tools.extend(LIFECYCLE_TOOLS);
-    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
-    let runs: Vec<Vec<&str>> = vec![
-        vec![
-            "-w", "ws-9", "ledger", "archive", "ops/log", "--note", "done",
-        ],
-        vec!["-w", "ws-9", "ledger", "unarchive", "ops/log"],
-        vec!["-w", "ws-9", "ledger", "delete", "ops/log"],
-        vec!["-w", "ws-9", "ledger", "restore", "ops/log"],
-        vec![
-            "-w",
-            "ws-9",
-            "tree",
-            "archive",
-            "scratch/a",
-            "--note",
-            "old",
-        ],
-        vec!["-w", "ws-9", "--tree", "scratch/b", "tree", "unarchive"],
-        vec!["-w", "ws-9", "tree", "delete", "scratch/a"],
-        vec!["-w", "ws-9", "tree", "restore", "scratch/a", "--json"],
-    ];
-    for args in &runs {
-        let r = carbon(&mock.url, args, &[]).await;
-        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
-    }
-    let calls = mock.tool_calls();
-    let got: Vec<(String, Value)> = calls
-        .into_iter()
-        .map(|(t, mut a)| {
-            a.as_object_mut().unwrap().remove("workspace");
-            (t, a)
-        })
-        .collect();
-    assert_eq!(
-        got,
-        vec![
-            (
-                "ledgers.archive".into(),
-                json!({"ledger": "ops/log", "note": "done"})
-            ),
-            ("ledgers.unarchive".into(), json!({"ledger": "ops/log"})),
-            ("ledgers.soft_delete".into(), json!({"ledger": "ops/log"})),
-            ("ledgers.restore".into(), json!({"ledger": "ops/log"})),
-            (
-                "trees.archive".into(),
-                json!({"path_or_id": "scratch/a", "note": "old"})
-            ),
-            ("trees.unarchive".into(), json!({"path_or_id": "scratch/b"})),
-            (
-                "trees.soft_delete".into(),
-                json!({"path_or_id": "scratch/a"})
-            ),
-            ("trees.restore".into(), json!({"path_or_id": "scratch/a"})),
-        ]
-    );
+    assert_eq!(calls[3].1["status"], "all");
+    assert_eq!(calls[6].1["name"], "v1");
+    assert_eq!(calls[8].1["cut"], "v1");
 }
 
 /// A workspace the credential cannot act in is refused by the server in
@@ -335,245 +269,6 @@ async fn an_out_of_reach_workspace_names_the_profile_server_and_profiles_set_to_
         "{}",
         r.stderr
     );
-}
-
-const GROUNDING_TOOLS: &[&str] = &["workspaces.update_grounding", "cortex.update_grounding"];
-
-const WS: &str = "7b0f6c1e-3a52-4c8e-9d41-2f6a8e5b9c10";
-
-/// `carbon grounding patch` changes part of a grounding document with one
-/// call: find-and-replace edits, never the whole body, so the document does
-/// not pass through the caller.
-#[tokio::test]
-async fn grounding_patch_sends_edits_and_never_a_body() {
-    let mut tools: Vec<&str> = CARBON_TOOLS.to_vec();
-    tools.extend(GROUNDING_TOOLS);
-    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
-    let edits = std::env::temp_dir().join(format!("carbon-test-edits-{}.json", std::process::id()));
-    std::fs::write(
-        &edits,
-        r#"[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d","replace_all":true}]"#,
-    )
-    .unwrap();
-    let edits_path = edits.to_string_lossy().to_string();
-    let runs: Vec<Vec<&str>> = vec![
-        vec![
-            "-w",
-            WS,
-            "grounding",
-            "patch",
-            "--old",
-            "Proposed",
-            "--new",
-            "Implementation",
-        ],
-        vec![
-            "-w",
-            WS,
-            "grounding",
-            "patch",
-            "--old",
-            "x",
-            "--new",
-            "",
-            "--replace-all",
-            "--expected-updated-at",
-            "2026-12-17T05:00:00.000Z",
-            "--dry-run",
-        ],
-        vec!["-w", WS, "grounding", "patch", "--edits", &edits_path],
-        vec![
-            "-w",
-            WS,
-            "grounding",
-            "patch",
-            "--instance-document",
-            "--old",
-            "x",
-            "--new",
-            "y",
-        ],
-    ];
-    for args in &runs {
-        let r = carbon(&mock.url, args, &[]).await;
-        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
-    }
-    let _ = std::fs::remove_file(&edits);
-    let got: Vec<(String, Value)> = mock
-        .tool_calls()
-        .into_iter()
-        .map(|(t, mut a)| {
-            a.as_object_mut().unwrap().remove("workspace");
-            (t, a)
-        })
-        .collect();
-    assert_eq!(
-        got,
-        vec![
-            (
-                "workspaces.update_grounding".into(),
-                json!({
-                    "workspaceId": WS,
-                    "edits": [{"old_string": "Proposed", "new_string": "Implementation"}]
-                })
-            ),
-            (
-                "workspaces.update_grounding".into(),
-                json!({
-                    "workspaceId": WS,
-                    "edits": [{"old_string": "x", "new_string": "", "replace_all": true}],
-                    "expected_updated_at": "2026-12-17T05:00:00.000Z",
-                    "dry_run": true
-                })
-            ),
-            (
-                "workspaces.update_grounding".into(),
-                json!({
-                    "workspaceId": WS,
-                    "edits": [
-                        {"old_string": "a", "new_string": "b"},
-                        {"old_string": "c", "new_string": "d", "replace_all": true}
-                    ]
-                })
-            ),
-            (
-                "cortex.update_grounding".into(),
-                json!({"edits": [{"old_string": "x", "new_string": "y"}]})
-            ),
-        ]
-    );
-}
-
-/// What the command refuses before any call: no edit, both ways of giving
-/// one, half an edit, an edits file that is not a list, and a workspace
-/// named by slug (the tool takes the workspace's UUID).
-#[tokio::test]
-async fn grounding_patch_refuses_bad_input_before_any_call() {
-    let mut tools: Vec<&str> = CARBON_TOOLS.to_vec();
-    tools.extend(GROUNDING_TOOLS);
-    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
-    let edits =
-        std::env::temp_dir().join(format!("carbon-test-bad-edits-{}.json", std::process::id()));
-    std::fs::write(&edits, r#"{"old_string":"a","new_string":"b"}"#).unwrap();
-    let edits_path = edits.to_string_lossy().to_string();
-    let cases: Vec<(Vec<&str>, &str)> = vec![
-        (
-            vec!["-w", WS, "grounding", "patch"],
-            "pass one edit with --old and --new, or a file of edits with --edits",
-        ),
-        (
-            vec!["-w", WS, "grounding", "patch", "--old", "a"],
-            "pass one edit with --old and --new, or a file of edits with --edits",
-        ),
-        (
-            vec![
-                "-w",
-                WS,
-                "grounding",
-                "patch",
-                "--old",
-                "a",
-                "--new",
-                "b",
-                "--edits",
-                &edits_path,
-            ],
-            "pass one edit with --old and --new, or a file of edits with --edits",
-        ),
-        (
-            vec!["-w", WS, "grounding", "patch", "--edits", &edits_path],
-            "--edits holds a JSON list of edits",
-        ),
-        (
-            vec![
-                "-w",
-                "my-workspace",
-                "grounding",
-                "patch",
-                "--old",
-                "a",
-                "--new",
-                "b",
-            ],
-            "needs the workspace's UUID",
-        ),
-    ];
-    for (args, want) in &cases {
-        let r = carbon(&mock.url, args, &[]).await;
-        assert_ne!(r.code, 0, "{args:?}");
-        assert!(r.stderr.contains(want), "{args:?}: {}", r.stderr);
-    }
-    let _ = std::fs::remove_file(&edits);
-    assert!(mock.tool_calls().is_empty());
-}
-
-/// A token whose tool set leaves the grounding write out is told so
-/// plainly, by the tool's name, and no call is sent.
-#[tokio::test]
-async fn grounding_patch_says_when_the_token_lacks_the_tool() {
-    let mock = Mock::builder()
-        .tools(CARBON_TOOLS)
-        .start(|_, _| echo())
-        .await;
-    let r = carbon(
-        &mock.url,
-        &["-w", WS, "grounding", "patch", "--old", "a", "--new", "b"],
-        &[],
-    )
-    .await;
-    assert_ne!(r.code, 0);
-    assert!(
-        r.stderr
-            .contains("the server does not offer the tool `workspaces.update_grounding`"),
-        "{}",
-        r.stderr
-    );
-    assert!(mock.tool_calls().is_empty());
-}
-
-/// The server's refusal reaches the caller word for word: an edit that
-/// matches nothing names itself.
-#[tokio::test]
-async fn grounding_patch_reports_the_servers_refusal() {
-    let mut tools: Vec<&str> = CARBON_TOOLS.to_vec();
-    tools.extend(GROUNDING_TOOLS);
-    let mock = Mock::builder()
-        .tools(&tools)
-        .start(|_, _| handler(|_, _| Reply::Error("Edit 1: old_string was not found.".into())))
-        .await;
-    let r = carbon(
-        &mock.url,
-        &["-w", WS, "grounding", "patch", "--old", "a", "--new", "b"],
-        &[],
-    )
-    .await;
-    assert_ne!(r.code, 0);
-    assert!(
-        r.stderr.contains("Edit 1: old_string was not found."),
-        "{}",
-        r.stderr
-    );
-}
-
-const LIFECYCLE_TOOLS: &[&str] = &[
-    "ledgers.archive",
-    "ledgers.unarchive",
-    "ledgers.soft_delete",
-    "ledgers.restore",
-    "trees.archive",
-    "trees.unarchive",
-    "trees.soft_delete",
-    "trees.restore",
-];
-
-#[tokio::test]
-async fn a_tree_lifecycle_command_needs_a_tree() {
-    let mut tools: Vec<&str> = CARBON_TOOLS.to_vec();
-    tools.extend(LIFECYCLE_TOOLS);
-    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
-    let r = carbon(&mock.url, &["-w", "ws-9", "tree", "archive"], &[]).await;
-    assert_ne!(r.code, 0);
-    assert!(mock.tool_calls().is_empty());
 }
 
 #[tokio::test]
@@ -907,7 +602,18 @@ async fn patch_sends_expected_hashes_from_the_materialize_marker() {
     let up_new = format!("src/new.rs=@{}", file.display());
     let run = |extra: Vec<String>| {
         let mut args: Vec<String> = [
-            "-w", "ws", "-t", "repos/x", "patch", "--lane", "l", "--intent", "i", "--upsert",
+            "-w",
+            "ws",
+            "-t",
+            "repos/x",
+            "patch",
+            "--lane",
+            "l",
+            "--intent",
+            "i",
+            "--replaces",
+            "rewrite",
+            "--upsert",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -1201,7 +907,7 @@ async fn patch_refuses_a_whole_entry_write_with_no_seen_base() {
         let r = carbon(&mock.url, &argv, &[]).await;
         assert_ne!(r.code, 0, "{argv:?} was sent");
         assert!(
-            r.stderr.contains("a patch names what each entry it replaces, removes or moves held when you read it. Edit a copy from `carbon materialize` (without --no-marker), or pass --base <revision> with the trunk revision you read, or --expect PATH=SHA256|absent"),
+            r.stderr.contains("a patch names what each entry it replaces, removes or moves held when you read it. Send it from a copy `carbon materialize` wrote (without --no-marker), or pass --base <revision> with the trunk revision you read, or --expect PATH=SHA256|absent"),
             "{}",
             r.stderr
         );
@@ -1343,6 +1049,8 @@ async fn patch_names_the_base_revision_it_was_given() {
             "l",
             "--intent",
             "i",
+            "--replaces",
+            "rewrite",
             "--upsert",
             &up,
             "--upsert",
@@ -1394,6 +1102,157 @@ fn carbon_scm_cli_marker(sha: &str) -> String {
         "entries": {"src/a.rs": sha}
     })
     .to_string()
+}
+
+/// carbon-scm ADR-0017 D6 (ITEM-27): an upsert of an entry the marker holds
+/// as text replaces that file's whole text. Without `--replaces` it is
+/// refused before any call, naming the operation, the entry and the way to
+/// edit in place. A new entry is no replacement. `--replaces` with nothing
+/// it replaces is refused, and so is a reason D2 does not name.
+#[tokio::test]
+async fn patch_refuses_replacing_a_text_file_without_saying_why() {
+    let held = "aa".repeat(32);
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .schema(
+            "trees.apply_patch",
+            json!({"type": "object", "properties": {
+                "expected_entries": {"type": "object"},
+                "operations": {"type": "array", "items": {"type": "object", "properties": {
+                    "op": {"type": "string"},
+                    "replaces": {"type": "string", "enum": ["generated", "vendored", "rewrite"]}
+                }}}
+            }}),
+        )
+        .start(move |_, _| {
+            handler(move |name, args| {
+                Reply::Json(json!({"tool": name, "arguments": args,
+                    "results": [{"index": 0, "op": "upsert", "sha256": "cc".repeat(32)}]}))
+            })
+        })
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".carbon")).unwrap();
+    std::fs::write(
+        tmp.path().join(".carbon/materialized.json"),
+        carbon_scm_cli_marker(&held),
+    )
+    .unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    let file = tmp.path().join("src/a.rs");
+    std::fs::write(&file, "fn a() {}\n").unwrap();
+    let held_up = format!("src/a.rs=@{}", file.display());
+    let new_up = format!("src/new.rs=@{}", file.display());
+    let other_up = format!("src/other.rs=@{}", file.display());
+    let run = |extra: &[&str]| -> Vec<String> {
+        [
+            "-w", "ws", "-t", "repos/x", "patch", "--lane", "l", "--intent", "i",
+        ]
+        .iter()
+        .chain(extra.iter())
+        .map(|s| s.to_string())
+        .collect()
+    };
+
+    let args = run(&["--upsert", &held_up]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = carbon(&mock.url, &argv, &[]).await;
+    assert_ne!(r.code, 0, "a replacement with no reason was sent");
+    assert!(
+        r.stderr.contains("operations[0] (upsert) replaces the whole text of src/a.rs; change it with op patch (old_string, new_string), or say why it is replaced whole with --replaces (generated, vendored or rewrite)."),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr
+            .contains("carbon patch --replace PATH --old OLD --new NEW edits a file in place."),
+        "{}",
+        r.stderr
+    );
+    assert!(mock.tool_calls().is_empty(), "nothing is sent");
+
+    // A new entry is created, not replaced, and needs no reason.
+    let args = run(&["--upsert", &new_up]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = carbon(&mock.url, &argv, &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        mock.tool_calls()[0].1["operations"][0]
+            .get("replaces")
+            .is_none()
+    );
+
+    // With a reason, it goes on the operation the server declares it for.
+    let args = run(&["--upsert", &held_up, "--replaces", "generated"]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = carbon(&mock.url, &argv, &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        mock.tool_calls()[1].1["operations"][0]["replaces"],
+        "generated"
+    );
+
+    // --replaces with nothing it replaces is refused before any call.
+    let args = run(&["--upsert", &other_up, "--replaces", "rewrite"]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = carbon(&mock.url, &argv, &[]).await;
+    assert_ne!(r.code, 0);
+    assert!(
+        r.stderr.contains("--replaces applies only to an --upsert that replaces an existing text file; src/other.rs is created"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(mock.tool_calls().len(), 2, "nothing more is sent");
+
+    // A reason D2 does not name is a usage error.
+    let args = run(&["--upsert", &held_up, "--replaces", "because"]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = carbon(&mock.url, &argv, &[]).await;
+    assert_eq!(r.code, 2, "{}", r.stderr);
+}
+
+/// ADR-0017 D6 and D7: a server that does not declare `replaces` (Carbon MCP
+/// API 4.0.0) is never sent it, but the CLI still asks for the reason.
+#[tokio::test]
+async fn patch_sends_no_replaces_to_a_server_that_does_not_declare_it() {
+    let held = "aa".repeat(32);
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .schema(
+            "trees.apply_patch",
+            json!({"type": "object", "properties": {"expected_entries": {"type": "object"}}}),
+        )
+        .start(move |_, _| {
+            handler(move |name, args| {
+                Reply::Json(json!({"tool": name, "arguments": args,
+                    "results": [{"index": 0, "op": "upsert", "sha256": "cc".repeat(32)}]}))
+            })
+        })
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".carbon")).unwrap();
+    std::fs::write(
+        tmp.path().join(".carbon/materialized.json"),
+        carbon_scm_cli_marker(&held),
+    )
+    .unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    let file = tmp.path().join("src/a.rs");
+    std::fs::write(&file, "fn a() {}\n").unwrap();
+    let up = format!("src/a.rs=@{}", file.display());
+    let base = [
+        "-w", "ws", "-t", "repos/x", "patch", "--lane", "l", "--intent", "i", "--upsert", &up,
+    ];
+    let r = carbon(&mock.url, &base, &[]).await;
+    assert_ne!(r.code, 0);
+    assert!(mock.tool_calls().is_empty());
+    let mut argv = base.to_vec();
+    argv.extend(["--replaces", "vendored"]);
+    let r = carbon(&mock.url, &argv, &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let (_, sent) = &mock.tool_calls()[0];
+    assert!(sent["operations"][0].get("replaces").is_none(), "{sent}");
+    assert_eq!(sent["expected_entries"]["src/a.rs"], held);
 }
 
 #[tokio::test]
@@ -1645,7 +1504,7 @@ async fn seal_verify_checks_a_commit_against_a_directory() {
 
 #[tokio::test]
 async fn a_token_is_never_accepted_as_an_argument() {
-    let r = carbon("unused", &["--token", "abc", "ground"], &[]).await;
+    let r = carbon("unused", &["--token", "abc", "tools"], &[]).await;
     assert_eq!(r.code, 2);
 }
 
@@ -3864,66 +3723,6 @@ async fn cut_names_itself_and_its_scope() {
     assert_eq!(calls[0].1["scope"], "workspace");
 }
 
-/// `carbon import git` starts the import, follows it through imports.get
-/// until it ends, and prints its report; a failed import exits 1.
-#[tokio::test]
-async fn import_git_starts_follows_and_reports() {
-    for (end, code) in [("completed", 0), ("failed", 1)] {
-        let mut tools = CARBON_TOOLS.to_vec();
-        tools.extend(["imports.start_git", "imports.get"]);
-        let mock = Mock::builder()
-            .tools(&tools)
-            .start(move |_, _| {
-                handler(move |name, args| match name {
-                    "imports.start_git" => Reply::Json(json!({
-                        "import_id": "i-1", "status": "pending", "root": args["root"],
-                        "totals": {"created": 0, "skipped": 0, "failed": 0}, "report": {},
-                    })),
-                    "imports.get" => Reply::Json(json!({
-                        "import_id": args["import_id"], "status": end, "root": "scratch/r",
-                        "totals": {"created": 3, "skipped": 0, "failed": 0},
-                        "report": {"history": {"carried": true, "commits": 2, "replayed": 2,
-                            "unchanged": 0, "overCap": 0, "firstCommit": "aaa", "lastCommit": "bbb"}},
-                        "error": null,
-                    })),
-                    other => Reply::Error(format!("unexpected {other}")),
-                })
-            })
-            .await;
-        let r = carbon(
-            &mock.url,
-            &[
-                "-w",
-                "ws",
-                "import",
-                "git",
-                "https://gitlab.com/o/r.git",
-                "--into",
-                "scratch/r",
-                "--history",
-            ],
-            &[],
-        )
-        .await;
-        assert_eq!(r.code, code, "{}\n{}", r.stdout, r.stderr);
-        assert!(
-            r.stdout.contains(&format!(
-                "import i-1: {end}, 3 created, 0 skipped, 0 failed"
-            )),
-            "{}",
-            r.stdout
-        );
-        assert!(r.stdout.contains("history: 2 of 2 commits"), "{}", r.stdout);
-        let calls = mock.tool_calls();
-        assert_eq!(calls[0].0, "imports.start_git");
-        assert_eq!(calls[0].1["landing"], "tree");
-        assert_eq!(calls[0].1["history"], true);
-        assert_eq!(calls[0].1["workspace"], "ws");
-        assert_eq!(calls[1].0, "imports.get");
-        assert_eq!(calls[1].1["import_id"], "i-1");
-    }
-}
-
 /// Carbon MCP API 1.9.0, the Carbon SCM specification's 3.13: `carbon tree
 /// fork` is one trees.fork call. The upstream's workspace defaults to the
 /// workspace the call acts in.
@@ -4213,300 +4012,6 @@ async fn lane_land_override_waives_rows_with_a_reason() {
     assert_eq!(mock.tool_calls().len(), before);
 }
 
-// ------------------------------------------------ grant requests (Carbon Forge ADR-0230 D4)
-
-/// A server that offers the proposal tools: `proposals.create` answers
-/// PROP-7, and `proposals.get` answers `status`, with the grant made once
-/// accepted.
-async fn proposal_server(status: &'static str) -> Mock {
-    let mut tools = CARBON_TOOLS.to_vec();
-    tools.extend(["proposals.create", "proposals.get"]);
-    Mock::builder()
-        .tools(&tools)
-        .start(move |_, _| {
-            handler(move |name, args| match name {
-                "proposals.create" => Reply::Json(json!({
-                    "proposal": {"key": "PROP-7", "kind": "seat_grant.create", "status": "waiting"},
-                    "replayed": false
-                })),
-                "proposals.get" => Reply::Json(json!({"proposal": {
-                    "key": args["proposal"],
-                    "kind": "seat_grant.create",
-                    "status": status,
-                    "result": if status == "accepted" { json!({"grant": GRANT, "seat": "zaru-fleet"}) } else { Value::Null }
-                }})),
-                _ => Reply::Json(json!({"tool": name, "arguments": args})),
-            })
-        })
-        .await
-}
-
-#[tokio::test]
-async fn grant_request_proposes_waits_and_makes_the_grant_backed_profile() {
-    let mock = proposal_server("accepted").await;
-    let (tmp, cfg) = config_with("");
-    let r = carbon(
-        &mock.url,
-        &[
-            "-w",
-            "council",
-            "--json",
-            "grant",
-            "request",
-            "--seat",
-            "zaru-fleet",
-            "--profile",
-            "fleet",
-            "--source",
-            "Jeshua, 2026-12-19",
-        ],
-        &[("CARBON_CONFIG", cfg.as_str())],
-    )
-    .await;
-    assert_eq!(r.code, 0, "{}", r.stderr);
-    let calls = mock.tool_calls();
-    assert_eq!(calls[0].0, "proposals.create");
-    assert_eq!(
-        calls[0].1,
-        json!({
-            "workspace": "council",
-            "kind": "seat_grant.create",
-            "target": "zaru-fleet",
-            "act": {"tools": {"preset": "record_writer"}, "role_cap": "inherit"},
-            "source": "Jeshua, 2026-12-19"
-        })
-    );
-    assert_eq!(calls[1].0, "proposals.get");
-    assert_eq!(
-        calls[1].1,
-        json!({"workspace": "council", "proposal": "PROP-7"})
-    );
-    let out: Value = serde_json::from_str(&r.stdout).unwrap();
-    assert_eq!(
-        out,
-        json!({"proposal": "PROP-7", "grant": GRANT, "created": "fleet", "via": "default"})
-    );
-    let text = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
-    assert!(text.contains("[profiles.fleet]"), "{text}");
-    assert!(text.contains(&format!("grant = \"{GRANT}\"")), "{text}");
-    assert!(text.contains("workspace = \"council\""), "{text}");
-    // No secret is printed or written: the profile holds the grant's id only.
-    for out in [&r.stdout, &r.stderr, &text] {
-        assert!(!out.contains(TOKEN), "{out}");
-    }
-}
-
-#[tokio::test]
-async fn grant_request_names_the_profile_after_the_seat_and_resumes_a_proposal() {
-    let mock = proposal_server("accepted").await;
-    let (tmp, cfg) = config_with("");
-    let r = carbon(
-        &mock.url,
-        &[
-            "-w",
-            "council",
-            "grant",
-            "request",
-            "--seat",
-            "zaru-fleet",
-            "--proposal",
-            "PROP-3",
-        ],
-        &[("CARBON_CONFIG", cfg.as_str())],
-    )
-    .await;
-    assert_eq!(r.code, 0, "{}", r.stderr);
-    let calls = mock.tool_calls();
-    assert_eq!(calls.len(), 1, "{calls:?}");
-    assert_eq!(calls[0].0, "proposals.get");
-    assert_eq!(calls[0].1["proposal"], "PROP-3");
-    let text = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
-    assert!(text.contains("[profiles.zaru-fleet]"), "{text}");
-    assert!(r.stdout.contains("PROP-3 was accepted"), "{}", r.stdout);
-}
-
-#[tokio::test]
-async fn grant_request_makes_no_profile_when_rejected_or_still_waiting() {
-    let rejected = proposal_server("rejected").await;
-    let (tmp, cfg) = config_with("");
-    let r = carbon(
-        &rejected.url,
-        &["-w", "council", "grant", "request", "--seat", "zaru-fleet"],
-        &[("CARBON_CONFIG", cfg.as_str())],
-    )
-    .await;
-    assert_ne!(r.code, 0);
-    assert!(
-        r.stderr
-            .contains("PROP-7 was rejected, so no profile was made"),
-        "{}",
-        r.stderr
-    );
-    assert!(
-        !tmp.path().join("config.toml").exists()
-            || !std::fs::read_to_string(tmp.path().join("config.toml"))
-                .unwrap()
-                .contains("zaru-fleet")
-    );
-
-    let waiting = proposal_server("waiting").await;
-    let (_tmp2, cfg2) = config_with("");
-    let r = carbon(
-        &waiting.url,
-        &[
-            "-w",
-            "council",
-            "grant",
-            "request",
-            "--seat",
-            "zaru-fleet",
-            "--wait",
-            "0",
-        ],
-        &[("CARBON_CONFIG", cfg2.as_str())],
-    )
-    .await;
-    assert_ne!(r.code, 0);
-    assert!(
-        r.stderr.contains(
-            "PROP-7 still waits for its decision; run `carbon grant request --seat zaru-fleet --profile zaru-fleet --proposal PROP-7` to keep waiting."
-        ),
-        "{}",
-        r.stderr
-    );
-}
-
-#[tokio::test]
-async fn grant_request_refuses_a_profile_that_exists_before_proposing() {
-    let mock = proposal_server("accepted").await;
-    let (_tmp, cfg) = config_with("[profiles.fleet]\n");
-    let r = carbon(
-        &mock.url,
-        &[
-            "-w",
-            "council",
-            "grant",
-            "request",
-            "--seat",
-            "zaru-fleet",
-            "--profile",
-            "fleet",
-        ],
-        &[("CARBON_CONFIG", cfg.as_str())],
-    )
-    .await;
-    assert_ne!(r.code, 0);
-    assert!(
-        r.stderr.contains("the profile `fleet` already exists"),
-        "{}",
-        r.stderr
-    );
-    assert!(mock.tool_calls().is_empty());
-}
-
-/// Carbon Forge ADR-0240 D1: `carbon decision link` and `unlink` are one
-/// call each, naming the target's workspace and instance when given.
-#[tokio::test]
-async fn decision_link_and_unlink_are_one_call_each() {
-    let mut tools: Vec<&str> = CARBON_TOOLS.to_vec();
-    tools.extend(["decisions.link", "decisions.unlink"]);
-    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
-    let runs: Vec<Vec<&str>> = vec![
-        vec![
-            "-w",
-            "ws-9",
-            "decision",
-            "link",
-            "DEC-4",
-            "supersedes",
-            "DEC-2",
-        ],
-        vec![
-            "-w",
-            "ws-9",
-            "decision",
-            "link",
-            "DEC-4",
-            "amends",
-            "DEC-7",
-            "--clauses",
-            "2,3",
-            "--target-workspace",
-            "adrs",
-            "--target-instance",
-            "main",
-        ],
-        vec![
-            "-w",
-            "ws-9",
-            "decision",
-            "link",
-            "DEC-4",
-            "depends_on",
-            "DEC-2",
-            "--clause",
-            "1",
-            "--target-clause",
-            "3",
-        ],
-        vec![
-            "-w", "ws-9", "decision", "link", "DEC-4", "related", "DEC-2", "--note", "seals",
-        ],
-        vec![
-            "-w", "ws-9", "decision", "unlink", "DEC-4", "0b0c", "--note", "wrong",
-        ],
-    ];
-    for args in &runs {
-        let r = carbon(&mock.url, args, &[]).await;
-        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
-    }
-    let got: Vec<(String, Value)> = mock
-        .tool_calls()
-        .into_iter()
-        .map(|(t, mut a)| {
-            a.as_object_mut().unwrap().remove("workspace");
-            (t, a)
-        })
-        .collect();
-    assert_eq!(
-        got,
-        vec![
-            (
-                "decisions.link".into(),
-                json!({"decision": "DEC-4", "kind": "supersedes", "target": "DEC-2"})
-            ),
-            (
-                "decisions.link".into(),
-                json!({"decision": "DEC-4", "kind": "amends", "target": "DEC-7", "clauses": [2, 3],
-                       "target_workspace": {"workspace": "adrs", "instance": "main"}})
-            ),
-            (
-                "decisions.link".into(),
-                json!({"decision": "DEC-4", "kind": "depends_on", "target": "DEC-2",
-                       "clause": 1, "target_clause": 3})
-            ),
-            (
-                "decisions.link".into(),
-                json!({"decision": "DEC-4", "kind": "related", "target": "DEC-2", "note": "seals"})
-            ),
-            (
-                "decisions.unlink".into(),
-                json!({"decision": "DEC-4", "link_id": "0b0c", "note": "wrong"})
-            ),
-        ]
-    );
-    // A kind the server does not know is refused before any call.
-    let r = carbon(
-        &mock.url,
-        &[
-            "-w", "ws-9", "decision", "link", "DEC-4", "replaces", "DEC-2",
-        ],
-        &[],
-    )
-    .await;
-    assert_ne!(r.code, 0);
-}
-
 /// Run the binary with the OS keychain reached through `bus`, no token in
 /// the environment, and a config directory of its own; killed after 30 s so
 /// a hang fails the test rather than holding it.
@@ -4597,7 +4102,7 @@ async fn a_keychain_that_never_answers_exits_within_its_bound_naming_the_way_out
             &server,
             &bus,
             &d,
-            &["-w", "ws-9", "ground"],
+            &["-w", "ws-9", "lane", "list"],
             &[("CARBON_KEYCHAIN_TIMEOUT", "1")],
             "",
         )

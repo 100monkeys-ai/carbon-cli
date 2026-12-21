@@ -165,30 +165,41 @@ carbon patch -t repos/app --lane feat/proto --intent "vendor aegis-proto at v2" 
   --submodule vendor/aegis-proto=tree:aegis-architecture/repos/aegis-proto@v2
 ```
 
-### Uploading a stale copy is refused
+### Edit in place; a whole-file write names its base and says why
 
-`--replace` is anchored and safe whenever you send it. A whole-file `--upsert`,
-`--remove` or `--move` is not anchored: uploaded from a copy read before
-another lane landed, it would replace that lane's change. So every whole-file
-operation names the base it was computed from: the SHA-256 the entry had when
-you read it (`expected_entries`, carbon-scm ADR-0006 and Carbon Forge
-ADR-0235). `carbon patch` takes it from the marker `carbon materialize`
-writes, from `--base <revision>`, or from `--expect`. If the lane now holds
-something else, the server refuses the patch, names the path and answers the
-hash it holds now; `carbon lane review` shows what changed. Materialize again
-and redo the change from what it holds now:
+`--replace` is how a file is edited: the edit carries its own anchor, composes
+with every other lane, and is safe whenever you send it. A copy from `carbon
+materialize` is for reading, building and testing; never edit it and upload
+it back. A whole-file `--upsert`, `--remove` or `--move` is not anchored:
+uploaded from a copy read before another lane landed, it would replace that
+lane's change. So every whole-file operation names the base it was computed
+from: the SHA-256 the entry had when you read it (`expected_entries`,
+carbon-scm ADR-0006 and Carbon Forge ADR-0235). `carbon patch` takes it from
+the marker `carbon materialize` writes, from `--base <revision>`, or from
+`--expect`. If the lane now holds something else, the server refuses the
+patch, names the path and answers the hash it holds now; `carbon lane review`
+shows what changed.
+
+An `--upsert` of a file the base names as held replaces that file's whole
+text (carbon-scm ADR-0017 D6). It is refused before anything is sent unless
+`--replaces` says why: `generated` (a tool's output, such as a lockfile),
+`vendored` (a copy of a file kept elsewhere) or `rewrite` (most of its text
+changes). A server that takes the reason gets it on each such operation; a
+server that does not (Carbon MCP API 4.0.0) is not sent it. A new entry, a
+binary file, a symlink and a submodule link are not replacements:
 
 ```sh
-carbon materialize -t repos/app --lane feat/x ./app      # writes ./app/.carbon/materialized.json
-$EDITOR ./app/src/auth.ts
+carbon materialize -t repos/app --lane feat/x ./app      # read, build, test; writes ./app/.carbon/materialized.json
 carbon patch -t repos/app --lane feat/x --intent "auth: longer sessions" \
-  --upsert src/auth.ts=@./app/src/auth.ts                 # refused if src/auth.ts moved since
+  --replace src/auth.ts --old "ttl: 3600" --new "ttl: 86400"
+carbon patch -t repos/app --lane feat/x --intent "deps: regenerate the lockfile" \
+  --upsert package-lock.json=@./app/package-lock.json --replaces generated   # refused if it moved since
 carbon patch ... --base 7624                              # a copy with no marker, read at trunk revision 7624
-carbon patch ... --expect src/auth.ts=<sha256>|absent     # name the hash yourself
+carbon patch ... --expect package-lock.json=<sha256>|absent  # name the hash yourself
 ```
 
-After a patch is accepted, the marker records what was written, so editing and
-uploading again from the same copy keeps working. The marker keeps each
+After a patch is accepted, the marker records what was written, so a later
+whole-file write from the same copy names the right base. The marker keeps each
 submodule link's commit and reference apart from the files' hashes; the
 server's view holds no hash for a link, so a link is named as null, like an
 absence, and `--expect <path>=absent` names either. A whole-file operation that
@@ -227,32 +238,3 @@ holds nothing under `.carbon/`, the marker also writes a `.carbon/.gitignore`
 of `*` there, which keeps the folder out of git. `--json`
 prints a receipt (the record's entries, without URLs) you may keep anywhere you
 like.
-
-## Grounding documents
-
-A Carbon Forge workspace and its instance each hold a grounding document, the
-text an agent reads first (`carbon ground`). `carbon grounding patch` changes
-part of one in place, so a one-line change does not send the whole document:
-
-```sh
-carbon -w <workspace uuid> grounding patch --old "Status: Proposed" --new "Status: Implementation"
-```
-
-- **One edit or several.** `--old` and `--new` give one edit. `--edits <file>`
-  gives a JSON list of `{"old_string", "new_string", "replace_all"?}`, applied
-  in order (`-` reads stdin).
-- **Each edit must match exactly once**, unless `--replace-all` (or
-  `replace_all` in the file) is set. If any edit is missing or matches more
-  than once, nothing is written and the error names the edit.
-- **Guard against a concurrent write** with `--expected-updated-at <time>`, the
-  document's `updatedAt` as `carbon ground --json` showed it. The write is
-  refused if the document was written since.
-- **`--dry-run`** answers the size and the replacement counts the write would
-  leave, and writes nothing.
-- **`--instance-document`** patches the instance's document.
-
-The workspace is named by its UUID. Patching needs workspace admin (instance
-admin for the instance's document), and the token's tool set must hold
-`workspaces.update_grounding` (or `cortex.update_grounding`). A token without
-it is told the server does not offer the tool: widen the token's tools in
-Carbon Forge, under Settings, API tokens.

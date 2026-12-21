@@ -47,3 +47,14 @@ token.
 A vendor's tools need no extension to be reached: `carbon call <tool> '<json>'`
 calls any tool a server offers. They are not part of the Carbon MCP API, which
 is the SCM tools of the specification ([The API catalog](api-catalog.md)).
+
+## Carbon Forge's extension
+
+`carbon` holds only commands over the specification's SCM tools (ADR-0009,
+Update of 2026-12-21). Carbon Forge's own commands are in its extension,
+`carbon-forge`, released with Carbon Forge rather than with `carbon`:
+`carbon forge ground`, `carbon forge grounding patch`, `carbon forge ledger
+import|archive|unarchive|delete|restore`, `carbon forge import git`, `carbon
+forge grant request`, `carbon forge decision link|unlink` and `carbon forge
+tree archive|unarchive|delete|restore`. It makes each of its calls with
+`carbon call`, under the profile `carbon` chose.

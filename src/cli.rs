@@ -118,8 +118,6 @@ pub enum Command {
     /// asset must match the release's SHA256SUMS; releases are checksummed,
     /// not signed. The binary is replaced atomically.
     Upgrade(UpgradeArgs),
-    /// Orientation for the workspace (cortex.ground).
-    Ground,
     /// List the tools the server offers (tools/list).
     Tools,
     /// The Carbon MCP API catalog as canonical JSON: capture it, check a file
@@ -129,7 +127,7 @@ pub enum Command {
         #[command(subcommand)]
         cmd: ApiCmd,
     },
-    /// Read a code tree; fork it or sync a fork; archive it or move it to the trash.
+    /// Read a code tree; fork it or sync a fork.
     Tree {
         #[command(subcommand)]
         cmd: TreeCmd,
@@ -142,6 +140,12 @@ pub enum Command {
         cmd: BlobCmd,
     },
     /// Change a code tree on a lane: explicit operations with an intent.
+    ///
+    /// Edit a file in place with --replace PATH --old OLD --new NEW: the edit
+    /// carries its own anchor. --upsert creates a file; replacing the whole
+    /// text of a file the tree holds needs --replaces. A copy from `carbon
+    /// materialize` is for reading, building and testing, never for
+    /// uploading back (carbon-scm ADR-0017 D6).
     Patch(PatchArgs),
     /// Lanes: list, create, get, diff, conflicts, approve, land, abandon.
     Lane {
@@ -166,42 +170,6 @@ pub enum Command {
     Seal {
         #[command(subcommand)]
         cmd: SealCmd,
-    },
-    /// Carbon Forge ledgers: bulk import of JSON Lines, archive and the
-    /// trash. Ledgers are Carbon Forge's own object, not part of the Carbon
-    /// MCP API; a server without them refuses the call.
-    Ledger {
-        #[command(subcommand)]
-        cmd: LedgerCmd,
-    },
-    /// Carbon Forge grounding documents: change part of one in place.
-    /// Grounding is Carbon Forge's own object, not part of the Carbon MCP
-    /// API; a server without it refuses the call.
-    Grounding {
-        #[command(subcommand)]
-        cmd: GroundingCmd,
-    },
-    /// Carbon Forge imports: a git repository into this workspace. Imports
-    /// are Carbon Forge's own tools, not part of the Carbon MCP API; a server
-    /// without them refuses the call.
-    Import {
-        #[command(subcommand)]
-        cmd: ImportCmd,
-    },
-    /// Carbon Forge seat grants: ask for one from the command line, without
-    /// opening Settings › Agent grants. Seat grants and proposals are Carbon
-    /// Forge's own tools, not part of the Carbon MCP API; a server without
-    /// them refuses the call.
-    Grant {
-        #[command(subcommand)]
-        cmd: GrantCmd,
-    },
-    /// Carbon Forge decisions: link one to another, or remove the link
-    /// (Carbon Forge ADR-0240 D1). Decisions are Carbon Forge's own object,
-    /// not part of the Carbon MCP API; a server without them refuses the call.
-    Decision {
-        #[command(subcommand)]
-        cmd: DecisionCmd,
     },
     /// Read the workspace's seats (Carbon SCM 8.2.2, R13.25, R13.26): list
     /// the live ones, or with --include-retired every one, or only the seats
@@ -259,45 +227,6 @@ pub enum Command {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum LedgerCmd {
-    /// Import a JSON Lines file into a ledger, in file order (ledgers.import).
-    /// Each line is one entry: kind, body_md, and optionally title, metadata,
-    /// tags and refs, plus source_ref (required: the line's idempotency key,
-    /// so a rerun skips what is already in), source_created_at and
-    /// source_author. A `ledgers.export` JSON Lines file is in this format.
-    /// The file is read and sent in batches; the first bad line stops the
-    /// import and is named by its line number in the file. Needs ledger admin.
-    Import(LedgerImportArgs),
-    /// Archive a ledger (ledgers.archive): read-only, out of the ledger list,
-    /// search and the graph, every entry still readable. Never purged. Needs
-    /// editor.
-    Archive(LifecycleNoteArgs),
-    /// Make an archived ledger writable again (ledgers.unarchive). Needs editor.
-    Unarchive(LifecycleNoteArgs),
-    /// Move a ledger to the trash with its entries (ledgers.soft_delete);
-    /// `restore` brings it back until the workspace's retention window ends.
-    /// Refused while it is archived. Needs editor.
-    Delete(LedgerOneArgs),
-    /// Restore a ledger from the trash, by the path or UUID it had
-    /// (ledgers.restore). Needs editor.
-    Restore(LedgerOneArgs),
-}
-
-#[derive(Debug, Subcommand)]
-pub enum DecisionCmd {
-    /// Link a decision, or one of its clauses, to another decision or clause
-    /// (decisions.link): supersedes, amends (name the target's clauses with
-    /// --clauses), depends_on, builds_on, conflicts_with or related (with a
-    /// --note). The target may be in another workspace or instance; one you
-    /// cannot read is linked by reference and reads "no permission", valid
-    /// or not. The target reads the inverse. Needs editor.
-    Link(DecisionLinkArgs),
-    /// Remove a decision's link to another decision, by the link's id as
-    /// the decision shows it (decisions.unlink). Needs editor.
-    Unlink(DecisionUnlinkArgs),
-}
-
-#[derive(Debug, Subcommand)]
 pub enum SeatsCmd {
     /// List seats (seats.list): one line a seat, with its key, label, state,
     /// parent and live sessions out of its cap, then the caps. Live seats
@@ -324,227 +253,6 @@ pub struct SeatsListArgs {
 pub struct SeatsGetArgs {
     /// The seat: its key (SEAT-4), label or id.
     pub seat: String,
-}
-
-#[derive(Debug, Args)]
-pub struct DecisionLinkArgs {
-    /// The decision the link is from: its key (DEC-12), number or UUID.
-    pub decision: String,
-    /// supersedes, amends, depends_on, builds_on, conflicts_with or related.
-    #[arg(value_parser = ["supersedes", "amends", "depends_on", "builds_on", "conflicts_with", "related"])]
-    pub kind: String,
-    /// The decision linked: its key, number or UUID.
-    pub target: String,
-    /// The link is from this clause of the decision.
-    #[arg(long)]
-    pub clause: Option<u32>,
-    /// One clause of the target (not for amends or supersedes).
-    #[arg(long)]
-    pub target_clause: Option<u32>,
-    /// amends: the target's clauses it changes, comma-separated (2,3).
-    #[arg(long, value_delimiter = ',')]
-    pub clauses: Vec<u32>,
-    /// The target's workspace (slug or UUID), when it is not this one.
-    #[arg(long)]
-    pub target_workspace: Option<String>,
-    /// The target workspace's instance (slug or UUID); needs --target-workspace.
-    #[arg(long, requires = "target_workspace")]
-    pub target_instance: Option<String>,
-    /// Why, kept on the event. Required for related.
-    #[arg(long)]
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct DecisionUnlinkArgs {
-    /// The decision the link is from.
-    pub decision: String,
-    /// The link's id, as the decision's `decision_links.out` shows it.
-    pub link_id: String,
-    /// Why, kept on the event.
-    #[arg(long)]
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum GroundingCmd {
-    /// Change part of a grounding document by find and replace
-    /// (workspaces.update_grounding, or cortex.update_grounding with
-    /// --instance-document). The edits are applied in order to the stored
-    /// text, so the document never passes through the caller. Each edit's
-    /// old text must match exactly once unless it replaces all; if any edit
-    /// is missing or ambiguous, nothing is written and the error names it.
-    /// Give one edit with --old and --new, or several with --edits. The
-    /// workspace is named by UUID. Needs workspace admin, or instance admin
-    /// for the instance's document.
-    Patch(GroundingPatchArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct GroundingPatchArgs {
-    /// Patch the instance's grounding document, not the workspace's.
-    #[arg(long = "instance-document")]
-    pub instance_document: bool,
-    /// The text to find in the stored document, byte for byte.
-    #[arg(long, value_name = "TEXT")]
-    pub old: Option<String>,
-    /// The text that replaces it; may be empty.
-    #[arg(long, value_name = "TEXT")]
-    pub new: Option<String>,
-    /// Replace every occurrence of --old, not exactly one.
-    #[arg(long)]
-    pub replace_all: bool,
-    /// A JSON file holding a list of edits, each `{"old_string", "new_string",
-    /// "replace_all"?}`, applied in order; `-` for stdin.
-    #[arg(long, value_name = "FILE")]
-    pub edits: Option<PathBuf>,
-    /// The document's updatedAt as you read it (`carbon ground --json`): the
-    /// write is refused if the document was written since.
-    #[arg(long, value_name = "TIME")]
-    pub expected_updated_at: Option<String>,
-    /// Answer the size and the replacement counts the write would leave;
-    /// write nothing.
-    #[arg(long)]
-    pub dry_run: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct LedgerOneArgs {
-    /// The ledger, by path or UUID.
-    pub ledger: String,
-}
-
-#[derive(Debug, Args)]
-pub struct LifecycleNoteArgs {
-    /// The ledger, by path or UUID.
-    pub ledger: String,
-    /// Why, kept with the audit record.
-    #[arg(long)]
-    pub note: Option<String>,
-}
-
-/// A code tree's archive and trash (Carbon Forge's own tools, not the
-/// Carbon MCP API).
-#[derive(Debug, Args)]
-pub struct TreeLifecycleArgs {
-    /// The tree (path or UUID); defaults to --tree.
-    pub tree: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct TreeArchiveArgs {
-    /// The tree (path or UUID); defaults to --tree.
-    pub tree: Option<String>,
-    /// Why, kept with the audit record.
-    #[arg(long)]
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum GrantCmd {
-    /// Ask for a seat grant (Carbon Forge ADR-0230 D4; carbon-scm DEC-11):
-    /// propose `seat_grant.create` for the seat with the credential of the
-    /// --via profile, wait for its owner to accept it under Waiting for you,
-    /// then make the grant-backed profile named by --profile (the seat's
-    /// label when not given). The new profile holds no credential and
-    /// nothing secret is printed: it exchanges the via profile's credential
-    /// under the grant on use. A rejected or withdrawn proposal makes no
-    /// profile; one still waiting when --wait runs out is resumed with
-    /// --proposal.
-    Request(GrantRequestArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct GrantRequestArgs {
-    /// The seat to be granted, by label, key or id.
-    #[arg(long, value_name = "LABEL")]
-    pub seat: String,
-    /// The signed-in profile that proposes, and whose credential the new
-    /// profile exchanges with; `default` when not given.
-    #[arg(long, value_name = "NAME", value_parser = parse_profile)]
-    pub via: Option<String>,
-    /// The tool preset the grant's tokens get; the person may change it
-    /// before accepting.
-    #[arg(long, value_name = "PRESET", default_value = "record_writer")]
-    pub tools: String,
-    /// The workspaces the grant reaches, by UUID; repeat for more. Without
-    /// it the grant follows the seat's scope: every workspace of the
-    /// instance for an instance-scoped seat, the seat's own otherwise.
-    #[arg(long = "reach", value_name = "UUID")]
-    pub reach: Vec<String>,
-    /// Ask for a read-only grant.
-    #[arg(long)]
-    pub read_only: bool,
-    /// Days until the grant expires (1 to 30; the server's default is 7).
-    #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=30))]
-    pub days: Option<u32>,
-    /// Where the request comes from, as the person who decides reads it.
-    #[arg(long, value_name = "TEXT")]
-    pub source: Option<String>,
-    /// Wait on a proposal already made (its key, PROP-n) instead of making one.
-    #[arg(long, value_name = "KEY")]
-    pub proposal: Option<String>,
-    /// Seconds to wait for the decision before giving up (the proposal
-    /// keeps waiting; resume with --proposal).
-    #[arg(long, value_name = "SECONDS", default_value_t = 900)]
-    pub wait: u64,
-    /// Seconds between reads of the proposal.
-    #[arg(long, value_name = "SECONDS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
-    pub interval: u64,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ImportCmd {
-    /// Import a git repository from any public endpoint (imports.start_git):
-    /// https://, ssh:// or user@host:path, or git://. Without --into, its
-    /// files land as pages, media and library files; with --into, as one
-    /// code tree at that path, onto the trunk. Waits for the import and
-    /// prints its report; exit 1 when it failed. Needs editor. For a private
-    /// repository, a wiki or a docs site, call imports.start_git with
-    /// `carbon call`.
-    Git(ImportGitArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct ImportGitArgs {
-    /// The repository's url.
-    pub url: String,
-    /// A branch or tag; the default branch when omitted.
-    #[arg(long = "ref", value_name = "REF")]
-    pub git_ref: Option<String>,
-    /// Land the repository as one code tree at this path.
-    #[arg(long, value_name = "TREE PATH")]
-    pub into: Option<String>,
-    /// Replay the ref's first-parent history, one changeset per commit, each
-    /// carrying its commit's message and the original commit id. Without it
-    /// the tree is the tip alone.
-    #[arg(long, requires = "into")]
-    pub history: bool,
-    /// A branch to bring in as a lane beside the history (repeatable).
-    #[arg(long = "branch", value_name = "BRANCH", requires = "history")]
-    pub branches: Vec<String>,
-    /// Take a cut named after the newest tag at the end, when it names the tip.
-    #[arg(long, requires = "history")]
-    pub cut_from_tag: bool,
-    /// Print the import's id and return without waiting for it.
-    #[arg(long)]
-    pub no_wait: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct LedgerImportArgs {
-    /// The ledger, by path or UUID.
-    pub ledger: String,
-    /// The JSON Lines file, or `-` for stdin.
-    pub file: PathBuf,
-    /// Validate every line and report what would be imported; write nothing.
-    #[arg(long)]
-    pub dry_run: bool,
-    /// Lines sent per call (1 to 50000). Each call is one request the
-    /// server must finish within a deploy's drain, so the default keeps it
-    /// to about two minutes on a loaded server.
-    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=50000))]
-    pub batch: u32,
 }
 
 #[derive(Debug, Subcommand)]
@@ -824,21 +532,6 @@ pub enum TreeCmd {
     Grep(TreeGrepArgs),
     /// Same as `carbon materialize`.
     Materialize(MaterializeArgs),
-    /// Archive a tree (trees.archive): read-only, out of the code index,
-    /// files.list and perspectives, still read by path and captured by every
-    /// cut. Never purged. Refused while an open lane changes it. A Carbon
-    /// Forge tool, not part of the Carbon MCP API. Needs editor.
-    Archive(TreeArchiveArgs),
-    /// Make an archived tree writable again (trees.unarchive). Needs editor.
-    Unarchive(TreeArchiveArgs),
-    /// Move a tree to the trash (trees.soft_delete); `restore` brings it back
-    /// until the workspace's retention window ends, and a tree a cut names is
-    /// never purged. Refused while it is archived, while an open lane changes
-    /// it, or while it has an archive remote. Needs editor.
-    Delete(TreeLifecycleArgs),
-    /// Restore a tree from the trash, by the path or UUID it had
-    /// (trees.restore). Needs editor.
-    Restore(TreeLifecycleArgs),
     /// Make a tree in this workspace from a tree you read, its upstream, at
     /// its current revision or a cut (trees.fork). The fork has its own
     /// trunk, lanes and cuts and never writes to its upstream. Needs editor.
@@ -957,7 +650,7 @@ pub struct MaterializeArgs {
     /// Answer only if the tree's surface is this one (code, adr, public-docs, internal).
     #[arg(long)]
     pub surface: Option<String>,
-    /// Only the files this perspective holds (perspectives.list), at their paths with its root stripped; not with --lane or --surface. The manifest digest is then not recomputed, and `carbon patch` from this copy needs --base <revision> or --expect for a whole-entry write.
+    /// Only the files this perspective holds, at their paths with its root stripped; not with --lane or --surface. The manifest digest is then not recomputed, and `carbon patch` from this copy needs --base <revision> or --expect for a whole-entry write.
     #[arg(long, conflicts_with_all = ["lane", "surface"])]
     pub perspective: Option<String>,
     /// With --lane: read the lane through this checkpoint (lanes.set_checkpoint), as though it ended there. The answer must name the checkpoint, or nothing is written.
@@ -991,9 +684,18 @@ pub struct PatchArgs {
     /// What the change is for: the changeset's message.
     #[arg(long)]
     pub intent: String,
-    /// Write an entry from a file's bytes: <entry_path>=@<file> (repeatable).
+    /// Create an entry from a file's bytes: <entry_path>=@<file>
+    /// (repeatable). Replacing the whole text of a file the tree holds needs
+    /// --replaces.
     #[arg(long = "upsert", id = "upsert", value_name = "PATH=@FILE")]
     pub upsert: Vec<String>,
+    /// Why each --upsert of a file the tree holds as text replaces its whole
+    /// text: generated (a tool's output, such as a lockfile), vendored (a
+    /// copy of a file kept elsewhere) or rewrite (most of its text changes).
+    /// Without it such an --upsert is refused before any call; edit a file
+    /// in place with --replace (carbon-scm ADR-0017 D6).
+    #[arg(long, value_name = "REASON", value_parser = ["generated", "vendored", "rewrite"])]
+    pub replaces: Option<String>,
     /// Drop an entry (repeatable).
     #[arg(long = "remove", id = "remove", value_name = "PATH")]
     pub remove: Vec<String>,
@@ -1885,28 +1587,7 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             })
             .collect(),
     );
-    // `grant request` acts with its --via profile's credential; its
-    // --profile names the profile it makes, which does not exist yet.
-    let profile = match &cli.command {
-        Command::Grant {
-            cmd: GrantCmd::Request(a),
-        } => a
-            .via
-            .clone()
-            .unwrap_or_else(|| auth::DEFAULT_PROFILE.to_string()),
-        _ => config.chosen(cli.profile.as_deref()),
-    };
-    let grant_profile = match &cli.command {
-        Command::Grant {
-            cmd: GrantCmd::Request(a),
-        } => Some(
-            cli.profile
-                .clone()
-                .filter(|_| matches.value_source("profile") == Some(ValueSource::CommandLine))
-                .unwrap_or_else(|| a.seat.clone()),
-        ),
-        _ => None,
-    };
+    let profile = config.chosen(cli.profile.as_deref());
     // A profile never made is refused before any request (ADR-0011 D4), but
     // for the commands that make one or need none.
     let needs_none = matches!(
@@ -1969,12 +1650,6 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         Command::Config { cmd } => config_cmd(&ctx, cmd).await,
         Command::Version => version_cmd(&ctx).await,
         Command::Upgrade(a) => upgrade_cmd(&ctx, a).await,
-        Command::Ground => {
-            let s = ctx.session().await?;
-            let v = s.call("cortex.ground", json!({})).await?;
-            emit(ctx.json, &v, output::summary);
-            Ok(ExitCode::SUCCESS)
-        }
         Command::Tools => tools_cmd(&ctx).await,
         Command::Api { cmd } => api_cmd(&ctx, cmd).await,
         Command::Reference { surface } => {
@@ -1993,18 +1668,6 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             TreeCmd::Get(a) => tree_get(&ctx, a).await,
             TreeCmd::Grep(a) => tree_grep(&ctx, a).await,
             TreeCmd::Materialize(a) => materialize_cmd(&ctx, a).await,
-            TreeCmd::Archive(a) => {
-                tree_lifecycle(&ctx, "trees.archive", a.tree.as_deref(), a.note).await
-            }
-            TreeCmd::Unarchive(a) => {
-                tree_lifecycle(&ctx, "trees.unarchive", a.tree.as_deref(), a.note).await
-            }
-            TreeCmd::Delete(a) => {
-                tree_lifecycle(&ctx, "trees.soft_delete", a.tree.as_deref(), None).await
-            }
-            TreeCmd::Restore(a) => {
-                tree_lifecycle(&ctx, "trees.restore", a.tree.as_deref(), None).await
-            }
             TreeCmd::Fork(a) => tree_fork(&ctx, a).await,
             TreeCmd::Sync(a) => tree_sync(&ctx, a).await,
         },
@@ -2025,40 +1688,9 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         Command::Seal { cmd } => match cmd {
             SealCmd::Verify(a) => seal_verify_cmd(&ctx, a),
         },
-        Command::Ledger { cmd } => match cmd {
-            LedgerCmd::Import(a) => ledger_import_cmd(&ctx, a).await,
-            LedgerCmd::Archive(a) => {
-                ledger_lifecycle(&ctx, "ledgers.archive", &a.ledger, a.note).await
-            }
-            LedgerCmd::Unarchive(a) => {
-                ledger_lifecycle(&ctx, "ledgers.unarchive", &a.ledger, a.note).await
-            }
-            LedgerCmd::Delete(a) => {
-                ledger_lifecycle(&ctx, "ledgers.soft_delete", &a.ledger, None).await
-            }
-            LedgerCmd::Restore(a) => {
-                ledger_lifecycle(&ctx, "ledgers.restore", &a.ledger, None).await
-            }
-        },
         Command::Seats { cmd } => match cmd {
             SeatsCmd::List(a) => seats_list_cmd(&ctx, a).await,
             SeatsCmd::Get(a) => seats_get_cmd(&ctx, a).await,
-        },
-        Command::Decision { cmd } => match cmd {
-            DecisionCmd::Link(a) => decision_link_cmd(&ctx, a).await,
-            DecisionCmd::Unlink(a) => decision_unlink_cmd(&ctx, a).await,
-        },
-        Command::Grounding { cmd } => match cmd {
-            GroundingCmd::Patch(a) => grounding_patch_cmd(&ctx, a).await,
-        },
-        Command::Import { cmd } => match cmd {
-            ImportCmd::Git(a) => import_git_cmd(&ctx, a).await,
-        },
-        Command::Grant { cmd } => match cmd {
-            GrantCmd::Request(a) => {
-                let name = grant_profile.expect("a grant request names its profile");
-                grant_request_cmd(&ctx, a, name).await
-            }
         },
         Command::Call(a) => call_cmd(&ctx, a).await,
         Command::Exec(a) => exec_cmd(&ctx, a).await,
@@ -3678,10 +3310,13 @@ pub async fn prepare_patch(
     unchecked.dedup();
     if !unchecked.is_empty() {
         bail!(
-            "no base for {}: a patch names what each entry it replaces, removes or moves held when you read it. Edit a copy from `carbon materialize` (without --no-marker), or pass --base <revision> with the trunk revision you read, or --expect PATH=SHA256|absent",
+            "no base for {}: a patch names what each entry it replaces, removes or moves held when you read it. Send it from a copy `carbon materialize` wrote (without --no-marker), or pass --base <revision> with the trunk revision you read, or --expect PATH=SHA256|absent",
             unchecked.join(", ")
         );
     }
+    // carbon-scm ADR-0017 D6: an upsert over an entry the base names as held
+    // replaces that file's whole text, so it says why, or is refused here.
+    let operations = say_why_replaced(s, operations, &expected, a.replaces.as_deref()).await?;
 
     let mut args = Map::new();
     args.insert("path".into(), json!(tree));
@@ -3716,6 +3351,90 @@ pub async fn prepare_patch(
 }
 
 /// True when the server's `tools/list` schema for `tool` names `arg`.
+/// The upserts of `operations` that replace a file's whole text (carbon-scm
+/// ADR-0017 D1): text (`content_text`) written over an entry the base names
+/// a hash for. A new entry, a blob, a symlink and a submodule link are not.
+fn replacements(operations: &[Value], expected: &BTreeMap<String, Option<String>>) -> Vec<usize> {
+    operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| {
+            op["op"] == "upsert"
+                && op.get("content_text").is_some()
+                && !matches!(op["mode"].as_str(), Some("120000" | "160000"))
+                && op["entry_path"]
+                    .as_str()
+                    .is_some_and(|p| matches!(expected.get(p), Some(Some(_))))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// carbon-scm ADR-0017 D6: each replacement says why, with `--replaces` or
+/// its own `replaces`, or the patch is refused before any call; `--replaces`
+/// with no replacement is refused too. The reason goes on each replacement
+/// only where the server's `trees.apply_patch` declares `replaces` (D7): a
+/// server of Carbon MCP API 4.0.0 would refuse the field.
+async fn say_why_replaced(
+    s: &Session,
+    mut operations: Vec<Value>,
+    expected: &BTreeMap<String, Option<String>>,
+    reason: Option<&str>,
+) -> Result<Vec<Value>> {
+    let replacing = replacements(&operations, expected);
+    let Some(reason) = reason else {
+        if let Some(&i) = replacing
+            .iter()
+            .find(|&&i| operations[i].get("replaces").is_none())
+        {
+            bail!(
+                "operations[{i}] (upsert) replaces the whole text of {}; change it with op patch (old_string, new_string), or say why it is replaced whole with --replaces (generated, vendored or rewrite).\ncarbon patch --replace PATH --old OLD --new NEW edits a file in place.",
+                operations[i]["entry_path"].as_str().unwrap_or_default()
+            );
+        }
+        return Ok(operations);
+    };
+    if replacing.is_empty() {
+        let created: Vec<&str> = operations
+            .iter()
+            .filter(|op| op["op"] == "upsert")
+            .filter_map(|op| op["entry_path"].as_str())
+            .filter(|p| !matches!(expected.get(*p), Some(Some(_))))
+            .collect();
+        bail!(
+            "--replaces applies only to an --upsert that replaces an existing text file; {}",
+            match created.as_slice() {
+                [] => "no --upsert here does".to_owned(),
+                [one] => format!("{one} is created"),
+                many => format!("{} are created", many.join(", ")),
+            }
+        );
+    }
+    if server_declares_op_field(s, "trees.apply_patch", "replaces").await {
+        for i in replacing {
+            if let Some(op) = operations[i].as_object_mut() {
+                op.entry("replaces").or_insert_with(|| json!(reason));
+            }
+        }
+    }
+    Ok(operations)
+}
+
+/// Whether the server's `tool` declares `field` on the items of its
+/// `operations`.
+async fn server_declares_op_field(s: &Session, tool: &str, field: &str) -> bool {
+    let Ok(tools) = s.client.list_tools().await else {
+        return false;
+    };
+    let alt = tool.replace('.', "_");
+    tools
+        .iter()
+        .find(|t| t.name == tool || t.name == alt)
+        .and_then(|t| t.input_schema.as_ref())
+        .and_then(|sch| sch.pointer("/properties/operations/items/properties"))
+        .is_some_and(|props| props.get(field).is_some())
+}
+
 async fn server_takes(s: &Session, tool: &str, arg: &str) -> bool {
     let Ok(tools) = s.client.list_tools().await else {
         return false;
@@ -4271,114 +3990,6 @@ fn carbon_scope_env(ctx: &Ctx, cmd: &mut std::process::Command) {
 }
 
 // ------------------------------------------------------------ seat grants
-
-/// `carbon grant request` (Carbon Forge ADR-0230 D4): propose a seat grant
-/// with the via profile's credential, wait for the person to decide it, and
-/// on acceptance make the grant-backed profile. Nothing it prints is secret:
-/// the proposal, the grant's id and the profile's name.
-async fn grant_request_cmd(ctx: &Ctx, a: GrantRequestArgs, name: String) -> Result<ExitCode> {
-    if ctx.settings.grant.is_some() {
-        bail!(
-            "The profile `{}` is itself backed by a grant; ask for a grant with a profile that signs in on its own (--via).",
-            ctx.profile
-        );
-    }
-    auth::check_profile(&name).map_err(|e| {
-        anyhow!("{e}; the seat's label is not a profile name, so name the new profile with --profile <name>")
-    })?;
-    let path = ctx.config_path()?;
-    if ctx.config.exists(&name) {
-        bail!("the profile `{name}` already exists; name another with --profile <name>");
-    }
-    let s = ctx.session().await?;
-    let key = match a.proposal.clone() {
-        Some(k) => k,
-        None => {
-            let mut act = json!({
-                "tools": {"preset": a.tools},
-                "role_cap": if a.read_only { "viewer" } else { "inherit" },
-            });
-            if !a.reach.is_empty() {
-                act["workspace_ids"] = json!(a.reach);
-            }
-            if let Some(d) = a.days {
-                act["days"] = json!(d);
-            }
-            let source = a.source.clone().unwrap_or_else(|| {
-                format!(
-                    "carbon grant request, for the profile `{name}` exchanging with `{}`",
-                    ctx.profile
-                )
-            });
-            let v = s
-                .call(
-                    "proposals.create",
-                    json!({"kind": "seat_grant.create", "target": a.seat, "act": act, "source": source}),
-                )
-                .await?;
-            v["proposal"]["key"]
-                .as_str()
-                .ok_or_else(|| anyhow!("proposals.create answered no proposal key"))?
-                .to_string()
-        }
-    };
-    let resume = format!(
-        "carbon grant request --seat {} --profile {name} --proposal {key}",
-        a.seat
-    );
-    if !ctx.json {
-        eprintln!("Proposed {key}; waiting for its acceptance under Waiting for you.");
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(a.wait);
-    let proposal = loop {
-        let v = s.call("proposals.get", json!({"proposal": key})).await?;
-        let p = v["proposal"].clone();
-        if p["status"].as_str() != Some("waiting") {
-            break p;
-        }
-        if std::time::Instant::now() >= deadline {
-            bail!("{key} still waits for its decision; run `{resume}` to keep waiting.");
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(a.interval)).await;
-    };
-    let status = proposal["status"].as_str().unwrap_or("");
-    if status != "accepted" {
-        bail!(
-            "{key} was {status}, so no profile was made; `carbon call proposals.history` shows why."
-        );
-    }
-    let grant = proposal["result"]["grant"]
-        .as_str()
-        .filter(|g| config::is_grant_id(g))
-        .ok_or_else(|| anyhow!("{key} was accepted, but its result names no seat grant"))?
-        .to_string();
-    let mut c = ctx.config.clone();
-    c.create(
-        &name,
-        Settings {
-            server: Some(ctx.server()),
-            workspace: Some(s.workspace().to_string()),
-            instance: ctx.instance(),
-            grant: Some(grant.clone()),
-            via: Some(ctx.profile.clone()).filter(|v| v != auth::DEFAULT_PROFILE),
-            broker: None,
-            token_store: None,
-        },
-    )?;
-    config::save(&path, &c)?;
-    emit(
-        ctx.json,
-        &json!({"proposal": key, "grant": grant, "created": name, "via": ctx.profile}),
-        |_| {
-            format!(
-                "{key} was accepted: seat grant {grant}. Created the profile {name}, backed by it and exchanging with the credential of `{}`, in {}.",
-                ctx.profile,
-                path.display()
-            )
-        },
-    );
-    ok()
-}
 
 /// Exchange the person's credential for a token under the profile's seat
 /// grant (`tokens.exchange`; Carbon Forge ADR-0227 D2, D5). The credential is
@@ -5701,120 +5312,6 @@ fn seal_verify_cmd(ctx: &Ctx, a: SealVerifyArgs) -> Result<ExitCode> {
 
 // ------------------------------------------------------------------ call
 
-// ------------------------------------------------------------------ ledger
-
-/// Totals over every batch of one `carbon ledger import`.
-#[derive(Debug, Default, PartialEq)]
-struct ImportTotals {
-    lines: u64,
-    imported: u64,
-    skipped: u64,
-    first_seq: Option<u64>,
-    last_seq: Option<u64>,
-    error: Option<(u64, String)>,
-}
-
-impl ImportTotals {
-    /// Fold one `ledgers.import` answer in; false once a line stopped the import.
-    fn add(&mut self, v: &Value) -> bool {
-        let n = |k: &str| v.get(k).and_then(Value::as_u64);
-        self.lines += n("lines").unwrap_or(0);
-        self.imported += n("imported").unwrap_or(0);
-        self.skipped += n("skipped_count").unwrap_or(0);
-        if self.first_seq.is_none() {
-            self.first_seq = n("first_seq");
-        }
-        if let Some(last) = n("last_seq") {
-            self.last_seq = Some(last);
-        }
-        match v.get("error") {
-            Some(Value::Object(e)) => {
-                let line = e.get("line").and_then(Value::as_u64).unwrap_or(0);
-                let message = e
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("refused")
-                    .to_owned();
-                self.error = Some((line, message));
-                false
-            }
-            _ => true,
-        }
-    }
-
-    fn json(&self, dry_run: bool) -> Value {
-        json!({
-            "ok": self.error.is_none(),
-            "dry_run": dry_run,
-            "lines": self.lines,
-            "imported": self.imported,
-            "skipped_count": self.skipped,
-            "first_seq": self.first_seq,
-            "last_seq": self.last_seq,
-            "error": self.error.as_ref().map(|(line, message)| json!({"line": line, "message": message})),
-        })
-    }
-}
-
-/// A ledger's archive or trash: one call, its answer printed.
-async fn ledger_lifecycle(
-    ctx: &Ctx,
-    tool: &str,
-    ledger: &str,
-    note: Option<String>,
-) -> Result<ExitCode> {
-    let s = ctx.session().await?;
-    let mut args = Map::new();
-    args.insert("ledger".into(), json!(ledger));
-    put(&mut args, "note", note.map(|n| json!(n)));
-    let v = s.call(tool, Value::Object(args)).await?;
-    emit(ctx.json, &v, output::summary);
-    ok()
-}
-
-/// The arguments of `decisions.link`, as `carbon decision link` names them.
-fn decision_link_args(a: DecisionLinkArgs) -> Value {
-    let mut args = Map::new();
-    args.insert("decision".into(), json!(a.decision));
-    args.insert("kind".into(), json!(a.kind));
-    args.insert("target".into(), json!(a.target));
-    put(&mut args, "clause", a.clause.map(|n| json!(n)));
-    put(
-        &mut args,
-        "target_clause",
-        a.target_clause.map(|n| json!(n)),
-    );
-    if !a.clauses.is_empty() {
-        args.insert("clauses".into(), json!(a.clauses));
-    }
-    if let Some(workspace) = a.target_workspace {
-        let mut w = Map::new();
-        w.insert("workspace".into(), json!(workspace));
-        put(&mut w, "instance", a.target_instance.map(|i| json!(i)));
-        args.insert("target_workspace".into(), Value::Object(w));
-    }
-    put(&mut args, "note", a.note.map(|n| json!(n)));
-    Value::Object(args)
-}
-
-async fn decision_link_cmd(ctx: &Ctx, a: DecisionLinkArgs) -> Result<ExitCode> {
-    let s = ctx.session().await?;
-    let v = s.call("decisions.link", decision_link_args(a)).await?;
-    emit(ctx.json, &v, output::summary);
-    ok()
-}
-
-async fn decision_unlink_cmd(ctx: &Ctx, a: DecisionUnlinkArgs) -> Result<ExitCode> {
-    let s = ctx.session().await?;
-    let mut args = Map::new();
-    args.insert("decision".into(), json!(a.decision));
-    args.insert("link_id".into(), json!(a.link_id));
-    put(&mut args, "note", a.note.map(|n| json!(n)));
-    let v = s.call("decisions.unlink", Value::Object(args)).await?;
-    emit(ctx.json, &v, output::summary);
-    ok()
-}
-
 /// One seat as `carbon seats` prints it (R13.25): key, label, state (or
 /// `retired`), parent (or `person`) and live sessions out of its cap.
 fn seat_line(v: &Value) -> String {
@@ -5903,6 +5400,7 @@ async fn seats_get_cmd(ctx: &Ctx, a: SeatsGetArgs) -> Result<ExitCode> {
 }
 
 /// Whether `s` has the shape of a UUID: 8-4-4-4-12 hexadecimal digits.
+#[cfg(unix)]
 fn is_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
@@ -5910,98 +5408,6 @@ fn is_uuid(s: &str) -> bool {
             8 | 13 | 18 | 23 => *c == b'-',
             _ => c.is_ascii_hexdigit(),
         })
-}
-
-/// The edits of `carbon grounding patch`: one from --old and --new, or the
-/// list an --edits file holds.
-fn grounding_edits(a: &GroundingPatchArgs) -> Result<Value> {
-    const HOW: &str = "pass one edit with --old and --new, or a file of edits with --edits";
-    match (&a.old, &a.new, &a.edits) {
-        (Some(old), Some(new), None) => {
-            let mut edit = Map::new();
-            edit.insert("old_string".into(), json!(old));
-            edit.insert("new_string".into(), json!(new));
-            if a.replace_all {
-                edit.insert("replace_all".into(), json!(true));
-            }
-            Ok(json!([Value::Object(edit)]))
-        }
-        (None, None, Some(path)) => {
-            if a.replace_all {
-                bail!(
-                    "--replace-all goes with --old; in an --edits file, set replace_all on the edit"
-                );
-            }
-            let bytes = read_input(path)?;
-            let v: Value = serde_json::from_slice(&bytes)
-                .map_err(|e| anyhow!("--edits holds a JSON list of edits: {e}"))?;
-            if !v.is_array() {
-                bail!("--edits holds a JSON list of edits, not {}", kind_of(&v));
-            }
-            Ok(v)
-        }
-        _ => bail!(HOW),
-    }
-}
-
-/// What a JSON value is, for an error message.
-fn kind_of(v: &Value) -> &'static str {
-    match v {
-        Value::Null => "null",
-        Value::Bool(_) => "a boolean",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "a list",
-        Value::Object(_) => "an object",
-    }
-}
-
-/// `carbon grounding patch`: one call carrying the edits, never the body.
-async fn grounding_patch_cmd(ctx: &Ctx, a: GroundingPatchArgs) -> Result<ExitCode> {
-    let edits = grounding_edits(&a)?;
-    let mut args = Map::new();
-    let tool = if a.instance_document {
-        "cortex.update_grounding"
-    } else {
-        let workspace = ctx.workspace()?;
-        if !is_uuid(&workspace) {
-            bail!(
-                "grounding patch needs the workspace's UUID, not its slug: pass --workspace <uuid> (`carbon ground --json` shows it)"
-            );
-        }
-        args.insert("workspaceId".into(), json!(workspace));
-        "workspaces.update_grounding"
-    };
-    args.insert("edits".into(), edits);
-    put(
-        &mut args,
-        "expected_updated_at",
-        a.expected_updated_at.map(|t| json!(t)),
-    );
-    if a.dry_run {
-        args.insert("dry_run".into(), json!(true));
-    }
-    let s = ctx.session().await?;
-    let v = s.call(tool, Value::Object(args)).await?;
-    emit(ctx.json, &v, output::summary);
-    ok()
-}
-
-/// A code tree's archive or trash: one call, its answer printed.
-async fn tree_lifecycle(
-    ctx: &Ctx,
-    tool: &str,
-    tree: Option<&str>,
-    note: Option<String>,
-) -> Result<ExitCode> {
-    let tree = ctx.tree(tree)?;
-    let s = ctx.session().await?;
-    let mut args = Map::new();
-    args.insert("path_or_id".into(), json!(tree));
-    put(&mut args, "note", note.map(|n| json!(n)));
-    let v = s.call(tool, Value::Object(args)).await?;
-    emit(ctx.json, &v, output::summary);
-    ok()
 }
 
 /// The arguments `carbon tree fork` sends to trees.fork; the upstream's
@@ -6099,208 +5505,6 @@ async fn clearance_request(ctx: &Ctx, a: ClearanceRequestArgs) -> Result<ExitCod
         .await?;
     emit(ctx.json, &v, output::summary);
     ok()
-}
-
-async fn ledger_import_cmd(ctx: &Ctx, a: LedgerImportArgs) -> Result<ExitCode> {
-    use std::io::BufRead as _;
-    let reader: Box<dyn std::io::BufRead> = if a.file.as_os_str() == "-" {
-        Box::new(std::io::BufReader::new(std::io::stdin()))
-    } else {
-        let f = std::fs::File::open(&a.file)
-            .with_context(|| format!("cannot read {}", a.file.display()))?;
-        Box::new(std::io::BufReader::new(f))
-    };
-    let s = ctx.session().await?;
-    let mut totals = ImportTotals::default();
-    let mut batch = String::new();
-    let mut in_batch: u32 = 0;
-    let mut first_line: u64 = 1;
-    let mut next_line: u64 = 1;
-    let mut lines = reader.lines();
-    loop {
-        let line = lines.next().transpose().context("cannot read the file")?;
-        let end = line.is_none();
-        if let Some(text) = line {
-            batch.push_str(&text);
-            batch.push('\n');
-            in_batch += 1;
-            next_line += 1;
-        }
-        if (end || in_batch >= a.batch) && !batch.trim().is_empty() {
-            let mut args = json!({
-                "ledger": a.ledger,
-                "jsonl": std::mem::take(&mut batch),
-                "first_line": first_line,
-            });
-            if a.dry_run {
-                args["dry_run"] = Value::Bool(true);
-            }
-            let v = s.call("ledgers.import", args).await?;
-            if !totals.add(&v) {
-                break;
-            }
-        }
-        if end {
-            break;
-        }
-        if in_batch >= a.batch {
-            batch.clear();
-            in_batch = 0;
-            first_line = next_line;
-        }
-    }
-    let out = totals.json(a.dry_run);
-    if ctx.json {
-        println!("{}", output::json(&out));
-    } else {
-        let verb = if a.dry_run {
-            "would import"
-        } else {
-            "imported"
-        };
-        let seqs = match (totals.first_seq, totals.last_seq) {
-            (Some(f), Some(l)) => format!(" (seq {f}..{l})"),
-            _ => String::new(),
-        };
-        println!(
-            "{} lines: {verb} {}{seqs}, skipped {} already in",
-            totals.lines, totals.imported, totals.skipped
-        );
-        if let Some((line, message)) = &totals.error {
-            eprintln!("line {line}: {message}");
-            eprintln!(
-                "stopped there; nothing from its batch of up to 1,000 lines was written. Fix it and run again: what is in is skipped."
-            );
-        }
-    }
-    Ok(if totals.error.is_some() {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
-}
-
-/// The arguments `carbon import git` sends to imports.start_git.
-fn import_git_args(a: &ImportGitArgs) -> Value {
-    let mut args = json!({ "url": a.url });
-    if let Some(r) = &a.git_ref {
-        args["ref"] = json!(r);
-    }
-    if let Some(into) = &a.into {
-        args["landing"] = json!("tree");
-        args["root"] = json!(into);
-        args["history"] = json!(a.history);
-        if !a.branches.is_empty() {
-            args["branches"] = json!(a.branches);
-        }
-        if a.cut_from_tag {
-            args["cut_from_tag"] = json!(true);
-        }
-    }
-    args
-}
-
-const IMPORT_TERMINAL: [&str; 4] = ["completed", "completed_with_skips", "failed", "cancelled"];
-
-/// The lines `carbon import git` prints for a finished import.
-fn import_summary(v: &Value) -> Vec<String> {
-    let n = |x: &Value| x.as_u64().unwrap_or(0);
-    let status = v["status"].as_str().unwrap_or("unknown");
-    let t = &v["totals"];
-    let mut lines = vec![format!(
-        "import {}: {status}, {} created, {} skipped, {} failed",
-        v["import_id"].as_str().unwrap_or("?"),
-        n(&t["created"]),
-        n(&t["skipped"]),
-        n(&t["failed"]),
-    )];
-    if let Some(root) = v["root"].as_str() {
-        lines.push(format!("tree: {root}"));
-    }
-    let r = &v["report"];
-    let h = &r["history"];
-    if h["carried"] == json!(true) {
-        lines.push(format!(
-            "history: {} of {} commits replayed as changesets ({} unchanged, {} folded into the first), {}..{}",
-            n(&h["replayed"]),
-            n(&h["commits"]),
-            n(&h["unchanged"]),
-            n(&h["overCap"]),
-            h["firstCommit"].as_str().unwrap_or("?"),
-            h["lastCommit"].as_str().unwrap_or("?"),
-        ));
-    } else if let Some(reason) = h["reason"].as_str() {
-        lines.push(format!("history: not carried: {reason}"));
-    }
-    for b in r["branches"].as_array().into_iter().flatten() {
-        let name = b["name"].as_str().unwrap_or("?");
-        match (b["lane"].as_str(), b["refused"].as_str()) {
-            (Some(lane), _) => lines.push(format!("branch {name}: lane {lane}")),
-            (_, Some(why)) => lines.push(format!("branch {name}: not brought in: {why}")),
-            _ => {}
-        }
-    }
-    if let Some(tags) = r["tags"].as_array().filter(|t| !t.is_empty()) {
-        lines.push(format!("tags: {}", tags.len()));
-    }
-    match (r["cut"]["name"].as_str(), r["cut"]["refused"].as_str()) {
-        (Some(name), _) => lines.push(format!("cut: {name}")),
-        (_, Some(why)) => lines.push(format!("cut: none: {why}")),
-        _ => {}
-    }
-    if r["lfs"].is_object() {
-        lines.push(format!(
-            "lfs: {} fetched, {} missing (pointer kept)",
-            n(&r["lfs"]["fetched"]),
-            n(&r["lfs"]["missing"])
-        ));
-    }
-    for m in r["submodules"].as_array().into_iter().flatten() {
-        lines.push(format!(
-            "submodule {} at {}: {}",
-            m["path"].as_str().unwrap_or("?"),
-            m["commit"].as_str().unwrap_or("?"),
-            m["url"].as_str().unwrap_or("no url"),
-        ));
-    }
-    if let Some(e) = v["error"].as_str() {
-        lines.push(format!("error: {e}"));
-    }
-    lines
-}
-
-async fn import_git_cmd(ctx: &Ctx, a: ImportGitArgs) -> Result<ExitCode> {
-    let s = ctx.session().await?;
-    let started = s.call("imports.start_git", import_git_args(&a)).await?;
-    let id = started["import_id"]
-        .as_str()
-        .context("the server answered no import_id")?
-        .to_owned();
-    let mut v = started;
-    if !a.no_wait {
-        while !IMPORT_TERMINAL.contains(&v["status"].as_str().unwrap_or("")) {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            v = s
-                .call("imports.get", json!({ "import_id": id, "items_limit": 0 }))
-                .await?;
-        }
-    }
-    if ctx.json {
-        println!("{}", output::json(&v));
-    } else if a.no_wait {
-        println!("import {id}: {}", v["status"].as_str().unwrap_or("pending"));
-    } else {
-        for line in import_summary(&v) {
-            println!("{line}");
-        }
-    }
-    Ok(
-        if v["status"] == json!("failed") || v["status"] == json!("cancelled") {
-            ExitCode::FAILURE
-        } else {
-            ExitCode::SUCCESS
-        },
-    )
 }
 
 async fn call_cmd(ctx: &Ctx, a: CallArgs) -> Result<ExitCode> {
@@ -6492,167 +5696,6 @@ mod tests {
     }
 
     #[test]
-    fn import_git_parses_and_maps_to_the_tool() {
-        let (cli, _) = parse(&[
-            "carbon",
-            "import",
-            "git",
-            "https://gitlab.com/o/r.git",
-            "--into",
-            "scratch/r",
-            "--history",
-            "--branch",
-            "dev",
-            "--branch",
-            "next",
-            "--cut-from-tag",
-            "--ref",
-            "main",
-        ]);
-        let Command::Import {
-            cmd: ImportCmd::Git(a),
-        } = cli.command
-        else {
-            panic!("not import git");
-        };
-        assert_eq!(
-            import_git_args(&a),
-            json!({
-                "url": "https://gitlab.com/o/r.git",
-                "ref": "main",
-                "landing": "tree",
-                "root": "scratch/r",
-                "history": true,
-                "branches": ["dev", "next"],
-                "cut_from_tag": true,
-            })
-        );
-    }
-
-    #[test]
-    fn import_git_takes_the_tip_alone_without_history_and_entities_without_into() {
-        let (cli, _) = parse(&["carbon", "import", "git", "git://h/r", "--into", "t"]);
-        let Command::Import {
-            cmd: ImportCmd::Git(a),
-        } = cli.command
-        else {
-            panic!("not import git");
-        };
-        assert_eq!(
-            import_git_args(&a),
-            json!({"url": "git://h/r", "landing": "tree", "root": "t", "history": false})
-        );
-        let (cli, _) = parse(&["carbon", "import", "git", "git://h/r"]);
-        let Command::Import {
-            cmd: ImportCmd::Git(a),
-        } = cli.command
-        else {
-            panic!("not import git");
-        };
-        assert_eq!(import_git_args(&a), json!({"url": "git://h/r"}));
-    }
-
-    #[test]
-    fn import_git_history_needs_a_tree() {
-        for args in [
-            vec!["carbon", "import", "git", "u", "--history"],
-            vec![
-                "carbon", "import", "git", "u", "--into", "t", "--branch", "b",
-            ],
-        ] {
-            assert!(
-                Cli::command().try_get_matches_from(&args).is_err(),
-                "{args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn import_summary_names_the_history_and_the_rest() {
-        let lines = import_summary(&json!({
-            "import_id": "i-1",
-            "status": "completed_with_skips",
-            "root": "scratch/r",
-            "totals": {"created": 12, "skipped": 1, "failed": 0},
-            "report": {
-                "history": {"carried": true, "commits": 9, "replayed": 8, "unchanged": 1,
-                            "overCap": 0, "firstCommit": "aaa", "lastCommit": "bbb"},
-                "branches": [{"name": "dev", "lane": "import/dev", "commit": "c"},
-                             {"name": "gone", "refused": "No such branch."}],
-                "tags": [{"name": "v1", "commit": "bbb"}],
-                "cut": {"name": "v1", "snapshotId": "s"},
-                "lfs": {"fetched": 2, "missing": 1},
-                "submodules": [{"path": "vendor/lib", "commit": "ddd", "url": "https://h/lib.git"}],
-            },
-            "error": null,
-        }));
-        assert_eq!(
-            lines,
-            vec![
-                "import i-1: completed_with_skips, 12 created, 1 skipped, 0 failed",
-                "tree: scratch/r",
-                "history: 8 of 9 commits replayed as changesets (1 unchanged, 0 folded into the first), aaa..bbb",
-                "branch dev: lane import/dev",
-                "branch gone: not brought in: No such branch.",
-                "tags: 1",
-                "cut: v1",
-                "lfs: 2 fetched, 1 missing (pointer kept)",
-                "submodule vendor/lib at ddd: https://h/lib.git",
-            ]
-        );
-        let failed = import_summary(&json!({
-            "import_id": "i-2", "status": "failed", "totals": {"created": 0, "skipped": 0, "failed": 0},
-            "report": {"history": {"carried": false, "reason": "A tree landing on a lane takes the tip."}},
-            "error": "The host refused the clone.", "root": null,
-        }));
-        assert_eq!(
-            failed[1],
-            "history: not carried: A tree landing on a lane takes the tip."
-        );
-        assert_eq!(failed[2], "error: The host refused the clone.");
-    }
-
-    #[test]
-    fn ledger_import_parses() {
-        let (cli, _) = parse(&["carbon", "ledger", "import", "ops/log", "-", "--dry-run"]);
-        match cli.command {
-            Command::Ledger {
-                cmd: LedgerCmd::Import(a),
-            } => {
-                assert_eq!(a.ledger, "ops/log");
-                assert_eq!(a.file, PathBuf::from("-"));
-                assert!(a.dry_run);
-                assert_eq!(a.batch, 1000);
-            }
-            other => panic!("parsed {other:?}"),
-        }
-        assert!(
-            Cli::command()
-                .try_get_matches_from(["carbon", "ledger", "import", "l", "f", "--batch", "0"])
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn import_totals_fold_batches_and_stop_at_an_error() {
-        let mut t = ImportTotals::default();
-        assert!(t.add(&json!({"lines": 3, "imported": 2, "skipped_count": 1, "first_seq": 5, "last_seq": 6, "error": null})));
-        assert!(!t.add(&json!({"lines": 4, "imported": 1, "skipped_count": 0, "first_seq": 7, "last_seq": 7, "error": {"line": 9, "message": "bad kind"}})));
-        assert_eq!(
-            t,
-            ImportTotals {
-                lines: 7,
-                imported: 3,
-                skipped: 1,
-                first_seq: Some(5),
-                last_seq: Some(7),
-                error: Some((9, "bad kind".into())),
-            }
-        );
-        assert_eq!(t.json(false)["ok"], json!(false));
-    }
-
-    #[test]
     fn clap_definition_is_valid() {
         Cli::command().debug_assert();
     }
@@ -6740,7 +5783,7 @@ mod tests {
     fn a_token_is_never_an_argument() {
         assert!(
             Cli::command()
-                .try_get_matches_from(["carbon", "--token", "x", "ground"])
+                .try_get_matches_from(["carbon", "--token", "x", "tools"])
                 .is_err()
         );
     }
