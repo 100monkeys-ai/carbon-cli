@@ -56,7 +56,7 @@
         }
       ],
       "command": "carbon auth status",
-      "json": "fields:server,profile,workspace,token_source,keychain_error,oauth_expires_at,carbon,mcp_api,grant?,via?,server_mcp_api?,compat?,tools?,authenticated?",
+      "json": "fields:server,profile,workspace,token_source,keychain_error,oauth_expires_at,carbon,mcp_api,grant?,via?,server_mcp_api?,compat?,tools?,authenticated?,seat?,session?",
       "json_checked": true
     },
     {

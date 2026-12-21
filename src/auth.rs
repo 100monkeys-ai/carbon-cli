@@ -331,12 +331,20 @@ pub async fn keychain_delete(server: &str, profile: Option<&str>) -> Result<bool
 }
 
 /// A token exchanged under a grant-backed profile's seat grant (Carbon Forge
-/// ADR-0227 D5), held with its expiry (Unix seconds). It is never a refresh
-/// token: when it nears its expiry the profile exchanges again.
+/// ADR-0227 D5), held with its expiry (Unix seconds), the grant it was
+/// exchanged under, and the seat and session the exchange answered. It is
+/// never a refresh token: when it nears its expiry the profile exchanges
+/// again.
 #[derive(Debug, Clone)]
 pub struct Held {
     pub token: Token,
     pub expires_at: i64,
+    /// The seat grant it was exchanged under (zaru ITEM-1041).
+    pub grant: String,
+    /// The seat the exchange answered (zaru ITEM-1064).
+    pub seat: Option<String>,
+    /// The session the exchange opened or resumed on that seat.
+    pub session: Option<String>,
 }
 
 impl Held {
@@ -351,20 +359,47 @@ pub fn held_account(server: &str, profile: &str) -> String {
     format!("{}#exchanged", account(server, Some(profile)))
 }
 
-/// The token a grant-backed profile holds, if the keychain has one. A
-/// keychain that is off, unreadable or holding something else holds none:
-/// the profile then exchanges.
-pub async fn held_get(server: &str, profile: &str) -> Option<Held> {
+/// What the keychain keeps for a held token.
+pub fn held_secret(held: &Held) -> String {
+    serde_json::json!({
+        "access_token": held.token.expose(),
+        "expires_at": held.expires_at,
+        "grant": held.grant,
+        "seat": held.seat,
+        "session": held.session,
+    })
+    .to_string()
+}
+
+/// A kept held token, taken only under the grant it was exchanged under
+/// (zaru ITEM-1041): a profile pointed at another grant, or a token kept
+/// before the grant was kept with it, holds none and exchanges again.
+pub fn held_from(raw: &str, grant: &str) -> Option<Held> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let kept = v.get("grant")?.as_str()?;
+    if !kept.eq_ignore_ascii_case(grant) {
+        return None;
+    }
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    Some(Held {
+        token: Token::new(v.get("access_token")?.as_str()?).ok()?,
+        expires_at: v.get("expires_at")?.as_i64()?,
+        grant: kept.to_string(),
+        seat: text("seat"),
+        session: text("session"),
+    })
+}
+
+/// The token a grant-backed profile holds under `grant`, if the keychain
+/// has one. A keychain that is off, unreadable or holding something else,
+/// or another grant's token, holds none: the profile then exchanges.
+pub async fn held_get(server: &str, profile: &str, grant: &str) -> Option<Held> {
     if !keychain_enabled() {
         return None;
     }
     let acct = held_account(server, profile);
     let raw = bounded(move || OsKeychain.get(&acct)).await.ok()??;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    Some(Held {
-        token: Token::new(v.get("access_token")?.as_str()?).ok()?,
-        expires_at: v.get("expires_at")?.as_i64()?,
-    })
+    held_from(&raw, grant)
 }
 
 /// Keep a grant-backed profile's exchanged token; a keychain that is off or
@@ -374,9 +409,7 @@ pub async fn held_set(server: &str, profile: &str, held: &Held) {
         return;
     }
     let acct = held_account(server, profile);
-    let secret =
-        serde_json::json!({"access_token": held.token.expose(), "expires_at": held.expires_at})
-            .to_string();
+    let secret = held_secret(held);
     let _ = bounded(move || OsKeychain.set(&acct, &secret)).await;
 }
 
@@ -475,9 +508,45 @@ mod tests {
         let held = super::Held {
             token: super::Token::new("t").unwrap(),
             expires_at: 1000,
+            grant: "g".to_string(),
+            seat: None,
+            session: None,
         };
         assert!(held.fresh(939));
         assert!(!held.fresh(940));
+    }
+
+    /// zaru ITEM-1041: a held token is taken only under the grant it was
+    /// exchanged under, so a profile pointed at a new grant exchanges again
+    /// instead of acting with the old grant's token. ITEM-1064: it keeps the
+    /// seat and session the exchange answered.
+    #[test]
+    fn a_held_token_is_taken_only_under_the_grant_it_was_exchanged_under() {
+        const OLD: &str = "6f1c2a3b-0000-4000-8000-0000000000a1";
+        const NEW: &str = "6f1c2a3b-0000-4000-8000-0000000000a2";
+        let held = super::Held {
+            token: super::Token::new("t").unwrap(),
+            expires_at: 1000,
+            grant: OLD.to_string(),
+            seat: Some("worker-5".to_string()),
+            session: Some("6f1c2a3b-0000-4000-8000-0000000000d4".to_string()),
+        };
+        let raw = super::held_secret(&held);
+        let back = super::held_from(&raw, OLD).expect("taken under its own grant");
+        assert_eq!(back.token.expose(), "t");
+        assert_eq!(back.expires_at, 1000);
+        assert_eq!(back.seat.as_deref(), Some("worker-5"));
+        assert_eq!(
+            back.session.as_deref(),
+            Some("6f1c2a3b-0000-4000-8000-0000000000d4")
+        );
+        assert!(
+            super::held_from(&raw, NEW).is_none(),
+            "another grant's token"
+        );
+        // A token held before the grant was kept with it names no grant: never taken.
+        let before = r#"{"access_token":"t","expires_at":1000}"#;
+        assert!(super::held_from(before, OLD).is_none());
     }
 
     use super::*;

@@ -1560,30 +1560,30 @@ impl Ctx {
     }
 
     /// A grant-backed profile's client and the token it acts with (carbon-scm
-    /// spec R13.16, R13.17): the token it holds while more than a minute is
-    /// left, else one exchanged now. A held token the server refuses is
-    /// dropped and exchanged for once.
-    async fn grant_client(&self, server: &str, grant: &str) -> Result<(McpClient, auth::Token)> {
-        let make = |token: auth::Token| -> Result<(McpClient, auth::Token)> {
+    /// spec R13.16, R13.17): the token it holds under this grant while more
+    /// than a minute is left, else one exchanged now. A held token the server
+    /// refuses is dropped and exchanged for once.
+    async fn grant_client(&self, server: &str, grant: &str) -> Result<(McpClient, auth::Held)> {
+        let make = |held: auth::Held| -> Result<(McpClient, auth::Held)> {
             let client = McpClient::new(ClientOptions {
                 endpoint: server.to_string(),
-                token: Some(token.clone()),
+                token: Some(held.token.clone()),
                 debug: self.debug,
                 ignore_version: self.ignore_version,
             })?;
-            Ok((client, token))
+            Ok((client, held))
         };
-        if let Some(held) = auth::held_get(server, &self.profile)
+        if let Some(held) = auth::held_get(server, &self.profile, grant)
             .await
             .filter(|h| h.fresh(crate::oauth::now()))
         {
             if self.debug {
                 eprintln!("# server {server}; the token held under seat grant {grant}");
             }
-            let (client, token) = make(held.token)?;
+            let (client, held) = make(held)?;
             let checked = client.initialize().await.map(|_| ());
             match checked {
-                Ok(()) => return Ok((client, token)),
+                Ok(()) => return Ok((client, held)),
                 Err(e) if e.is_auth() => {
                     auth::held_delete(server, &self.profile).await;
                 }
@@ -1591,7 +1591,7 @@ impl Ctx {
             }
         }
         let held = exchange(self, server, grant).await?;
-        make(held.token)
+        make(held)
     }
 
     async fn session_in(&self, workspace: String) -> Result<Session> {
@@ -2167,7 +2167,13 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             }
             if check {
                 let client = match &grant {
-                    Some(g) => ctx.grant_client(&server, g).await?.0,
+                    Some(g) => {
+                        // zaru ITEM-1064: which seat and session the profile holds.
+                        let (client, held) = ctx.grant_client(&server, g).await?;
+                        v["seat"] = json!(held.seat);
+                        v["session"] = json!(held.session);
+                        client
+                    }
                     None => McpClient::new(ClientOptions {
                         endpoint: server.clone(),
                         token: resolved.clone().for_request(&server)?,
@@ -2199,6 +2205,12 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                         "seat grant: {g}, exchanged with the credential of `{}`\n",
                         ctx.settings.via()
                     ));
+                    if let Some(session) = v.get("session").and_then(Value::as_str) {
+                        s.push_str(&format!(
+                            "seat: {}, session {session}\n",
+                            v.get("seat").and_then(Value::as_str).unwrap_or("(unnamed)")
+                        ));
+                    }
                 }
                 if let Some(t) = resolved.oauth_expires_at {
                     let left = t - crate::oauth::now();
@@ -4008,7 +4020,8 @@ async fn child_with_carbon_env(
         );
     }
     if let Some(grant) = ctx.settings.grant.as_deref() {
-        let (_, token) = ctx.grant_client(&server, grant).await?;
+        let (_, held) = ctx.grant_client(&server, grant).await?;
+        let token = held.token;
         let mut cmd = std::process::Command::new(program);
         cmd.env(auth::TOKEN_ENV, token.expose())
             .env("CARBON_SERVER", &server)
@@ -4210,9 +4223,31 @@ async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
         .get("expires_in")
         .and_then(Value::as_i64)
         .ok_or_else(|| anyhow!("tokens.exchange answered no expires_in"))?;
+    // zaru ITEM-1064: a seat grant's token acts only seated. An exchange
+    // that opened or resumed no session on the grant's seat is refused, and
+    // its token is not kept.
+    let Some(session) = v
+        .get("session")
+        .and_then(|s| s.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        bail!(
+            "The profile `{}` cannot act: the exchange under seat grant {grant} opened no session on its seat, and nothing runs unseated. Check the seat's sessions (`seats.sessions`) and its session cap, then try again.",
+            ctx.profile
+        );
+    };
+    let seat = v
+        .get("grant")
+        .and_then(|g| g.get("seat"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let held = auth::Held {
         token: auth::Token::new(access)?,
         expires_at: crate::oauth::now() + expires_in,
+        grant: grant.to_string(),
+        seat,
+        session: Some(session.to_string()),
     };
     auth::held_set(server, &ctx.profile, &held).await;
     Ok(held)
@@ -4489,7 +4524,7 @@ fn quiet_client(ctx: &Ctx, server: &str, token: auth::Token) -> Result<McpClient
 #[cfg(unix)]
 async fn parent_token(ctx: &Ctx, server: &str, grant: &str, force: bool) -> Result<auth::Held> {
     if !force {
-        if let Some(h) = auth::held_get(server, &ctx.profile)
+        if let Some(h) = auth::held_get(server, &ctx.profile, grant)
             .await
             .filter(|h| h.fresh(crate::oauth::now()))
         {

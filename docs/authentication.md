@@ -91,13 +91,16 @@ refused. A via profile cannot itself be grant-backed, and cannot be deleted
 while a grant-backed profile names it.
 
 Each exchange opens a session on the grant's seat, labelled with the
-profile's name. It records the client (`carbon <version>`), and the harness and
+profile's name. An exchange that answers no session is refused and its token
+is not kept: nothing runs unseated under a seat grant. `carbon --profile
+worker-5 auth status --check` names the seat and session the profile holds. It records the client (`carbon <version>`), and the harness and
 model the agent runs when `CARBON_HARNESS` and `CARBON_MODEL` name them, for
 example `CARBON_HARNESS=claude-code CARBON_MODEL=claude-opus-5-5`.
 
 The exchanged token is kept in the OS keychain, under the profile's account
-followed by `#exchanged`, with its expiry; it is used while more than a
-minute is left, and exchanged again after. Nothing renews it: there is no
+followed by `#exchanged`, with its expiry and the grant it was exchanged
+under; it is used while more than a minute is left and the profile still
+names that grant, and exchanged again otherwise. Nothing renews it: there is no
 refresh token. A held token the server refuses is dropped and exchanged for
 once. `auth logout` on a grant-backed profile drops the held token and leaves
 the via profile signed in.

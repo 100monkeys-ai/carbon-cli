@@ -2598,6 +2598,90 @@ async fn a_grant_exchange_records_the_harness_model_and_client() {
     );
 }
 
+/// zaru ITEM-1064: an exchange under a seat grant that answers no session
+/// is refused: nothing runs unseated, and the token is not kept.
+#[tokio::test]
+async fn an_exchange_that_opens_no_session_is_refused_and_nothing_runs_unseated() {
+    let mock = Mock::builder()
+        .tools(&{
+            let mut t = CARBON_TOOLS.to_vec();
+            t.push("tokens.exchange");
+            t
+        })
+        .accept(&[MINTED])
+        .start(move |_, _| {
+            handler(move |name, args| match name {
+                "tokens.exchange" => Reply::Json(json!({
+                    "access_token": MINTED,
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "grant": {"id": GRANT, "seat": null},
+                    "session": null
+                })),
+                _ => Reply::Json(json!({"tool": name, "arguments": args})),
+            })
+        })
+        .await;
+    let (_tmp, cfg) = grant_config(&mock.url);
+    let r = carbon(
+        "unused",
+        &["--profile", "worker-5", "lane", "get", "x"],
+        &[("CARBON_CONFIG", cfg.as_str()), ("CARBON_SERVER", "")],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr.contains(&format!(
+            "The profile `worker-5` cannot act: the exchange under seat grant {GRANT} opened no session on its seat, and nothing runs unseated."
+        )),
+        "{}",
+        r.stderr
+    );
+    let names: Vec<String> = mock.tool_calls().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["tokens.exchange"]);
+    assert!(!r.stdout.contains(MINTED) && !r.stderr.contains(MINTED));
+}
+
+/// zaru ITEM-1064: `auth status --check` says which seat and session a
+/// grant-backed profile holds.
+#[tokio::test]
+async fn auth_status_says_which_seat_and_session_a_grant_profile_holds() {
+    let mock = grant_server(None).await;
+    let (_tmp, cfg) = grant_config(&mock.url);
+    let env = [("CARBON_CONFIG", cfg.as_str()), ("CARBON_SERVER", "")];
+    let r = carbon(
+        "unused",
+        &["--profile", "worker-5", "auth", "status", "--check"],
+        &env,
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout
+            .contains("seat: worker-5, session 6f1c2a3b-0000-4000-8000-0000000000d4\n"),
+        "{}",
+        r.stdout
+    );
+    let r = carbon(
+        "unused",
+        &[
+            "--profile",
+            "worker-5",
+            "--json",
+            "auth",
+            "status",
+            "--check",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["seat"], "worker-5");
+    assert_eq!(v["session"], "6f1c2a3b-0000-4000-8000-0000000000d4");
+    assert!(!r.stdout.contains(MINTED) && !r.stdout.contains(TOKEN));
+}
+
 #[tokio::test]
 async fn a_refused_exchange_names_the_grant_and_never_falls_back() {
     let revoked = grant_server(Some((
