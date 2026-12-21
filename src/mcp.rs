@@ -11,7 +11,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::StatusCode;
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
@@ -91,6 +94,50 @@ mod notices {
 /// separate (`CARGO_PKG_VERSION`): a CLI release need not change the API, and
 /// an API version is not bumped for a CLI change.
 pub const MCP_API_VERSION: &str = crate::mcp_api_version!();
+
+/// The most seconds one command waits out the server's rate limit (HTTP 429)
+/// in all (zaru ITEM-1071); `0` never waits.
+pub const RATE_LIMIT_WAIT_ENV: &str = "CARBON_RATE_LIMIT_WAIT";
+/// The bound on waiting out rate limits unless `CARBON_RATE_LIMIT_WAIT` sets one.
+pub const RATE_LIMIT_WAIT_DEFAULT_SECS: u64 = 60;
+
+/// How long one command may wait out rate limits in all.
+fn rate_limit_budget() -> Duration {
+    let secs = std::env::var(RATE_LIMIT_WAIT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.min(3600))
+        .unwrap_or(RATE_LIMIT_WAIT_DEFAULT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// The wait before retry `attempt` (from 0) of a rate-limited request: what
+/// the server asked, at least a second, doubled on each retry, at most 30 s.
+pub(crate) fn rate_limit_delay(after: Option<u64>, attempt: u32) -> Duration {
+    let base = after.unwrap_or(1).max(1);
+    Duration::from_secs(base.saturating_mul(1u64 << attempt.min(16)).min(30))
+}
+
+/// The seconds a 429 asks to wait: its `Retry-After` header, else the
+/// JSON-RPC error's `data.retryAfterSec`, as Carbon Forge answers it.
+pub(crate) fn retry_after_of(header: Option<&str>, body: &str) -> Option<u64> {
+    header.and_then(|h| h.trim().parse().ok()).or_else(|| {
+        serde_json::from_str::<Value>(body)
+            .ok()?
+            .pointer("/error/data/retryAfterSec")?
+            .as_u64()
+    })
+}
+
+/// Up to a quarter second more, so agents sharing one token do not all
+/// retry at the same instant.
+fn jitter() -> Duration {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    Duration::from_millis(u64::from(n % 250))
+}
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
@@ -519,23 +566,61 @@ impl McpClient {
     }
 
     async fn post(&self, body: &Value, expect: Option<u64>) -> Result<Option<Value>, McpError> {
-        let headers = self.headers()?;
-        if self.opts.debug {
-            eprint!(
-                "> POST {}\n{}> {}\n",
-                self.opts.endpoint,
-                describe_headers(&headers, "> "),
-                body
+        // zaru ITEM-1071: a 429 is the server's rate limit, answered before
+        // the request reaches any tool (its JSON-RPC id is null), so it is
+        // sent again after the wait the server asks, within the bound.
+        let budget = rate_limit_budget();
+        let mut waited = Duration::ZERO;
+        let mut attempt = 0u32;
+        let mut resp = loop {
+            let headers = self.headers()?;
+            if self.opts.debug {
+                eprint!(
+                    "> POST {}\n{}> {}\n",
+                    self.opts.endpoint,
+                    describe_headers(&headers, "> "),
+                    body
+                );
+            }
+            let resp = self
+                .http
+                .post(&self.opts.endpoint)
+                .headers(headers)
+                .body(body.to_string())
+                .send()
+                .await
+                .map_err(|e| McpError::Transport(e.to_string()))?;
+            if resp.status() != StatusCode::TOO_MANY_REQUESTS {
+                break resp;
+            }
+            let header = resp
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let text = resp.text().await.unwrap_or_default();
+            let delay = rate_limit_delay(retry_after_of(header.as_deref(), &text), attempt);
+            if budget.is_zero() || waited + delay > budget {
+                let mut said = truncate(text.trim(), 2000);
+                if !waited.is_zero() {
+                    said.push_str(&format!(
+                        " (gave up after waiting {} s in all for the rate limit; {RATE_LIMIT_WAIT_ENV} sets the bound)",
+                        waited.as_secs()
+                    ));
+                }
+                return Err(McpError::Http {
+                    status: 429,
+                    body: said,
+                });
+            }
+            eprintln!(
+                "carbon: the server is rate limiting this token (HTTP 429); trying again in {} s",
+                delay.as_secs()
             );
-        }
-        let mut resp = self
-            .http
-            .post(&self.opts.endpoint)
-            .headers(headers)
-            .body(body.to_string())
-            .send()
-            .await
-            .map_err(|e| McpError::Transport(e.to_string()))?;
+            tokio::time::sleep(delay + jitter()).await;
+            waited += delay;
+            attempt += 1;
+        };
         let status = resp.status();
         if let Some(sid) = resp
             .headers()
@@ -854,6 +939,30 @@ impl SseParser {
 
 #[cfg(test)]
 mod tests {
+    /// zaru ITEM-1071: a 429 waits what the server asks, at least a second,
+    /// doubling on each retry up to 30 seconds.
+    #[test]
+    fn a_rate_limit_waits_what_the_server_asks_and_doubles() {
+        use std::time::Duration;
+        let d = |after: Option<u64>, attempt: u32| super::rate_limit_delay(after, attempt);
+        assert_eq!(d(Some(1), 0), Duration::from_secs(1));
+        assert_eq!(d(Some(1), 1), Duration::from_secs(2));
+        assert_eq!(d(Some(1), 3), Duration::from_secs(8));
+        assert_eq!(d(Some(5), 0), Duration::from_secs(5));
+        assert_eq!(d(None, 0), Duration::from_secs(1));
+        assert_eq!(d(Some(0), 0), Duration::from_secs(1));
+        assert_eq!(d(Some(1), 10), Duration::from_secs(30));
+        assert_eq!(
+            super::retry_after_of(
+                None,
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32005,"message":"Per-token MCP rate limit exceeded.","data":{"retryAfterSec":3}}}"#
+            ),
+            Some(3)
+        );
+        assert_eq!(super::retry_after_of(Some("7"), "not json"), Some(7));
+        assert_eq!(super::retry_after_of(None, "not json"), None);
+    }
+
     use super::*;
 
     #[test]

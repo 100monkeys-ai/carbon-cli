@@ -47,6 +47,10 @@ pub const READS_ENV: &[(&str, &str)] = &[
         "the systemd-creds program the file store encrypts with; `off` stores plaintext files (mode 0600)",
     ),
     (
+        "CARBON_RATE_LIMIT_WAIT",
+        "seconds one command may wait out the server's rate limit (HTTP 429) in all; 60 by default, 0 never waits",
+    ),
+    (
         "CARBON_KEYCHAIN_TIMEOUT",
         "seconds one OS keychain call may take before carbon stops, saying how to unlock it; 10 by default",
     ),

@@ -291,6 +291,18 @@ password on stdin), or pass the token in `CARBON_TOKEN` or with
 `--token-stdin` and set `CARBON_KEYRING=off`. A keychain that stalls never
 turns into the file store by itself: the error names the setting that does.
 
+### Rate limits
+
+Carbon Forge limits the calls each token makes. A call over the limit is
+answered HTTP 429 before it reaches any tool, with how long to wait; carbon
+says so on stderr (`carbon: the server is rate limiting this token (HTTP 429);
+trying again in 1 s`), waits that long, doubling on each retry up to 30
+seconds, and sends it again. It waits at most 60 seconds in all for one
+command (`CARBON_RATE_LIMIT_WAIT` sets another bound; `0` never waits), then
+stops with exit 1 and says it gave up. Agents that share one profile share its
+token's limit unless each acts in its own session (`--session`, above), whose
+limit is its own.
+
 ### The file store
 
 On a machine with no desktop session, a keyring daemon that restarts comes

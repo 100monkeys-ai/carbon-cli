@@ -2440,6 +2440,69 @@ async fn exec_tells_the_child_its_profile() {
     assert!(!r.stdout.contains(TOKEN) && !r.stderr.contains(TOKEN));
 }
 
+// ------------------------------------------------ rate limits (zaru ITEM-1071)
+
+#[tokio::test]
+async fn a_rate_limited_request_waits_as_the_server_asks_and_goes_on() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .rate_limit(2)
+        .start(|_, _| echo())
+        .await;
+    let r = carbon(&mock.url, &["-w", "w-1", "lane", "get", "x"], &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(mock.limited(), 2);
+    assert_eq!(
+        r.stderr
+            .matches("carbon: the server is rate limiting this token (HTTP 429); trying again in ")
+            .count(),
+        2,
+        "{}",
+        r.stderr
+    );
+    // The call itself reached the server once.
+    let calls: Vec<String> = mock.tool_calls().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(calls, ["lanes.get"]);
+}
+
+#[tokio::test]
+async fn a_rate_limit_that_outlasts_the_wait_stops_saying_so() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .rate_limit(1000)
+        .start(|_, _| echo())
+        .await;
+    let started = std::time::Instant::now();
+    let r = carbon(
+        &mock.url,
+        &["-w", "w-1", "lane", "get", "x"],
+        &[("CARBON_RATE_LIMIT_WAIT", "2")],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        r.stderr.contains("HTTP 429") && r.stderr.contains("gave up after waiting"),
+        "{}",
+        r.stderr
+    );
+    // CARBON_RATE_LIMIT_WAIT=0 never waits.
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .rate_limit(1)
+        .start(|_, _| echo())
+        .await;
+    let r = carbon(
+        &mock.url,
+        &["-w", "w-1", "lane", "get", "x"],
+        &[("CARBON_RATE_LIMIT_WAIT", "0")],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(mock.limited(), 1);
+    assert!(!r.stderr.contains("trying again"), "{}", r.stderr);
+}
+
 // ------------------------------------------------ the file token store (zaru ITEM-1069)
 
 /// [`carbon`] with `input` on standard input.

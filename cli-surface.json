@@ -2397,6 +2397,7 @@
       "CARBON_KEYCHAIN_TIMEOUT": "seconds one OS keychain call may take before carbon stops, saying how to unlock it; 10 by default",
       "CARBON_KEYRING": "`off` keeps carbon away from the OS keychain; `file` keeps tokens in the file store instead, whatever a profile's token_store says",
       "CARBON_PROFILE": "named by the parser (an option's value)",
+      "CARBON_RATE_LIMIT_WAIT": "seconds one command may wait out the server's rate limit (HTTP 429) in all; 60 by default, 0 never waits",
       "CARBON_SERVER": "named by the parser (an option's value)",
       "CARBON_SESSION": "named by the parser (an option's value)",
       "CARBON_SITE_URL": "the site serving the release index, API catalogs and CLI surfaces (default https://carbon-scm.com)",

@@ -49,12 +49,15 @@ struct St {
     blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     accepted: Arc<Vec<String>>,
     revoked: Arc<Mutex<Vec<String>>>,
+    limit: Arc<Mutex<usize>>,
+    limited: Arc<Mutex<usize>>,
 }
 
 pub struct Mock {
     pub url: String,
     pub base: String,
     seen: Arc<Mutex<Vec<Seen>>>,
+    limited: Arc<Mutex<usize>>,
     blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 }
 
@@ -67,6 +70,7 @@ pub struct Builder {
     server_info_version: Option<String>,
     accepted: Vec<String>,
     revoked: Arc<Mutex<Vec<String>>>,
+    limit: usize,
 }
 
 impl Default for Builder {
@@ -82,6 +86,7 @@ impl Default for Builder {
             server_info_version: Some("1.0.0".to_string()),
             accepted: Vec::new(),
             revoked: Arc::new(Mutex::new(Vec::new())),
+            limit: 0,
         }
     }
 }
@@ -117,6 +122,14 @@ impl Builder {
         self.revoked = revoked;
         self
     }
+    /// zaru ITEM-1071: the first `n` requests are answered HTTP 429, as
+    /// Carbon Forge's per-token rate limit answers them, before the server
+    /// sees them.
+    pub fn rate_limit(mut self, n: usize) -> Self {
+        self.limit = n;
+        self
+    }
+
     pub fn sse(mut self, sse: bool) -> Self {
         self.sse = sse;
         self
@@ -147,6 +160,7 @@ impl Builder {
         let base = format!("http://{addr}");
         let blobs = Arc::new(Mutex::new(HashMap::new()));
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let limited = Arc::new(Mutex::new(0));
         let st = St {
             seen: seen.clone(),
             tools: Arc::new(self.tools),
@@ -159,6 +173,8 @@ impl Builder {
             blobs: blobs.clone(),
             accepted: Arc::new(self.accepted),
             revoked: self.revoked,
+            limit: Arc::new(Mutex::new(self.limit)),
+            limited: limited.clone(),
         };
         let app = Router::new()
             .route("/api/mcp", post(mcp))
@@ -171,6 +187,7 @@ impl Builder {
             url: format!("{base}/api/mcp"),
             base,
             seen,
+            limited,
             blobs,
         }
     }
@@ -188,6 +205,11 @@ impl Mock {
             .unwrap()
             .insert(key.to_string(), bytes.to_vec());
         format!("{}/blob/{key}", self.base)
+    }
+
+    /// How many requests were answered HTTP 429.
+    pub fn limited(&self) -> usize {
+        *self.limited.lock().unwrap()
     }
 
     pub fn requests(&self) -> Vec<Seen> {
@@ -258,6 +280,19 @@ fn reply(st: &St, msg: Value, extra: Option<(&str, &str)>) -> Response {
 }
 
 async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response {
+    {
+        let mut left = st.limit.lock().unwrap();
+        if *left > 0 {
+            *left -= 1;
+            *st.limited.lock().unwrap() += 1;
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32005,"message":"Per-token MCP rate limit exceeded.","data":{"requestId":"r-429","retryAfterSec":1}}}"#,
+            )
+                .into_response();
+        }
+    }
     let msg: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
