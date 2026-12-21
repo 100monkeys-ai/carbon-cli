@@ -9,8 +9,7 @@
     "templates": []
   },
   "server": {
-    "name": "carbon-forge",
-    "version": "4.0.0"
+    "name": "carbon-scm-spec"
   },
   "tools": [
     {

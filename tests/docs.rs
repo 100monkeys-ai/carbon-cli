@@ -122,6 +122,19 @@ fn the_catalog_is_exactly_the_scm_tools() {
     );
 }
 
+/// carbon-scm DEC-4 CLAUSE-107 (ADR-0004 D6, Update of 2026-12-20; ADR-0009,
+/// Update of the same date, second; zaru ITEM-1057): the catalog this carbon
+/// carries is the output of carbon-scm.com's `scripts/spec-catalog.mjs` over
+/// the specification, where each SCM tool is stated in a `carbon-tool` block,
+/// never a capture from a server. The generator names itself as the server.
+#[test]
+fn the_catalog_is_the_one_the_specification_generates() {
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root().join("api/catalog.json")).unwrap())
+            .unwrap();
+    assert_eq!(v["server"], serde_json::json!({"name": "carbon-scm-spec"}));
+}
+
 /// Carbon MCP API 4.0.0 (carbon-scm ADR-0016, DEC-16; the coordinator's
 /// MAJOR for batch 12): the catalog this carbon carries, pinned by its hash,
 /// as nuclear-notes serves it. A person accepts every seat an agent makes or

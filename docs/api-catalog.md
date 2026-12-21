@@ -12,14 +12,18 @@ serves, and marks no other tool so (D2). Anything else a server offers is that
 server's own, documented and versioned by it; `carbon call` reaches it, and an
 [extension](extensions.md) may wrap it. `carbon` keeps the API as one
 canonical JSON document, [`api/catalog.json`](https://github.com/100monkeys-ai/carbon-cli/blob/main/api/catalog.json),
-and carbon-scm.com publishes it at
+which is not captured from any server: it is the output of carbon-scm.com's
+`scripts/spec-catalog.mjs` over the specification, where each SCM tool is
+stated in a `carbon-tool` block and the API version in a `carbon-api` block
+(carbon-scm ADR-0004 D6 and ADR-0009, Updates of 2026-12-20). carbon-scm.com
+publishes the same catalog at
 [`/api/carbon-mcp-api.json`](https://carbon-scm.com/api/carbon-mcp-api.json)
 with a [browsable reference](https://carbon-scm.com/docs/api).
 
 ## Capture, check, compare
 
 ```sh
-carbon api catalog -o api/catalog.json   # capture the tools the server marks as the API
+carbon api catalog -o served.json       # capture the tools the server marks as the API
 carbon api verify api/catalog.json       # offline: format, canonical form, hash, the SCM tools, version
 carbon api diff api/catalog.json         # against the server now: + added, - removed, ~ changed
 ```
