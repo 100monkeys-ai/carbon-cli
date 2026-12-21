@@ -498,8 +498,10 @@ fn move_accounts(
 }
 
 /// `carbon auth migrate --to <store>`: move a profile's sign-in and the token
-/// it holds under a seat grant between the OS keychain and the file store.
-/// Answers what moved, by `sign_in` or `held`, with each fingerprint.
+/// it holds under a seat grant between the OS keychain and the file store,
+/// each named session's with it (zaru ITEM-1065). Answers what moved, by
+/// `sign_in`, `held` or `sessions` (the list of named sessions), with each
+/// fingerprint.
 pub async fn migrate(server: &str, profile: &str, to: StoreKind) -> Result<Vec<(String, String)>> {
     let (verb, from) = match to {
         StoreKind::File => ("reads", StoreKind::Keychain),
@@ -513,17 +515,35 @@ pub async fn migrate(server: &str, profile: &str, to: StoreKind) -> Result<Vec<(
         );
     }
     let sign_in = account(server, Some(profile));
-    let held = held_account(server, profile);
-    let accounts = vec![sign_in.clone(), held];
+    let index = sessions_account(server, profile);
     let file = FileStore::from_env()?;
-    let moved = bounded(move || match from {
-        StoreKind::Keychain => move_accounts(&OsKeychain, &file, &accounts),
-        _ => move_accounts(&file, &OsKeychain, &accounts),
+    let (srv, prof) = (server.to_string(), profile.to_string());
+    let (first, list) = (sign_in.clone(), index.clone());
+    let moved = bounded(move || {
+        let (src, dst): (&dyn CredStore, &dyn CredStore) = match from {
+            StoreKind::Keychain => (&OsKeychain, &file),
+            _ => (&file, &OsKeychain),
+        };
+        let mut accounts = vec![first, held_account(&srv, &prof, None)];
+        for s in sessions_in(src, &srv, &prof)? {
+            accounts.push(held_account(&srv, &prof, Some(&s)));
+        }
+        accounts.push(list);
+        move_accounts(src, dst, &accounts)
     })
     .await?;
     Ok(moved
         .into_iter()
-        .map(|(a, f)| (if a == sign_in { "sign_in" } else { "held" }.to_string(), f))
+        .map(|(a, f)| {
+            let what = if a == sign_in {
+                "sign_in"
+            } else if a == index {
+                "sessions"
+            } else {
+                "held"
+            };
+            (what.to_string(), f)
+        })
         .collect())
 }
 
@@ -540,6 +560,32 @@ pub fn check_profile(name: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// zaru ITEM-1065: a session name (`--session`, CARBON_SESSION) is 1 to 31
+/// lowercase letters, digits and dashes, so `<profile>/<name>` stays within
+/// a session label's 64 characters.
+pub fn check_session(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 31
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !ok {
+        bail!(
+            "the session {name:?} is refused. A session name is 1 to 31 lowercase letters, digits and dashes."
+        );
+    }
+    Ok(())
+}
+
+/// The session label a grant-backed profile exchanges with (carbon-scm spec
+/// R13.16): the profile's name, or `<profile>/<session>` for a named session.
+pub fn session_label(profile: &str, session: Option<&str>) -> String {
+    match session {
+        Some(s) => format!("{profile}/{s}"),
+        None => profile.to_string(),
+    }
 }
 
 /// A named profile, or `None` for the default one.
@@ -759,9 +805,93 @@ impl Held {
     }
 }
 
-/// The keychain account a grant-backed profile keeps its held token under.
-pub fn held_account(server: &str, profile: &str) -> String {
-    format!("{}#exchanged", account(server, Some(profile)))
+/// The keychain account a grant-backed profile keeps its held token under,
+/// one for the profile's own session and one for each named session
+/// (zaru ITEM-1065).
+pub fn held_account(server: &str, profile: &str, session: Option<&str>) -> String {
+    match session {
+        Some(s) => format!("{}#session={s}#exchanged", account(server, Some(profile))),
+        None => format!("{}#exchanged", account(server, Some(profile))),
+    }
+}
+
+/// The keychain account listing the named sessions a profile holds tokens
+/// for, one a line, so removing the profile's held tokens finds them all.
+fn sessions_account(server: &str, profile: &str) -> String {
+    format!("{}#sessions", account(server, Some(profile)))
+}
+
+fn sessions_in(store: &dyn CredStore, server: &str, profile: &str) -> Result<Vec<String>> {
+    Ok(store
+        .get(&sessions_account(server, profile))?
+        .map(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .filter(|l| check_session(l).is_ok())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn held_get_in(
+    store: &dyn CredStore,
+    server: &str,
+    profile: &str,
+    session: Option<&str>,
+    grant: &str,
+) -> Result<Option<Held>> {
+    Ok(store
+        .get(&held_account(server, profile, session))?
+        .and_then(|raw| held_from(&raw, grant)))
+}
+
+fn held_set_in(
+    store: &dyn CredStore,
+    server: &str,
+    profile: &str,
+    session: Option<&str>,
+    held: &Held,
+) -> Result<()> {
+    if let Some(s) = session {
+        let mut names = sessions_in(store, server, profile)?;
+        if !names.iter().any(|n| n == s) {
+            names.push(s.to_string());
+            store.set(&sessions_account(server, profile), &names.join("\n"))?;
+        }
+    }
+    store.set(&held_account(server, profile, session), &held_secret(held))
+}
+
+fn held_delete_in(
+    store: &dyn CredStore,
+    server: &str,
+    profile: &str,
+    session: Option<&str>,
+) -> Result<bool> {
+    let removed = store.delete(&held_account(server, profile, session))?;
+    if let Some(s) = session {
+        let names = sessions_in(store, server, profile)?;
+        let rest: Vec<String> = names.iter().filter(|n| *n != s).cloned().collect();
+        if rest.len() != names.len() {
+            if rest.is_empty() {
+                store.delete(&sessions_account(server, profile))?;
+            } else {
+                store.set(&sessions_account(server, profile), &rest.join("\n"))?;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Every held token of a profile: its own session's and each named one's.
+fn held_delete_all_in(store: &dyn CredStore, server: &str, profile: &str) -> Result<bool> {
+    let mut removed = store.delete(&held_account(server, profile, None))?;
+    for s in sessions_in(store, server, profile)? {
+        removed |= store.delete(&held_account(server, profile, Some(&s)))?;
+    }
+    store.delete(&sessions_account(server, profile))?;
+    Ok(removed)
 }
 
 /// What the keychain keeps for a held token.
@@ -798,37 +928,78 @@ pub fn held_from(raw: &str, grant: &str) -> Option<Held> {
 /// The token a grant-backed profile holds under `grant`, if the keychain
 /// has one. A keychain that is off, unreadable or holding something else,
 /// or another grant's token, holds none: the profile then exchanges.
-pub async fn held_get(server: &str, profile: &str, grant: &str) -> Option<Held> {
+pub async fn held_get(
+    server: &str,
+    profile: &str,
+    session: Option<&str>,
+    grant: &str,
+) -> Option<Held> {
     let kind = store_of(Some(profile));
     if kind == StoreKind::Off {
         return None;
     }
-    let acct = held_account(server, profile);
-    let raw = in_store(kind, move |store| store.get(&acct)).await.ok()??;
-    held_from(&raw, grant)
+    let (server, profile, session, grant) = owned(server, profile, session, grant);
+    in_store(kind, move |store| {
+        held_get_in(store, &server, &profile, session.as_deref(), &grant)
+    })
+    .await
+    .ok()?
+}
+
+fn owned(a: &str, b: &str, c: Option<&str>, d: &str) -> (String, String, Option<String>, String) {
+    (
+        a.to_string(),
+        b.to_string(),
+        c.map(str::to_owned),
+        d.to_string(),
+    )
 }
 
 /// Keep a grant-backed profile's exchanged token; a keychain that is off or
 /// refuses it keeps nothing, and the next invocation exchanges again.
-pub async fn held_set(server: &str, profile: &str, held: &Held) {
+pub async fn held_set(server: &str, profile: &str, session: Option<&str>, held: &Held) {
     let kind = store_of(Some(profile));
     if kind == StoreKind::Off {
         return;
     }
-    let acct = held_account(server, profile);
-    let secret = held_secret(held);
-    let _ = in_store(kind, move |store| store.set(&acct, &secret)).await;
+    let (server, profile, session, _) = owned(server, profile, session, "");
+    let held = held.clone();
+    let _ = in_store(kind, move |store| {
+        held_set_in(store, &server, &profile, session.as_deref(), &held)
+    })
+    .await;
 }
 
-/// Drop a grant-backed profile's held token; answers whether one was there.
-pub async fn held_delete(server: &str, profile: &str) -> bool {
+/// Drop the token a grant-backed profile holds for one session (its own,
+/// or a named one); answers whether one was there.
+pub async fn held_delete(server: &str, profile: &str, session: Option<&str>) -> bool {
     let kind = store_of(Some(profile));
     if kind == StoreKind::Off {
         return false;
     }
-    let acct = held_account(server, profile);
+    let (server, profile, session, _) = owned(server, profile, session, "");
     matches!(
-        in_store(kind, move |store| store.delete(&acct)).await,
+        in_store(kind, move |store| {
+            held_delete_in(store, &server, &profile, session.as_deref())
+        })
+        .await,
+        Ok(true)
+    )
+}
+
+/// Drop every token a grant-backed profile holds: its own session's and
+/// each named session's it kept; answers whether any was there.
+pub async fn held_delete_all(server: &str, profile: &str) -> bool {
+    let kind = store_of(Some(profile));
+    if kind == StoreKind::Off {
+        return false;
+    }
+    let (server, profile, _, _) = owned(server, profile, None, "");
+    matches!(
+        in_store(kind, move |store| held_delete_all_in(
+            store, &server, &profile
+        ))
+        .await,
         Ok(true)
     )
 }
@@ -922,8 +1093,13 @@ mod tests {
     #[test]
     fn a_held_token_has_its_own_account_and_a_minute_of_margin() {
         assert_eq!(
-            super::held_account("https://h.example/api/mcp/", "worker-5"),
+            super::held_account("https://h.example/api/mcp/", "worker-5", None),
             "https://h.example/api/mcp#profile=worker-5#exchanged"
+        );
+        // zaru ITEM-1065: a named session holds its own token.
+        assert_eq!(
+            super::held_account("https://h.example/api/mcp/", "worker-5", Some("w-renew")),
+            "https://h.example/api/mcp#profile=worker-5#session=w-renew#exchanged"
         );
         let held = super::Held {
             token: super::Token::new("t").unwrap(),
@@ -1204,6 +1380,46 @@ if [ "$out" = - ]; then printf %s "$r"; else printf %s "$r" >"$out"; fi
         fn delete(&self, account: &str) -> Result<bool> {
             Ok(self.0.lock().unwrap().remove(account).is_some())
         }
+    }
+
+    /// zaru ITEM-1065: each named session's held token is its own entry,
+    /// and removing the profile's held tokens removes every session's the
+    /// profile kept, and the profile's own, and nothing of another profile.
+    #[test]
+    fn every_session_holds_its_own_token_and_all_go_with_the_profile() {
+        let store = MemStore::default();
+        let held = |t: &str| Held {
+            token: Token::new(t).unwrap(),
+            expires_at: 1000,
+            grant: "g".to_string(),
+            seat: None,
+            session: None,
+        };
+        held_set_in(&store, SERVER, "worker-5", None, &held("own")).unwrap();
+        held_set_in(&store, SERVER, "worker-5", Some("w-renew"), &held("renew")).unwrap();
+        held_set_in(&store, SERVER, "worker-5", Some("w-api"), &held("api")).unwrap();
+        held_set_in(&store, SERVER, "worker-5", Some("w-api"), &held("api-2")).unwrap();
+        held_set_in(&store, SERVER, "other", Some("w-renew"), &held("other")).unwrap();
+        let get = |p: &str, s: Option<&str>| {
+            held_get_in(&store, SERVER, p, s, "g")
+                .unwrap()
+                .map(|h| h.token.expose().to_string())
+        };
+        assert_eq!(get("worker-5", None).as_deref(), Some("own"));
+        assert_eq!(get("worker-5", Some("w-renew")).as_deref(), Some("renew"));
+        assert_eq!(get("worker-5", Some("w-api")).as_deref(), Some("api-2"));
+        // One session's logout leaves the others.
+        assert!(held_delete_in(&store, SERVER, "worker-5", Some("w-renew")).unwrap());
+        assert_eq!(get("worker-5", Some("w-renew")), None);
+        assert_eq!(get("worker-5", Some("w-api")).as_deref(), Some("api-2"));
+        held_set_in(&store, SERVER, "worker-5", Some("w-renew"), &held("renew")).unwrap();
+        // The whole profile's: its own and every session's it kept.
+        assert!(held_delete_all_in(&store, SERVER, "worker-5").unwrap());
+        assert_eq!(get("worker-5", None), None);
+        assert_eq!(get("worker-5", Some("w-renew")), None);
+        assert_eq!(get("worker-5", Some("w-api")), None);
+        assert_eq!(get("other", Some("w-renew")).as_deref(), Some("other"));
+        assert!(!held_delete_all_in(&store, SERVER, "worker-5").unwrap());
     }
 
     #[test]

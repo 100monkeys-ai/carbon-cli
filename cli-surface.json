@@ -57,7 +57,7 @@
         }
       ],
       "command": "carbon auth status",
-      "json": "fields:server,profile,workspace,token_source,keychain_error,oauth_expires_at,carbon,mcp_api,grant?,via?,server_mcp_api?,compat?,tools?,authenticated?,seat?,session?,token_store,token_store_protection?",
+      "json": "fields:server,profile,workspace,token_source,keychain_error,oauth_expires_at,carbon,mcp_api,grant?,via?,server_mcp_api?,compat?,tools?,authenticated?,seat?,session?,session_label?,token_store,token_store_protection?",
       "json_checked": true
     },
     {
@@ -2398,6 +2398,7 @@
       "CARBON_KEYRING": "`off` keeps carbon away from the OS keychain; `file` keeps tokens in the file store instead, whatever a profile's token_store says",
       "CARBON_PROFILE": "named by the parser (an option's value)",
       "CARBON_SERVER": "named by the parser (an option's value)",
+      "CARBON_SESSION": "named by the parser (an option's value)",
       "CARBON_SITE_URL": "the site serving the release index, API catalogs and CLI surfaces (default https://carbon-scm.com)",
       "CARBON_SYSTEMD_CREDS": "the systemd-creds program the file store encrypts with; `off` stores plaintext files (mode 0600)",
       "CARBON_TOKEN": "the bearer token, ahead of the keychain",
@@ -2502,6 +2503,13 @@
       "env": "CARBON_PROFILE",
       "multiple": false,
       "name": "--profile",
+      "required": false,
+      "takes_value": true
+    },
+    {
+      "env": "CARBON_SESSION",
+      "multiple": false,
+      "name": "--session",
       "required": false,
       "takes_value": true
     },

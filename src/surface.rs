@@ -94,7 +94,7 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     ("auth logout", "fields:server,profile,removed", false),
     (
         "auth status",
-        "fields:server,profile,workspace,token_source,keychain_error,oauth_expires_at,carbon,mcp_api,grant?,via?,server_mcp_api?,compat?,tools?,authenticated?,seat?,session?,token_store,token_store_protection?",
+        "fields:server,profile,workspace,token_source,keychain_error,oauth_expires_at,carbon,mcp_api,grant?,via?,server_mcp_api?,compat?,tools?,authenticated?,seat?,session?,session_label?,token_store,token_store_protection?",
         true,
     ),
     ("auth list", "fields:active,profiles", true),

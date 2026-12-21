@@ -97,13 +97,22 @@ worker-5 auth status --check` names the seat and session the profile holds. It r
 model the agent runs when `CARBON_HARNESS` and `CARBON_MODEL` name them, for
 example `CARBON_HARNESS=claude-code CARBON_MODEL=claude-opus-5-5`.
 
+Agents that share one grant-backed profile each act in their own session with
+`--session <name>` or `CARBON_SESSION=<name>`: the exchange is labelled
+`<profile>/<name>`, for example `worker-5/w-renew`, so each agent holds its own
+token and its own session on the seat, up to the seat's session cap, and its
+acts, its rate limit and its history are its own. A name is 1 to 31 lowercase
+letters, digits and dashes. An exchange past the seat's session cap stops with
+the server's sentence naming the cap. `auth status` names the label.
+
 The exchanged token is kept in the OS keychain, under the profile's account
-followed by `#exchanged`, with its expiry and the grant it was exchanged
+followed by `#exchanged`, or by `#session=<name>#exchanged` for a named session, with its expiry and the grant it was exchanged
 under; it is used while more than a minute is left and the profile still
 names that grant, and exchanged again otherwise. Nothing renews it: there is no
 refresh token. A held token the server refuses is dropped and exchanged for
-once. `auth logout` on a grant-backed profile drops the held token and leaves
-the via profile signed in.
+once. `auth logout` on a grant-backed profile drops the held token (with
+`--session`, that session's only; without it, every session's the profile
+holds) and leaves the via profile signed in.
 
 A refused exchange stops the command and names the grant: it was revoked, has
 expired, or is not yours on that server. `carbon` never falls back to acting

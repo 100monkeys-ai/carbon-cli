@@ -2711,6 +2711,205 @@ async fn a_grant_profile_exchanges_and_acts_with_the_minted_token() {
     }
 }
 
+/// zaru ITEM-1065: agents sharing one grant-backed profile each open their
+/// own session on the seat. `--session <name>`, or CARBON_SESSION, exchanges
+/// with the label `<profile>/<name>`; without one, the label is the
+/// profile's name.
+#[tokio::test]
+async fn a_named_session_exchanges_under_its_own_label() {
+    let mock = grant_server(None).await;
+    for (args, env_session) in [
+        (
+            vec![
+                "--profile",
+                "worker-5",
+                "--session",
+                "w-renew",
+                "lane",
+                "get",
+                "x",
+            ],
+            None,
+        ),
+        (
+            vec!["--profile", "worker-5", "lane", "get", "x"],
+            Some("w-api"),
+        ),
+    ] {
+        let (_tmp, cfg) = grant_config(&mock.url);
+        let mut env = vec![("CARBON_CONFIG", cfg.as_str()), ("CARBON_SERVER", "")];
+        if let Some(s) = env_session {
+            env.push(("CARBON_SESSION", s));
+        }
+        let r = carbon("unused", &args, &env).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let labels: Vec<Value> = mock
+        .tool_calls()
+        .into_iter()
+        .filter(|(n, _)| n == "tokens.exchange")
+        .map(|(_, a)| a["session_label"].clone())
+        .collect();
+    assert_eq!(
+        labels,
+        vec![json!("worker-5/w-renew"), json!("worker-5/w-api")]
+    );
+}
+
+/// Each named session holds its own exchanged token in the profile's store
+/// and reuses it; `auth logout` with `--session` drops that session's only,
+/// and without it every session's the profile holds (spec R13.17, R13.19).
+#[tokio::test]
+async fn each_named_session_holds_its_own_token_until_logout() {
+    let mock = grant_server(None).await;
+    let (_tmp, cfg) = grant_config(&mock.url);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("tokens");
+    let store_s = store.to_str().unwrap().to_string();
+    let env = [
+        ("CARBON_CONFIG", cfg.as_str()),
+        ("CARBON_SERVER", ""),
+        ("CARBON_KEYRING", "file"),
+        ("CARBON_TOKEN_DIR", store_s.as_str()),
+        ("CARBON_SYSTEMD_CREDS", "off"),
+    ];
+    let exchanged = |mock: &Mock| -> Vec<String> {
+        mock.tool_calls()
+            .into_iter()
+            .filter(|(n, _)| n == "tokens.exchange")
+            .map(|(_, a)| a["session_label"].as_str().unwrap_or("").to_string())
+            .collect()
+    };
+    let run = |session: &'static str| async move {
+        carbon(
+            "unused",
+            &[
+                "--profile",
+                "worker-5",
+                "--session",
+                session,
+                "lane",
+                "get",
+                "x",
+            ],
+            &env,
+        )
+        .await
+    };
+    for s in ["w-a", "w-b", "w-a", "w-b"] {
+        let r = run(s).await;
+        assert_eq!(r.code, 0, "{s}: {}", r.stderr);
+    }
+    // One exchange a session; the second call of each reuses its held token.
+    assert_eq!(exchanged(&mock), ["worker-5/w-a", "worker-5/w-b"]);
+    let r = carbon(
+        "unused",
+        &[
+            "--profile",
+            "worker-5",
+            "--session",
+            "w-a",
+            "auth",
+            "logout",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    for s in ["w-a", "w-b"] {
+        assert_eq!(run(s).await.code, 0);
+    }
+    assert_eq!(
+        exchanged(&mock),
+        ["worker-5/w-a", "worker-5/w-b", "worker-5/w-a"]
+    );
+    let r = carbon("unused", &["--profile", "worker-5", "auth", "logout"], &env).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    for s in ["w-a", "w-b"] {
+        assert_eq!(run(s).await.code, 0);
+    }
+    assert_eq!(
+        exchanged(&mock),
+        [
+            "worker-5/w-a",
+            "worker-5/w-b",
+            "worker-5/w-a",
+            "worker-5/w-a",
+            "worker-5/w-b"
+        ]
+    );
+}
+
+/// A session name is 1 to 31 lowercase letters, digits and dashes, so the
+/// label stays within the server's 64 characters; any other is refused
+/// before any request.
+#[tokio::test]
+async fn a_bad_session_name_is_refused_before_any_request() {
+    let mock = grant_server(None).await;
+    let (_tmp, cfg) = grant_config(&mock.url);
+    for bad in ["", "W-Renew", "a/b", &"x".repeat(32)] {
+        let r = carbon(
+            "unused",
+            &[
+                "--profile",
+                "worker-5",
+                "--session",
+                bad,
+                "lane",
+                "get",
+                "x",
+            ],
+            &[("CARBON_CONFIG", cfg.as_str()), ("CARBON_SERVER", "")],
+        )
+        .await;
+        assert_eq!(r.code, 2, "{bad:?}: {}", r.stderr);
+        assert!(
+            r.stderr
+                .contains("A session name is 1 to 31 lowercase letters, digits and dashes."),
+            "{bad:?}: {}",
+            r.stderr
+        );
+    }
+    assert!(mock.tool_calls().is_empty());
+}
+
+/// An exchange refused because the seat is at its session cap stops with
+/// the profile, its grant and the server's sentence naming the cap.
+#[tokio::test]
+async fn an_exchange_at_the_session_cap_names_the_cap() {
+    let full = grant_server(Some((
+        -32004,
+        "Seat worker-5 is at its cap of 8 open sessions; one must end, or a person must raise the cap.",
+        json!({"requestId": "r-3", "fields": {"seat": "session_cap"}}),
+    )))
+    .await;
+    let (_tmp, cfg) = grant_config(&full.url);
+    let r = carbon(
+        "unused",
+        &[
+            "--profile",
+            "worker-5",
+            "--session",
+            "w-9",
+            "lane",
+            "get",
+            "x",
+        ],
+        &[("CARBON_CONFIG", cfg.as_str()), ("CARBON_SERVER", "")],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr.contains(&format!(
+            "The profile `worker-5` cannot act: its seat grant {GRANT} opens no session `worker-5/w-9`: Seat worker-5 is at its cap of 8 open sessions; one must end, or a person must raise the cap."
+        )),
+        "{}",
+        r.stderr
+    );
+    let names: Vec<String> = full.tool_calls().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["tokens.exchange"]);
+}
+
 /// The client a session opened by this carbon records (carbon-scm ITEM-3).
 const CLIENT: &str = concat!("carbon ", env!("CARGO_PKG_VERSION"));
 
@@ -2851,7 +3050,46 @@ async fn auth_status_says_which_seat_and_session_a_grant_profile_holds() {
     let v: Value = serde_json::from_str(&r.stdout).unwrap();
     assert_eq!(v["seat"], "worker-5");
     assert_eq!(v["session"], "6f1c2a3b-0000-4000-8000-0000000000d4");
+    assert_eq!(v["session_label"], "worker-5");
     assert!(!r.stdout.contains(MINTED) && !r.stdout.contains(TOKEN));
+    // zaru ITEM-1065: a named session's label, in text and JSON.
+    let r = carbon(
+        "unused",
+        &[
+            "--profile",
+            "worker-5",
+            "--session",
+            "w-renew",
+            "auth",
+            "status",
+            "--check",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("session label: worker-5/w-renew\n"),
+        "{}",
+        r.stdout
+    );
+    let r = carbon(
+        "unused",
+        &[
+            "--profile",
+            "worker-5",
+            "--session",
+            "w-renew",
+            "--json",
+            "auth",
+            "status",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["session_label"], "worker-5/w-renew");
 }
 
 #[tokio::test]

@@ -77,6 +77,11 @@ pub struct Cli {
     /// profile, then the default profile.
     #[arg(long, global = true, env = "CARBON_PROFILE", value_name = "NAME", value_parser = parse_profile)]
     pub profile: Option<String>,
+    /// With a grant-backed profile: act in a session of its own on the seat,
+    /// labelled `<profile>/<name>`, so agents sharing the profile are told
+    /// apart; each holds its own token. Without it, the profile's own session.
+    #[arg(long, global = true, env = "CARBON_SESSION", value_name = "NAME", value_parser = parse_session)]
+    pub session: Option<String>,
     /// Read the token from the first line of stdin.
     #[arg(long, global = true)]
     pub token_stdin: bool,
@@ -1508,10 +1513,18 @@ fn parse_profile(raw: &str) -> std::result::Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+fn parse_session(raw: &str) -> std::result::Result<String, String> {
+    auth::check_session(raw)
+        .map(|()| raw.to_string())
+        .map_err(|e| e.to_string())
+}
+
 /// The resolved flags and config for one invocation.
 pub struct Ctx {
     /// The chosen profile (ADR-0011 D3) and its own settings.
     profile: String,
+    /// The named session a grant-backed profile acts in (zaru ITEM-1065).
+    session: Option<String>,
     settings: Settings,
     server_flag: Option<String>,
     server_from_cli: bool,
@@ -1635,7 +1648,7 @@ impl Ctx {
             })?;
             Ok((client, held))
         };
-        if let Some(held) = auth::held_get(server, &self.profile, grant)
+        if let Some(held) = auth::held_get(server, &self.profile, self.session.as_deref(), grant)
             .await
             .filter(|h| h.fresh(crate::oauth::now()))
         {
@@ -1647,7 +1660,7 @@ impl Ctx {
             match checked {
                 Ok(()) => return Ok((client, held)),
                 Err(e) if e.is_auth() => {
-                    auth::held_delete(server, &self.profile).await;
+                    auth::held_delete(server, &self.profile, self.session.as_deref()).await;
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -1920,6 +1933,7 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
     let from_cli = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
     let ctx = Ctx {
         profile,
+        session: cli.session.clone(),
         settings,
         server_flag: cli.server.clone(),
         server_from_cli: from_cli("server"),
@@ -2181,7 +2195,11 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             ok()
         }
         AuthCmd::Logout if ctx.settings.grant.is_some() => {
-            let removed = auth::held_delete(&server, &ctx.profile).await;
+            // A named session drops its own token; the profile, every one it holds.
+            let removed = match ctx.session.as_deref() {
+                Some(s) => auth::held_delete(&server, &ctx.profile, Some(s)).await,
+                None => auth::held_delete_all(&server, &ctx.profile).await,
+            };
             let v = json!({"server": server, "profile": ctx.profile_name(), "removed": removed});
             emit(ctx.json, &v, |_| {
                 format!(
@@ -2241,6 +2259,9 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             if let Some(g) = &grant {
                 v["grant"] = json!(g);
                 v["via"] = json!(ctx.settings.via());
+                // zaru ITEM-1065: the label its session is exchanged under.
+                v["session_label"] =
+                    json!(auth::session_label(&ctx.profile, ctx.session.as_deref()));
             }
             // zaru ITEM-1069: the store this profile keeps its tokens in.
             let store = auth::store_of(ctx.profile());
@@ -2300,6 +2321,7 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                         "seat grant: {g}, exchanged with the credential of `{}`\n",
                         ctx.settings.via()
                     ));
+                    s.push_str(&format!("session label: {}\n", field(v, "session_label")));
                     if let Some(session) = v.get("session").and_then(Value::as_str) {
                         s.push_str(&format!(
                             "seat: {}, session {session}\n",
@@ -2651,7 +2673,7 @@ async fn profiles_cmd(ctx: &Ctx, cmd: ProfilesCmd, path: &std::path::Path) -> Re
             let s = c.require(&name)?;
             let mut signed_out = false;
             if s.grant.is_some() {
-                signed_out = auth::held_delete(&server_of(&s), &name).await;
+                signed_out = auth::held_delete_all(&server_of(&s), &name).await;
             } else if auth::store_of(Some(name.as_str())) != auth::StoreKind::Off {
                 let server = server_of(&s);
                 if let Ok(Some(auth::Stored::Oauth(g))) =
@@ -4385,15 +4407,16 @@ async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
         debug: false,
         ignore_version: ctx.ignore_version,
     })?;
+    let label = auth::session_label(&ctx.profile, ctx.session.as_deref());
     let v = client
         .call_tool(
             "tokens.exchange",
-            Value::Object(exchange_arguments(grant, &ctx.profile, |name| {
+            Value::Object(exchange_arguments(grant, &label, |name| {
                 std::env::var(name).ok()
             })),
         )
         .await
-        .map_err(|e| exchange_refusal(&ctx.profile, grant, server, e))?;
+        .map_err(|e| exchange_refusal(&ctx.profile, grant, &label, server, e))?;
     let access = v
         .get("access_token")
         .and_then(Value::as_str)
@@ -4428,7 +4451,7 @@ async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
         seat,
         session: Some(session.to_string()),
     };
-    auth::held_set(server, &ctx.profile, &held).await;
+    auth::held_set(server, &ctx.profile, ctx.session.as_deref(), &held).await;
     Ok(held)
 }
 
@@ -4443,17 +4466,18 @@ pub const HARNESS_ENV: &str = "CARBON_HARNESS";
 pub const MODEL_ENV: &str = "CARBON_MODEL";
 
 /// `tokens.exchange`'s arguments (spec R8.11, R13.16): the grant, the
-/// profile's name as the session label, the client always, and the harness
+/// session label (the profile's name, or `<profile>/<session>` for a named
+/// session, zaru ITEM-1065), the client always, and the harness
 /// and model from CARBON_HARNESS and CARBON_MODEL when they hold a value
 /// (carbon-scm ITEM-3), so the session says what runs it.
 fn exchange_arguments(
     grant: &str,
-    profile: &str,
+    label: &str,
     env: impl Fn(&str) -> Option<String>,
 ) -> Map<String, Value> {
     let mut args = Map::new();
     args.insert("grant".into(), json!(grant));
-    args.insert("session_label".into(), json!(profile));
+    args.insert("session_label".into(), json!(label));
     args.insert("client".into(), json!(client_name()));
     for (key, var) in [("harness", HARNESS_ENV), ("model", MODEL_ENV)] {
         if let Some(v) = env(var)
@@ -4467,7 +4491,13 @@ fn exchange_arguments(
 }
 
 /// A refused exchange, in a sentence that names the profile and its grant.
-fn exchange_refusal(profile: &str, grant: &str, server: &str, e: McpError) -> anyhow::Error {
+fn exchange_refusal(
+    profile: &str,
+    grant: &str,
+    label: &str,
+    server: &str,
+    e: McpError,
+) -> anyhow::Error {
     let cannot = format!("The profile `{profile}` cannot act:");
     let listed = "Settings › Agent grants on the server lists your seat grants";
     let fix = format!("set another with `carbon --profile {profile} config set grant <grant>`");
@@ -4482,6 +4512,13 @@ fn exchange_refusal(profile: &str, grant: &str, server: &str, e: McpError) -> an
                 .and_then(|d| d["fields"][k].as_str())
                 .map(str::to_owned)
         };
+        // zaru ITEM-1065: the seat is at its session cap; the server's
+        // sentence names the cap.
+        if field("seat").as_deref() == Some("session_cap") {
+            return anyhow!(
+                "{cannot} its seat grant {grant} opens no session `{label}`: {message}"
+            );
+        }
         let sentence = match (
             *code,
             field("grant").as_deref(),
@@ -4703,7 +4740,7 @@ fn quiet_client(ctx: &Ctx, server: &str, token: auth::Token) -> Result<McpClient
 #[cfg(unix)]
 async fn parent_token(ctx: &Ctx, server: &str, grant: &str, force: bool) -> Result<auth::Held> {
     if !force {
-        if let Some(h) = auth::held_get(server, &ctx.profile, grant)
+        if let Some(h) = auth::held_get(server, &ctx.profile, ctx.session.as_deref(), grant)
             .await
             .filter(|h| h.fresh(crate::oauth::now()))
         {
