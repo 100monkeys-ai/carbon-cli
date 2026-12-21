@@ -2446,6 +2446,7 @@ async fn exec_tells_the_child_its_profile() {
 async fn a_rate_limited_request_waits_as_the_server_asks_and_goes_on() {
     let mock = Mock::builder()
         .tools(CARBON_TOOLS)
+        .read_only(&["lanes.get"])
         .rate_limit(2)
         .start(|_, _| echo())
         .await;
@@ -2469,6 +2470,7 @@ async fn a_rate_limited_request_waits_as_the_server_asks_and_goes_on() {
 async fn a_rate_limit_that_outlasts_the_wait_stops_saying_so() {
     let mock = Mock::builder()
         .tools(CARBON_TOOLS)
+        .read_only(&["lanes.get"])
         .rate_limit(1000)
         .start(|_, _| echo())
         .await;
@@ -2489,6 +2491,7 @@ async fn a_rate_limit_that_outlasts_the_wait_stops_saying_so() {
     // CARBON_RATE_LIMIT_WAIT=0 never waits.
     let mock = Mock::builder()
         .tools(CARBON_TOOLS)
+        .read_only(&["lanes.get"])
         .rate_limit(1)
         .start(|_, _| echo())
         .await;
@@ -2501,6 +2504,59 @@ async fn a_rate_limit_that_outlasts_the_wait_stops_saying_so() {
     assert_eq!(r.code, 1, "{}", r.stderr);
     assert_eq!(mock.limited(), 1);
     assert!(!r.stderr.contains("trying again"), "{}", r.stderr);
+}
+
+#[tokio::test]
+async fn a_rate_limited_write_is_sent_again_only_with_an_idempotency_key() {
+    // Without a key the write is not repeated: carbon cannot know it did not run.
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .read_only(&["lanes.get"])
+        .rate_limit(1)
+        .start(|_, _| echo())
+        .await;
+    let r = carbon(
+        &mock.url,
+        &["call", "lanes.create", r#"{"workspace":"w-1","label":"x"}"#],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(mock.limited(), 1);
+    assert!(!r.stderr.contains("trying again"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("HTTP 429") && r.stderr.contains("not sent again"),
+        "{}",
+        r.stderr
+    );
+    assert!(mock.tool_calls().is_empty());
+    // With one, it is.
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .read_only(&["lanes.get"])
+        .rate_limit(1)
+        .start(|_, _| echo())
+        .await;
+    let r = carbon(
+        &mock.url,
+        &[
+            "call",
+            "lanes.create",
+            r#"{"workspace":"w-1","label":"x","idempotency_key":"k-1"}"#,
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(mock.limited(), 1);
+    assert_eq!(
+        r.stderr.matches("trying again in ").count(),
+        1,
+        "{}",
+        r.stderr
+    );
+    let calls: Vec<String> = mock.tool_calls().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(calls, ["lanes.create"]);
 }
 
 // ------------------------------------------------ the file token store (zaru ITEM-1069)

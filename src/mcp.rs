@@ -212,6 +212,9 @@ pub struct ToolInfo {
     pub description: Option<String>,
     #[serde(rename = "inputSchema", skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<Value>,
+    /// Its MCP `annotations`; `readOnlyHint` says a call may be repeated.
+    #[serde(skip)]
+    pub annotations: Option<Value>,
 }
 
 /// How this client's Carbon MCP API version relates to the server's.
@@ -416,6 +419,7 @@ impl McpClient {
                                     .and_then(Value::as_str)
                                     .map(str::to_owned),
                                 input_schema: t.get("inputSchema").cloned(),
+                                annotations: t.get("annotations").cloned(),
                             });
                         }
                     }
@@ -522,8 +526,9 @@ impl McpClient {
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let repeatable = self.repeatable(method, &body["params"]);
         let msg = self
-            .post(&body, Some(id))
+            .post(&body, Some(id), repeatable)
             .await?
             .ok_or_else(|| McpError::Protocol(format!("no response to request {id} ({method})")))?;
         rpc_result(msg)
@@ -535,7 +540,36 @@ impl McpClient {
         if let Some(p) = params {
             body["params"] = p;
         }
-        self.post(&body, None).await.map(|_| ())
+        self.post(&body, None, true).await.map(|_| ())
+    }
+
+    /// zaru ITEM-1071: whether a request may be sent again after a rate
+    /// limit. Protocol requests and notifications may; a tool call only when
+    /// the server lists the tool `readOnlyHint` or `idempotentHint`, or the
+    /// call carries an `idempotency_key`, which makes a repeat answer the
+    /// first call's result. A write without one is never repeated.
+    fn repeatable(&self, method: &str, params: &Value) -> bool {
+        if method != "tools/call" {
+            return true;
+        }
+        if params["arguments"]["idempotency_key"]
+            .as_str()
+            .is_some_and(|k| !k.is_empty())
+        {
+            return true;
+        }
+        let Some(name) = params["name"].as_str() else {
+            return false;
+        };
+        self.tools.get().is_some_and(|tools| {
+            tools.iter().any(|t| {
+                t.name == name
+                    && t.annotations.as_ref().is_some_and(|a| {
+                        a["readOnlyHint"].as_bool() == Some(true)
+                            || a["idempotentHint"].as_bool() == Some(true)
+                    })
+            })
+        })
     }
 
     fn headers(&self) -> Result<HeaderMap, McpError> {
@@ -565,10 +599,15 @@ impl McpClient {
         Ok(h)
     }
 
-    async fn post(&self, body: &Value, expect: Option<u64>) -> Result<Option<Value>, McpError> {
-        // zaru ITEM-1071: a 429 is the server's rate limit, answered before
-        // the request reaches any tool (its JSON-RPC id is null), so it is
-        // sent again after the wait the server asks, within the bound.
+    async fn post(
+        &self,
+        body: &Value,
+        expect: Option<u64>,
+        repeatable: bool,
+    ) -> Result<Option<Value>, McpError> {
+        // zaru ITEM-1071: a 429 is the server's rate limit. A request that
+        // may be repeated (`repeatable`) is sent again after the wait the
+        // server asks, within the bound; any other stops at once.
         let budget = rate_limit_budget();
         let mut waited = Duration::ZERO;
         let mut attempt = 0u32;
@@ -600,6 +639,16 @@ impl McpClient {
                 .map(str::to_owned);
             let text = resp.text().await.unwrap_or_default();
             let delay = rate_limit_delay(retry_after_of(header.as_deref(), &text), attempt);
+            if !repeatable {
+                let mut said = truncate(text.trim(), 2000);
+                said.push_str(
+                    " (not sent again: a write without an idempotency_key may not be repeated; give it one and carbon waits out the limit)",
+                );
+                return Err(McpError::Http {
+                    status: 429,
+                    body: said,
+                });
+            }
             if budget.is_zero() || waited + delay > budget {
                 let mut said = truncate(text.trim(), 2000);
                 if !waited.is_zero() {

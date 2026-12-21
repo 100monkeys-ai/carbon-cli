@@ -51,6 +51,7 @@ struct St {
     revoked: Arc<Mutex<Vec<String>>>,
     limit: Arc<Mutex<usize>>,
     limited: Arc<Mutex<usize>>,
+    read_only: Arc<Vec<String>>,
 }
 
 pub struct Mock {
@@ -71,6 +72,7 @@ pub struct Builder {
     accepted: Vec<String>,
     revoked: Arc<Mutex<Vec<String>>>,
     limit: usize,
+    read_only: Vec<String>,
 }
 
 impl Default for Builder {
@@ -87,6 +89,7 @@ impl Default for Builder {
             accepted: Vec::new(),
             revoked: Arc::new(Mutex::new(Vec::new())),
             limit: 0,
+            read_only: Vec::new(),
         }
     }
 }
@@ -122,11 +125,17 @@ impl Builder {
         self.revoked = revoked;
         self
     }
-    /// zaru ITEM-1071: the first `n` requests are answered HTTP 429, as
+    /// zaru ITEM-1071: the first `n` tool calls are answered HTTP 429, as
     /// Carbon Forge's per-token rate limit answers them, before the server
     /// sees them.
     pub fn rate_limit(mut self, n: usize) -> Self {
         self.limit = n;
+        self
+    }
+
+    /// The tools `tools/list` annotates `readOnlyHint: true`.
+    pub fn read_only(mut self, tools: &[&str]) -> Self {
+        self.read_only = tools.iter().map(|t| t.to_string()).collect();
         self
     }
 
@@ -175,6 +184,7 @@ impl Builder {
             revoked: self.revoked,
             limit: Arc::new(Mutex::new(self.limit)),
             limited: limited.clone(),
+            read_only: Arc::new(self.read_only),
         };
         let app = Router::new()
             .route("/api/mcp", post(mcp))
@@ -280,7 +290,12 @@ fn reply(st: &St, msg: Value, extra: Option<(&str, &str)>) -> Response {
 }
 
 async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response {
-    {
+    let msg: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let method = msg["method"].as_str().unwrap_or("").to_string();
+    if method == "tools/call" {
         let mut left = st.limit.lock().unwrap();
         if *left > 0 {
             *left -= 1;
@@ -293,11 +308,6 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
                 .into_response();
         }
     }
-    let msg: Value = match serde_json::from_str(&body) {
-        Ok(v) => v,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let method = msg["method"].as_str().unwrap_or("").to_string();
     let hdrs: HashMap<String, String> = headers
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
@@ -355,6 +365,9 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
                         .cloned()
                         .unwrap_or_else(|| json!({"type": "object"}));
                     let mut tool = json!({"name": t, "description": format!("{t} tool"), "inputSchema": schema});
+                    if st.read_only.contains(t) {
+                        tool["annotations"] = json!({"readOnlyHint": true});
+                    }
                     if st.marked.contains(t) {
                         tool["_meta"] = json!({
                             carbon_cli::catalog::API_META_KEY: st.server_version.clone().unwrap_or_default()

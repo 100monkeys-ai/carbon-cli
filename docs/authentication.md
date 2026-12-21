@@ -297,7 +297,9 @@ Carbon Forge limits the calls each token makes. A call over the limit is
 answered HTTP 429 before it reaches any tool, with how long to wait; carbon
 says so on stderr (`carbon: the server is rate limiting this token (HTTP 429);
 trying again in 1 s`), waits that long, doubling on each retry up to 30
-seconds, and sends it again. It waits at most 60 seconds in all for one
+seconds, and sends it again: a read, or a write that carries an
+`idempotency_key`, whose repeat answers the first call's result. A write
+without a key is not sent again; carbon stops at once and says so. It waits at most 60 seconds in all for one
 command (`CARBON_RATE_LIMIT_WAIT` sets another bound; `0` never waits), then
 stops with exit 1 and says it gave up. Agents that share one profile share its
 token's limit unless each acts in its own session (`--session`, above), whose
