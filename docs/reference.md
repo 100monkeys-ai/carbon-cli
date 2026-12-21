@@ -72,6 +72,18 @@ Every profile, its server and workspace, and how it is signed in, read from the 
 carbon auth list [OPTIONS]
 ```
 
+### `carbon auth migrate`
+
+Move this profile's sign-in, and the token it holds under a seat grant, between the OS keychain and the file store, and set its token_store. Each is written, read back and checked by fingerprint before it leaves the old store; only fingerprints are printed
+
+```text
+carbon auth migrate [OPTIONS] --to <TO>
+```
+
+Options:
+
+- `--to <TO>` (one of `file`, `keychain`; required): Where the tokens go: file or keychain
+
 ## `carbon config`
 
 Show or change the profiles and their settings: server, workspace, instance
@@ -98,7 +110,7 @@ carbon config path [OPTIONS]
 
 ### `carbon config set`
 
-Set the chosen profile's server, workspace, instance, grant or via
+Set the chosen profile's server, workspace, instance, grant, via or token_store
 
 ```text
 carbon config set [OPTIONS] <KEY> <VALUE>
@@ -106,12 +118,12 @@ carbon config set [OPTIONS] <KEY> <VALUE>
 
 Arguments:
 
-- `<KEY>` (required): server, workspace, instance, grant or via
+- `<KEY>` (required): server, workspace, instance, grant, via or token_store (keychain or file)
 - `<VALUE>` (required): The value; for server, a URL or a bare host
 
 ### `carbon config unset`
 
-Clear the chosen profile's server, workspace, instance, grant or via
+Clear the chosen profile's server, workspace, instance, grant, via or token_store
 
 ```text
 carbon config unset [OPTIONS] <KEY>
@@ -119,7 +131,7 @@ carbon config unset [OPTIONS] <KEY>
 
 Arguments:
 
-- `<KEY>` (required): server, workspace, instance, grant or via
+- `<KEY>` (required): server, workspace, instance, grant, via or token_store
 
 ### `carbon config profiles`
 

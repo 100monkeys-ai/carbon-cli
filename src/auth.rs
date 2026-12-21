@@ -2,10 +2,15 @@
 //! `--token-stdin`, from `CARBON_TOKEN`, or from the OS keychain after
 //! `carbon auth login`, which keeps either a pasted token or an OAuth grant
 //! (refreshed here before it runs out). Neither is ever accepted as an
-//! argument, printed, or written to a plain file by the CLI.
+//! argument or printed. Where no desktop keychain can be relied on, a profile
+//! keeps them in the file store instead (zaru ITEM-1069): one private file
+//! per credential, encrypted with systemd-creds where it works.
 
+use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{BufRead, IsTerminal};
+use std::io::{BufRead, IsTerminal, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,8 +25,16 @@ pub const PROFILE_ENV: &str = "CARBON_PROFILE";
 pub const DEFAULT_PROFILE: &str = "default";
 /// Environment variable holding a token.
 pub const TOKEN_ENV: &str = "CARBON_TOKEN";
-/// Set to `off` to never consult the OS keychain (useful in CI).
+/// Set to `off` to never consult the OS keychain (useful in CI), or to
+/// `file` to keep tokens in the file store instead.
 pub const KEYRING_ENV: &str = "CARBON_KEYRING";
+/// The file store's directory, in place of `<state dir>/carbon/tokens`.
+pub const TOKEN_DIR_ENV: &str = "CARBON_TOKEN_DIR";
+/// The systemd-creds program the file store encrypts with; `off` stores
+/// plaintext files.
+pub const SYSTEMD_CREDS_ENV: &str = "CARBON_SYSTEMD_CREDS";
+/// The credential name every file store file is encrypted under.
+const CREDS_NAME: &str = "carbon-token";
 /// Seconds one OS keychain call may take before carbon stops (zaru ITEM-943).
 pub const KEYCHAIN_TIMEOUT_ENV: &str = "CARBON_KEYCHAIN_TIMEOUT";
 /// The bound on one OS keychain call unless `CARBON_KEYCHAIN_TIMEOUT` sets one.
@@ -70,6 +83,10 @@ pub enum TokenSource {
     Keychain,
     /// An OAuth grant in the keychain (ADR-0008).
     KeychainOauth,
+    /// A token in the file store (zaru ITEM-1069).
+    File,
+    /// An OAuth grant in the file store.
+    FileOauth,
     None,
 }
 
@@ -80,6 +97,8 @@ impl fmt::Display for TokenSource {
             TokenSource::Env => "the CARBON_TOKEN environment variable",
             TokenSource::Keychain => "the OS keychain",
             TokenSource::KeychainOauth => "the OS keychain (OAuth sign-in)",
+            TokenSource::File => "the file store",
+            TokenSource::FileOauth => "the file store (OAuth sign-in)",
             TokenSource::None => "none",
         })
     }
@@ -144,6 +163,368 @@ pub fn keychain_enabled() -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     !matches!(v.as_str(), "off" | "0" | "false" | "no" | "none")
+}
+
+/// Where a profile keeps its credentials (zaru ITEM-1069).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreKind {
+    /// The OS keychain.
+    Keychain,
+    /// The file store.
+    File,
+    /// None: `CARBON_KEYRING=off`.
+    Off,
+}
+
+impl StoreKind {
+    /// Its name in `--json` output and the config.
+    pub fn name(self) -> &'static str {
+        match self {
+            StoreKind::Keychain => "keychain",
+            StoreKind::File => "file",
+            StoreKind::Off => "off",
+        }
+    }
+
+    /// How a sentence names it.
+    pub fn label(self) -> &'static str {
+        match self {
+            StoreKind::Keychain => "the OS keychain",
+            StoreKind::File => "the file store",
+            StoreKind::Off => "no store (CARBON_KEYRING=off)",
+        }
+    }
+}
+
+/// The store from `CARBON_KEYRING` (`env`), then the profile's `token_store`
+/// (`configured`): `off` turns every store off, `file` picks the file store
+/// whatever the profile says, and anything else leaves it to the profile,
+/// whose default is the OS keychain. A keychain that fails never turns into
+/// the file store by itself.
+pub fn store_kind(env: Option<&str>, configured: Option<&str>) -> StoreKind {
+    match env.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "off" | "0" | "false" | "no" | "none" => StoreKind::Off,
+        "file" => StoreKind::File,
+        _ => match configured {
+            Some("file") => StoreKind::File,
+            _ => StoreKind::Keychain,
+        },
+    }
+}
+
+static PROFILE_STORES: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+
+/// Each profile's configured `token_store`, set once from the config.
+pub fn set_profile_stores(stores: BTreeMap<String, String>) {
+    let _ = PROFILE_STORES.set(stores);
+}
+
+/// The store a profile's credentials are kept in.
+pub fn store_of(profile: Option<&str>) -> StoreKind {
+    let name = named(profile).unwrap_or(DEFAULT_PROFILE);
+    let configured = PROFILE_STORES
+        .get()
+        .and_then(|m| m.get(name))
+        .map(String::as_str);
+    store_kind(std::env::var(KEYRING_ENV).ok().as_deref(), configured)
+}
+
+/// How the file store protects its files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protection {
+    /// Encrypted with systemd-creds (the host key, or the TPM when present).
+    SystemdCreds,
+    /// Plaintext, readable by the user alone (mode 0600 on Unix).
+    Plaintext,
+}
+
+impl Protection {
+    pub fn name(self) -> &'static str {
+        match self {
+            Protection::SystemdCreds => "systemd-creds",
+            Protection::Plaintext => "plaintext",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Protection::SystemdCreds => "encrypted with systemd-creds",
+            Protection::Plaintext => "plaintext (mode 0600)",
+        }
+    }
+}
+
+/// The file store (zaru ITEM-1069): one file per keychain account, named by
+/// a digest of it, in a directory only the user can enter. Each is written
+/// whole to a temporary file and renamed into place, and encrypted with
+/// systemd-creds where that works; a plaintext file is mode 0600.
+pub struct FileStore {
+    dir: PathBuf,
+    creds: Option<PathBuf>,
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A credential's fingerprint: the first 16 hex digits of its SHA-256. It
+/// tells two copies apart without showing either.
+pub fn fingerprint(secret: &str) -> String {
+    sha256_hex(secret)[..16].to_string()
+}
+
+fn run_creds(program: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("could not run {}", program.display()))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("no stdin for {}", program.display()))?
+        .write_all(input)?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "{} {} failed: {}",
+            program.display(),
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.stdout)
+}
+
+impl FileStore {
+    /// A store in `dir`, encrypting with the systemd-creds program `creds`
+    /// where it works.
+    pub fn new(dir: PathBuf, creds: Option<PathBuf>) -> Self {
+        FileStore { dir, creds }
+    }
+
+    /// This process's store: `CARBON_TOKEN_DIR`, else
+    /// `<state dir>/carbon/tokens` (`$XDG_STATE_HOME/carbon/tokens` on
+    /// Linux); `systemd-creds` on Unix unless `CARBON_SYSTEMD_CREDS` is
+    /// `off` or names another program.
+    pub fn from_env() -> Result<Self> {
+        let dir = match std::env::var(TOKEN_DIR_ENV) {
+            Ok(d) if !d.trim().is_empty() => PathBuf::from(d),
+            _ => dirs::state_dir()
+                .or_else(dirs::data_local_dir)
+                .ok_or_else(|| {
+                    anyhow!("no directory for the file store on this platform; set {TOKEN_DIR_ENV}")
+                })?
+                .join("carbon")
+                .join("tokens"),
+        };
+        let creds = match std::env::var(SYSTEMD_CREDS_ENV) {
+            Ok(v)
+                if matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "off" | "0" | "false" | "no" | "none"
+                ) =>
+            {
+                None
+            }
+            Ok(v) if !v.trim().is_empty() => Some(PathBuf::from(v.trim())),
+            _ => cfg!(unix).then(|| PathBuf::from("systemd-creds")),
+        };
+        Ok(FileStore::new(dir, creds))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Whether a file written now is encrypted: systemd-creds is tried on a
+    /// probe.
+    pub fn protection(&self) -> Protection {
+        match &self.creds {
+            Some(p)
+                if run_creds(p, &["encrypt", "--name=carbon-probe", "-", "-"], b"probe")
+                    .is_ok() =>
+            {
+                Protection::SystemdCreds
+            }
+            _ => Protection::Plaintext,
+        }
+    }
+
+    fn path(&self, account: &str, ext: &str) -> PathBuf {
+        self.dir
+            .join(format!("{}.{ext}", &sha256_hex(account)[..32]))
+    }
+
+    fn ensure_dir(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("could not create {}", self.dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("could not make {} private", self.dir.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Write `bytes` to `path` whole: a private temporary file, synced, then
+    /// renamed over it.
+    fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = self.dir.join(format!(".{name}.{}.tmp", std::process::id()));
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            o.mode(0o600);
+        }
+        let written = (|| -> Result<()> {
+            let mut f = o.open(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written.with_context(|| format!("could not write {}", path.display()))
+    }
+
+    fn remove(path: &Path) -> Result<bool> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("could not remove {}", path.display())),
+        }
+    }
+
+    fn record_of(account: &str, raw: &[u8], path: &Path) -> Result<Option<String>> {
+        let v: serde_json::Value = serde_json::from_slice(raw)
+            .with_context(|| format!("{} is not a carbon token file", path.display()))?;
+        if v.get("account").and_then(|a| a.as_str()) != Some(account) {
+            bail!("{} holds another credential", path.display());
+        }
+        Ok(v.get("secret").and_then(|s| s.as_str()).map(str::to_string))
+    }
+}
+
+impl CredStore for FileStore {
+    fn get(&self, account: &str) -> Result<Option<String>> {
+        let cred = self.path(account, "cred");
+        if cred.exists() {
+            let Some(p) = &self.creds else {
+                bail!(
+                    "{} is encrypted with systemd-creds, and {SYSTEMD_CREDS_ENV} turns it off",
+                    cred.display()
+                );
+            };
+            let c = cred.to_string_lossy().into_owned();
+            let name = format!("--name={CREDS_NAME}");
+            let raw = run_creds(p, &["decrypt", &name, &c, "-"], b"")?;
+            return Self::record_of(account, &raw, &cred);
+        }
+        let plain = self.path(account, "json");
+        match std::fs::read(&plain) {
+            Ok(raw) => Self::record_of(account, &raw, &plain),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("could not read {}", plain.display())),
+        }
+    }
+
+    fn set(&self, account: &str, secret: &str) -> Result<()> {
+        self.ensure_dir()?;
+        let record = serde_json::json!({"account": account, "secret": secret}).to_string();
+        let name = format!("--name={CREDS_NAME}");
+        let sealed = self
+            .creds
+            .as_deref()
+            .and_then(|p| run_creds(p, &["encrypt", &name, "-", "-"], record.as_bytes()).ok());
+        let (cred, plain) = (self.path(account, "cred"), self.path(account, "json"));
+        match sealed {
+            Some(bytes) => {
+                self.write_atomic(&cred, &bytes)?;
+                Self::remove(&plain)?;
+            }
+            None => {
+                self.write_atomic(&plain, record.as_bytes())?;
+                Self::remove(&cred)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn delete(&self, account: &str) -> Result<bool> {
+        let a = Self::remove(&self.path(account, "cred"))?;
+        let b = Self::remove(&self.path(account, "json"))?;
+        Ok(a || b)
+    }
+}
+
+/// Move each account's credential from one store to another: written, read
+/// back and its fingerprint checked, and only then removed from where it
+/// was. Answers each account moved with its fingerprint.
+fn move_accounts(
+    from: &dyn CredStore,
+    to: &dyn CredStore,
+    accounts: &[String],
+) -> Result<Vec<(String, String)>> {
+    let mut moved = Vec::new();
+    for a in accounts {
+        let Some(secret) = from.get(a)? else { continue };
+        to.set(a, &secret)?;
+        let kept = to.get(a)?.map(|s| fingerprint(&s));
+        if kept.as_deref() != Some(fingerprint(&secret).as_str()) {
+            bail!(
+                "the new store did not keep the credential of {a} as it was; it stays where it was"
+            );
+        }
+        from.delete(a)?;
+        moved.push((a.clone(), fingerprint(&secret)));
+    }
+    Ok(moved)
+}
+
+/// `carbon auth migrate --to <store>`: move a profile's sign-in and the token
+/// it holds under a seat grant between the OS keychain and the file store.
+/// Answers what moved, by `sign_in` or `held`, with each fingerprint.
+pub async fn migrate(server: &str, profile: &str, to: StoreKind) -> Result<Vec<(String, String)>> {
+    let (verb, from) = match to {
+        StoreKind::File => ("reads", StoreKind::Keychain),
+        StoreKind::Keychain => ("writes", StoreKind::File),
+        StoreKind::Off => bail!("`auth migrate` moves tokens to `file` or `keychain`"),
+    };
+    if !keychain_enabled() {
+        bail!(
+            "`auth migrate --to {}` {verb} the OS keychain, and {KEYRING_ENV} turns it off; run it without {KEYRING_ENV}=off",
+            to.name()
+        );
+    }
+    let sign_in = account(server, Some(profile));
+    let held = held_account(server, profile);
+    let accounts = vec![sign_in.clone(), held];
+    let file = FileStore::from_env()?;
+    let moved = bounded(move || match from {
+        StoreKind::Keychain => move_accounts(&OsKeychain, &file, &accounts),
+        _ => move_accounts(&file, &OsKeychain, &accounts),
+    })
+    .await?;
+    Ok(moved
+        .into_iter()
+        .map(|(a, f)| (if a == sign_in { "sign_in" } else { "held" }.to_string(), f))
+        .collect())
 }
 
 /// A profile name: 1 to 32 lowercase letters, digits and dashes.
@@ -256,7 +637,7 @@ impl fmt::Display for KeychainStalled {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "the OS keychain did not answer within {} s: it is locked, or its service is not answering, and is waiting on an unlock prompt no one can see here. Unlock it (on Linux, `gnome-keyring-daemon --replace --unlock` reads the keyring password on stdin; or sign in to a desktop session), then run carbon again. Without a keychain, pass the token in CARBON_TOKEN or with --token-stdin, and set CARBON_KEYRING=off.",
+            "the OS keychain did not answer within {} s: it is locked, or its service is not answering, and is waiting on an unlock prompt no one can see here. Unlock it (on Linux, `gnome-keyring-daemon --replace --unlock` reads the keyring password on stdin; or sign in to a desktop session), then run carbon again. To keep tokens where no keychain can lock them, use the file store: set CARBON_KEYRING=file, or `token_store = \"file\"` for the profile (`carbon config set token_store file`), and once the keychain answers, `carbon auth migrate --to file` moves its tokens there. Without any store, pass the token in CARBON_TOKEN or with --token-stdin, and set CARBON_KEYRING=off.",
             self.after.as_secs()
         )
     }
@@ -280,14 +661,30 @@ async fn bounded<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'stat
     bounded_in(keychain_timeout()?, f).await
 }
 
-/// What the keychain holds for a server: a token or an OAuth grant.
+/// One call on a store: the OS keychain within its bound, or the file store.
+async fn in_store<T: Send + 'static>(
+    kind: StoreKind,
+    f: impl FnOnce(&dyn CredStore) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    match kind {
+        StoreKind::Keychain => bounded(move || f(&OsKeychain)).await,
+        StoreKind::File => {
+            let store = FileStore::from_env()?;
+            tokio::task::spawn_blocking(move || f(&store)).await?
+        }
+        StoreKind::Off => bail!("no token store is in use ({KEYRING_ENV}=off)"),
+    }
+}
+
+/// What the profile's store holds for a server: a token or an OAuth grant.
 pub async fn keychain_get(server: &str, profile: Option<&str>) -> Result<Option<Stored>> {
-    if !keychain_enabled() {
+    let kind = store_of(profile);
+    if kind == StoreKind::Off {
         return Ok(None);
     }
     let (server, profile) = (server.to_string(), profile.map(str::to_owned));
-    bounded(move || {
-        Ok(match get_in(&OsKeychain, &server, profile.as_deref())? {
+    in_store(kind, move |store| {
+        Ok(match get_in(store, &server, profile.as_deref())? {
             Some(p) => Some(match crate::oauth::Grant::from_json(&p) {
                 Some(g) => Stored::Oauth(g),
                 None => Stored::Token(Token::new(&p)?),
@@ -299,11 +696,15 @@ pub async fn keychain_get(server: &str, profile: Option<&str>) -> Result<Option<
 }
 
 async fn keychain_put(server: &str, profile: Option<&str>, secret: String) -> Result<()> {
-    if !keychain_enabled() {
+    let kind = store_of(profile);
+    if kind == StoreKind::Off {
         bail!("the OS keychain is turned off ({KEYRING_ENV}); use CARBON_TOKEN instead");
     }
     let (server, profile) = (server.to_string(), profile.map(str::to_owned));
-    bounded(move || put_in(&OsKeychain, &server, profile.as_deref(), secret)).await
+    in_store(kind, move |store| {
+        put_in(store, &server, profile.as_deref(), secret)
+    })
+    .await
 }
 
 /// Store a token in the keychain for a server and profile.
@@ -323,11 +724,15 @@ pub async fn keychain_set_grant(
 /// Remove a server and profile's credential from the keychain; answers
 /// whether one was there. Other profiles keep theirs.
 pub async fn keychain_delete(server: &str, profile: Option<&str>) -> Result<bool> {
-    if !keychain_enabled() {
+    let kind = store_of(profile);
+    if kind == StoreKind::Off {
         bail!("the OS keychain is turned off ({KEYRING_ENV})");
     }
     let (server, profile) = (server.to_string(), profile.map(str::to_owned));
-    bounded(move || delete_in(&OsKeychain, &server, profile.as_deref())).await
+    in_store(kind, move |store| {
+        delete_in(store, &server, profile.as_deref())
+    })
+    .await
 }
 
 /// A token exchanged under a grant-backed profile's seat grant (Carbon Forge
@@ -394,32 +799,38 @@ pub fn held_from(raw: &str, grant: &str) -> Option<Held> {
 /// has one. A keychain that is off, unreadable or holding something else,
 /// or another grant's token, holds none: the profile then exchanges.
 pub async fn held_get(server: &str, profile: &str, grant: &str) -> Option<Held> {
-    if !keychain_enabled() {
+    let kind = store_of(Some(profile));
+    if kind == StoreKind::Off {
         return None;
     }
     let acct = held_account(server, profile);
-    let raw = bounded(move || OsKeychain.get(&acct)).await.ok()??;
+    let raw = in_store(kind, move |store| store.get(&acct)).await.ok()??;
     held_from(&raw, grant)
 }
 
 /// Keep a grant-backed profile's exchanged token; a keychain that is off or
 /// refuses it keeps nothing, and the next invocation exchanges again.
 pub async fn held_set(server: &str, profile: &str, held: &Held) {
-    if !keychain_enabled() {
+    let kind = store_of(Some(profile));
+    if kind == StoreKind::Off {
         return;
     }
     let acct = held_account(server, profile);
     let secret = held_secret(held);
-    let _ = bounded(move || OsKeychain.set(&acct, &secret)).await;
+    let _ = in_store(kind, move |store| store.set(&acct, &secret)).await;
 }
 
 /// Drop a grant-backed profile's held token; answers whether one was there.
 pub async fn held_delete(server: &str, profile: &str) -> bool {
-    if !keychain_enabled() {
+    let kind = store_of(Some(profile));
+    if kind == StoreKind::Off {
         return false;
     }
     let acct = held_account(server, profile);
-    matches!(bounded(move || OsKeychain.delete(&acct)).await, Ok(true))
+    matches!(
+        in_store(kind, move |store| store.delete(&acct)).await,
+        Ok(true)
+    )
 }
 
 /// Resolve the token for one invocation: `--token-stdin`, then
@@ -448,10 +859,15 @@ pub async fn resolve(server: &str, profile: Option<&str>, token_stdin: bool) -> 
         keychain_error: e,
         oauth_expires_at: None,
     };
+    let in_file = store_of(profile) == StoreKind::File;
     Ok(match keychain_get(server, profile).await {
         Ok(Some(Stored::Token(token))) => Resolved {
             token: Some(token),
-            source: TokenSource::Keychain,
+            source: if in_file {
+                TokenSource::File
+            } else {
+                TokenSource::Keychain
+            },
             keychain_error: None,
             oauth_expires_at: None,
         },
@@ -470,7 +886,11 @@ pub async fn resolve(server: &str, profile: Option<&str>, token_stdin: bool) -> 
             };
             Resolved {
                 token: Some(Token::new(&grant.access_token)?),
-                source: TokenSource::KeychainOauth,
+                source: if in_file {
+                    TokenSource::FileOauth
+                } else {
+                    TokenSource::KeychainOauth
+                },
                 keychain_error: None,
                 oauth_expires_at: Some(grant.expires_at),
             }
@@ -612,6 +1032,159 @@ mod tests {
     fn read_token_takes_the_first_line() {
         let mut r = std::io::Cursor::new(b"tok123\nignored\n".to_vec());
         assert_eq!(read_token(&mut r).unwrap().expose(), "tok123");
+    }
+
+    // ---- the file token store (zaru ITEM-1069)
+
+    #[test]
+    fn the_store_is_chosen_by_carbon_keyring_then_the_profile() {
+        use super::StoreKind::*;
+        assert_eq!(super::store_kind(None, None), Keychain);
+        assert_eq!(super::store_kind(None, Some("keychain")), Keychain);
+        assert_eq!(super::store_kind(Some(""), Some("file")), File);
+        assert_eq!(super::store_kind(Some("file"), None), File);
+        assert_eq!(super::store_kind(Some("FILE"), Some("keychain")), File);
+        assert_eq!(super::store_kind(Some("off"), Some("file")), Off);
+    }
+
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_file_store_round_trips_privately_and_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tokens");
+        let s = super::FileStore::new(dir.clone(), None);
+        assert_eq!(s.protection(), super::Protection::Plaintext);
+        let (a, h) = (
+            "https://h.example/api/mcp",
+            "https://h.example/api/mcp#profile=w#exchanged",
+        );
+        assert_eq!(s.get(a).unwrap(), None);
+        s.set(a, "sec1").unwrap();
+        s.set(a, "sec2").unwrap();
+        s.set(h, "held").unwrap();
+        assert_eq!(s.get(a).unwrap().as_deref(), Some("sec2"));
+        assert_eq!(s.get(h).unwrap().as_deref(), Some("held"));
+        // One file per account, named by a digest: no server or profile in
+        // a name, and no temporary file left behind.
+        let names = names_in(&dir);
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(
+            names.iter().all(|n| n.ends_with(".json")
+                && n.trim_end_matches(".json")
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit())),
+            "{names:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode =
+                |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir), 0o700);
+            for n in &names {
+                assert_eq!(mode(&dir.join(n)), 0o600, "{n}");
+            }
+        }
+        assert!(s.delete(a).unwrap());
+        assert!(!s.delete(a).unwrap());
+        assert_eq!(s.get(a).unwrap(), None);
+        assert_eq!(names_in(&dir).len(), 1);
+    }
+
+    #[cfg(unix)]
+    fn fake_creds(dir: &std::path::Path, works: bool) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let p = dir.join(if works { "creds-ok" } else { "creds-broken" });
+        let body = if works {
+            r#"#!/bin/sh
+# systemd-creds encrypt|decrypt --name=N IN OUT, "-" for stdin or stdout
+op="$1"; in="$3"; out="$4"
+if [ "$in" = - ]; then data="$(cat)"; else data="$(cat "$in")"; fi
+case "$op" in
+  encrypt) r="ENC:$(printf %s "$data" | base64 | tr -d '\n')" ;;
+  decrypt) r="$(printf %s "$data" | sed 's/^ENC://' | base64 -d)" ;;
+  *) exit 2 ;;
+esac
+if [ "$out" = - ]; then printf %s "$r"; else printf %s "$r" >"$out"; fi
+"#
+        } else {
+            "#!/bin/sh\necho 'Failed to determine local credential host secret: Permission denied' >&2\nexit 1\n"
+        };
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_store_encrypts_with_systemd_creds_where_it_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tokens");
+        let s = super::FileStore::new(dir.clone(), Some(fake_creds(tmp.path(), true)));
+        assert_eq!(s.protection(), super::Protection::SystemdCreds);
+        s.set("https://h.example/api/mcp", "sec1").unwrap();
+        assert_eq!(
+            s.get("https://h.example/api/mcp").unwrap().as_deref(),
+            Some("sec1")
+        );
+        let names = names_in(&dir);
+        assert_eq!(names.len(), 1);
+        assert!(names[0].ends_with(".cred"), "{names:?}");
+        let raw = std::fs::read_to_string(dir.join(&names[0])).unwrap();
+        assert!(raw.starts_with("ENC:") && !raw.contains("sec1"), "{raw}");
+
+        // Where systemd-creds cannot encrypt, the store is plaintext and says so.
+        let dir2 = tmp.path().join("tokens2");
+        let s = super::FileStore::new(dir2.clone(), Some(fake_creds(tmp.path(), false)));
+        assert_eq!(s.protection(), super::Protection::Plaintext);
+        s.set("https://h.example/api/mcp", "sec1").unwrap();
+        assert!(names_in(&dir2)[0].ends_with(".json"));
+        assert_eq!(
+            s.get("https://h.example/api/mcp").unwrap().as_deref(),
+            Some("sec1")
+        );
+    }
+
+    #[test]
+    fn moving_accounts_moves_each_secret_with_its_fingerprint_and_leaves_none_behind() {
+        let (from, to) = (MemStore::default(), MemStore::default());
+        from.set("x", "s1").unwrap();
+        from.set("x#exchanged", "s2").unwrap();
+        let accounts = ["x".to_string(), "x#exchanged".to_string(), "z".to_string()];
+        let moved = super::move_accounts(&from, &to, &accounts).unwrap();
+        assert_eq!(
+            moved,
+            vec![
+                ("x".to_string(), super::fingerprint("s1")),
+                ("x#exchanged".to_string(), super::fingerprint("s2")),
+            ]
+        );
+        assert_eq!(to.get("x").unwrap().as_deref(), Some("s1"));
+        assert_eq!(to.get("x#exchanged").unwrap().as_deref(), Some("s2"));
+        assert_eq!(from.get("x").unwrap(), None);
+        assert_eq!(from.get("x#exchanged").unwrap(), None);
+        let f = super::fingerprint("s1");
+        assert_eq!(f.len(), 16);
+        assert!(f.chars().all(|c| c.is_ascii_hexdigit()) && !f.contains("s1"));
+    }
+
+    #[test]
+    fn a_stalled_keychain_names_the_file_store_setting() {
+        let m = super::KeychainStalled {
+            after: std::time::Duration::from_secs(10),
+        }
+        .to_string();
+        assert!(m.contains("CARBON_KEYRING=file"), "{m}");
+        assert!(m.contains("token_store = \"file\""), "{m}");
+        assert!(m.contains("carbon auth migrate --to file"), "{m}");
     }
 
     #[derive(Default)]

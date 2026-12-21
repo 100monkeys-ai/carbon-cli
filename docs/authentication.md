@@ -229,12 +229,13 @@ carbon auth login --with-token   # paste an API token; input is hidden; checked 
 
 With stdin not a terminal, `carbon auth login` reads a token from stdin, so
 scripts keep working. A token is never accepted as a command-line argument,
-never printed, and never written to a plain file by `carbon` (ADR-0002 D4).
-`carbon` uses, in order:
+never printed, and never written to the config file (ADR-0002 D4); a
+profile keeps it in the OS keychain, or in the file store when it asks for one
+(below). `carbon` uses, in order:
 
 1. `--token-stdin`: the first line of stdin (`printf '%s\n' "$TOKEN" | carbon --token-stdin ...`);
 2. `CARBON_TOKEN`;
-3. the OS keychain: the sign-in, or a token stored by `auth login --with-token`.
+3. the profile's token store: the sign-in, or a token stored by `auth login --with-token`.
 
 In CI use `CARBON_TOKEN` with narrowly scoped tokens: a read-only token for
 `materialize`, a lane-scoped token for writes.
@@ -278,7 +279,45 @@ not answering, waits on an unlock prompt that on a machine with no desktop
 session no one can see; carbon then stops with exit 1 and says so. Unlock it
 (on Linux, `gnome-keyring-daemon --replace --unlock` reads the keyring
 password on stdin), or pass the token in `CARBON_TOKEN` or with
-`--token-stdin` and set `CARBON_KEYRING=off`.
+`--token-stdin` and set `CARBON_KEYRING=off`. A keychain that stalls never
+turns into the file store by itself: the error names the setting that does.
+
+### The file store
+
+On a machine with no desktop session, a keyring daemon that restarts comes
+back locked, and every `carbon` call waits on it until a person unlocks it.
+The file store keeps tokens where nothing locks them. A profile uses it with
+`token_store = "file"` in the config (`carbon config set token_store file`),
+and every profile does while `CARBON_KEYRING=file` is set.
+
+```sh
+carbon --profile worker-5 auth migrate --to file   # moves what the keychain holds
+carbon --profile worker-5 auth status              # token store: files in ..., encrypted with systemd-creds
+```
+
+Each credential is one file in `$XDG_STATE_HOME/carbon/tokens/` on Linux
+(`~/.local/state/carbon/tokens/` when it is unset; the platform's state or
+local data directory elsewhere; `CARBON_TOKEN_DIR` names another), named by a
+digest of the server and profile, so a listing shows neither. The directory is
+mode 0700 and each file 0600, written whole to a temporary file and renamed
+into place. Where `systemd-creds` can encrypt (the host key, or the TPM when
+the machine has one), each file is encrypted with it; otherwise the file is
+plaintext, and `carbon auth status` says which. `CARBON_SYSTEMD_CREDS` names
+another program, or `off` for plaintext files.
+
+`carbon auth migrate --to file` moves the profile's sign-in, and the token it
+holds under a seat grant, from the OS keychain to the file store, and sets
+its `token_store`; `--to keychain` moves them back. Each credential is
+written, read back and compared by fingerprint (the first 16 hex digits of
+its SHA-256) before it leaves the old store, and only the fingerprints are
+printed. The keychain must answer for the move: unlock it first.
+
+What it protects against: other users of the machine, and anything that
+reads the files without running as you. What it does not: a plaintext store
+is readable by every program running as you, as an unlocked keychain is, and
+an encrypted one by every program that can run `systemd-creds decrypt` as
+you. Keep a file store on machines whose user runs only what you trust, and
+prefer short-lived, narrowly scoped tokens there.
 
 ## Configure
 

@@ -40,6 +40,10 @@ pub struct Settings {
     /// no credential of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broker: Option<String>,
+    /// Where the profile keeps its credentials: `keychain` (the default) or
+    /// `file` (zaru ITEM-1069). `CARBON_KEYRING` overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_store: Option<String>,
 }
 
 impl Settings {
@@ -71,6 +75,9 @@ pub struct Config {
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
+    /// The default profile's token store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_store: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, Settings>,
 }
@@ -115,6 +122,7 @@ impl Config {
                 server: self.server.clone(),
                 workspace: self.workspace.clone(),
                 instance: self.instance.clone(),
+                token_store: self.token_store.clone(),
                 ..Settings::default()
             })
         } else {
@@ -132,6 +140,7 @@ impl Config {
             self.server = s.server;
             self.workspace = s.workspace;
             self.instance = s.instance;
+            self.token_store = s.token_store;
         } else {
             self.profiles.insert(name.to_string(), s);
         }
@@ -187,12 +196,13 @@ impl Config {
             ),
             "grant" => s.grant = value,
             "via" => s.via = value.filter(|v| v != DEFAULT_PROFILE),
+            "token_store" => s.token_store = value,
             "token" => bail!(
                 "a token is never written to the config file; use `carbon auth login` or CARBON_TOKEN"
             ),
             other => {
                 bail!(
-                    "unknown config key `{other}`; the keys are server, workspace, instance, grant and via"
+                    "unknown config key `{other}`; the keys are server, workspace, instance, grant, via and token_store"
                 )
             }
         }
@@ -201,6 +211,23 @@ impl Config {
     }
 
     fn check(&self) -> Result<()> {
+        let stores = std::iter::once(("", self.token_store.as_deref())).chain(
+            self.profiles
+                .iter()
+                .map(|(n, s)| (n.as_str(), s.token_store.as_deref())),
+        );
+        for (name, store) in stores {
+            if let Some(t) = store.filter(|t| !matches!(*t, "keychain" | "file")) {
+                let at = if name.is_empty() {
+                    String::new()
+                } else {
+                    format!(" in `[profiles.{name}]`")
+                };
+                bail!(
+                    "`token_store = \"{t}\"`{at} is refused: `token_store` is `keychain` or `file`"
+                );
+            }
+        }
         for name in self.profiles.keys() {
             if name == DEFAULT_PROFILE {
                 bail!(
@@ -257,7 +284,7 @@ pub fn default_path() -> Option<PathBuf> {
 pub fn parse(text: &str) -> Result<Config> {
     let c: Config = toml::from_str(text).map_err(|e| {
         anyhow!(
-            "{e}\nThe config holds `active`, `server`, `workspace`, `instance` and `[profiles.<name>]` tables of `server`, `workspace`, `instance`, `grant` and `via` only; a token never goes in a file (use `carbon auth login` or CARBON_TOKEN)."
+            "{e}\nThe config holds `active`, `server`, `workspace`, `instance`, `token_store` and `[profiles.<name>]` tables of `server`, `workspace`, `instance`, `grant`, `via` and `token_store` only; a token never goes in a file (use `carbon auth login` or CARBON_TOKEN)."
         )
     })?;
     c.check()?;
@@ -289,6 +316,31 @@ pub fn save(path: &Path, cfg: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// zaru ITEM-1069: each profile names its token store.
+    #[test]
+    fn token_store_is_keychain_or_file_per_profile() {
+        let c =
+            parse("token_store = \"file\"\n[profiles.w]\ntoken_store = \"keychain\"\n").unwrap();
+        assert_eq!(
+            c.settings(DEFAULT_PROFILE).unwrap().token_store.as_deref(),
+            Some("file")
+        );
+        assert_eq!(
+            c.settings("w").unwrap().token_store.as_deref(),
+            Some("keychain")
+        );
+        let e = format!("{:#}", parse("token_store = \"disk\"\n").unwrap_err());
+        assert!(e.contains("`token_store` is `keychain` or `file`"), "{e}");
+        let mut c = Config::default();
+        c.set_key(DEFAULT_PROFILE, "token_store", Some("file".into()))
+            .unwrap();
+        assert_eq!(c.token_store.as_deref(), Some("file"));
+        assert!(
+            c.set_key(DEFAULT_PROFILE, "token_store", Some("disk".into()))
+                .is_err()
+        );
+    }
 
     #[test]
     fn parses_the_three_keys() {

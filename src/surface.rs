@@ -36,7 +36,15 @@ pub const READS_ENV: &[(&str, &str)] = &[
     ("CARBON_TOKEN", "the bearer token, ahead of the keychain"),
     (
         "CARBON_KEYRING",
-        "`off` keeps carbon away from the OS keychain",
+        "`off` keeps carbon away from the OS keychain; `file` keeps tokens in the file store instead, whatever a profile's token_store says",
+    ),
+    (
+        "CARBON_TOKEN_DIR",
+        "the file store's directory; default `<state dir>/carbon/tokens` ($XDG_STATE_HOME/carbon/tokens on Linux)",
+    ),
+    (
+        "CARBON_SYSTEMD_CREDS",
+        "the systemd-creds program the file store encrypts with; `off` stores plaintext files (mode 0600)",
     ),
     (
         "CARBON_KEYCHAIN_TIMEOUT",
@@ -86,10 +94,15 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     ("auth logout", "fields:server,profile,removed", false),
     (
         "auth status",
-        "fields:server,profile,workspace,token_source,keychain_error,oauth_expires_at,carbon,mcp_api,grant?,via?,server_mcp_api?,compat?,tools?,authenticated?,seat?,session?",
+        "fields:server,profile,workspace,token_source,keychain_error,oauth_expires_at,carbon,mcp_api,grant?,via?,server_mcp_api?,compat?,tools?,authenticated?,seat?,session?,token_store,token_store_protection?",
         true,
     ),
     ("auth list", "fields:active,profiles", true),
+    (
+        "auth migrate",
+        "fields:server,profile,to,moved,token_store_protection,dir,config",
+        false,
+    ),
     (
         "config show",
         "fields:profile,active,server,workspace,instance,grant,via",

@@ -719,6 +719,15 @@ pub enum AuthCmd {
     /// Every profile, its server and workspace, and how it is signed in, read
     /// from the OS keychain alone: no server is called and no token is shown.
     List,
+    /// Move this profile's sign-in, and the token it holds under a seat
+    /// grant, between the OS keychain and the file store, and set its
+    /// token_store. Each is written, read back and checked by fingerprint
+    /// before it leaves the old store; only fingerprints are printed.
+    Migrate {
+        /// Where the tokens go: file or keychain.
+        #[arg(long, value_parser = ["file", "keychain"])]
+        to: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -727,16 +736,16 @@ pub enum ConfigCmd {
     Show,
     /// Print the config file's path.
     Path,
-    /// Set the chosen profile's server, workspace, instance, grant or via.
+    /// Set the chosen profile's server, workspace, instance, grant, via or token_store.
     Set {
-        /// server, workspace, instance, grant or via.
+        /// server, workspace, instance, grant, via or token_store (keychain or file).
         key: String,
         /// The value; for server, a URL or a bare host.
         value: String,
     },
-    /// Clear the chosen profile's server, workspace, instance, grant or via.
+    /// Clear the chosen profile's server, workspace, instance, grant, via or token_store.
     Unset {
-        /// server, workspace, instance, grant or via.
+        /// server, workspace, instance, grant, via or token_store.
         key: String,
     },
     /// List, create, activate or delete profiles.
@@ -1852,6 +1861,17 @@ fn reach_line() -> Option<String> {
 pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
     let config_path = config::default_path();
     let config = config::load(config_path.as_deref())?;
+    // zaru ITEM-1069: where each profile keeps its credentials.
+    auth::set_profile_stores(
+        config
+            .names()
+            .into_iter()
+            .filter_map(|n| {
+                let store = config.settings(&n)?.token_store?;
+                Some((n, store))
+            })
+            .collect(),
+    );
     // `grant request` acts with its --via profile's credential; its
     // --profile names the profile it makes, which does not exist yet.
     let profile = match &cli.command {
@@ -2115,11 +2135,12 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                 }
                 auth::keychain_set_grant(&server, ctx.profile(), &grant).await?;
                 remember_profile(ctx, &server)?;
-                let v = json!({"server": server, "profile": ctx.profile_name(), "stored": true, "verified": !no_verify, "store": "os-keychain", "kind": "oauth", "expires_at": grant.expires_at});
+                let v = json!({"server": server, "profile": ctx.profile_name(), "stored": true, "verified": !no_verify, "store": store_name(ctx), "kind": "oauth", "expires_at": grant.expires_at});
                 emit(ctx.json, &v, |_| {
                     format!(
-                        "Signed in to {server}{}; the sign-in is in the OS keychain and renews itself.",
-                        ctx.profile_note()
+                        "Signed in to {server}{}; the sign-in is in {} and renews itself.",
+                        ctx.profile_note(),
+                        auth::store_of(ctx.profile()).label()
                     )
                 });
                 return ok();
@@ -2144,11 +2165,12 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             }
             auth::keychain_set(&server, ctx.profile(), &token).await?;
             remember_profile(ctx, &server)?;
-            let v = json!({"server": server, "profile": ctx.profile_name(), "stored": true, "verified": verified, "store": "os-keychain"});
+            let v = json!({"server": server, "profile": ctx.profile_name(), "stored": true, "verified": verified, "store": store_name(ctx)});
             emit(ctx.json, &v, |_| {
                 format!(
-                    "Stored a token for {server}{} in the OS keychain{}.",
+                    "Stored a token for {server}{} in {}{}.",
                     ctx.profile_note(),
+                    auth::store_of(ctx.profile()).label(),
                     if verified {
                         " (checked against the server)"
                     } else {
@@ -2182,14 +2204,16 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             let removed = auth::keychain_delete(&server, ctx.profile()).await?;
             let v = json!({"server": server, "profile": ctx.profile_name(), "removed": removed});
             emit(ctx.json, &v, |_| {
+                let store = auth::store_of(ctx.profile()).label();
                 if removed {
                     format!(
-                        "Removed the token for {server}{} from the OS keychain.",
+                        "Removed the token for {server}{} from {store}.",
                         ctx.profile_note()
                     )
                 } else {
                     format!(
-                        "The OS keychain held no token for {server}{}.",
+                        "{} held no token for {server}{}.",
+                        capitalized(store),
                         ctx.profile_note()
                     )
                 }
@@ -2218,6 +2242,18 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                 v["grant"] = json!(g);
                 v["via"] = json!(ctx.settings.via());
             }
+            // zaru ITEM-1069: the store this profile keeps its tokens in.
+            let store = auth::store_of(ctx.profile());
+            v["token_store"] = json!(store.name());
+            let file_store = match store {
+                auth::StoreKind::File => {
+                    let f = auth::FileStore::from_env()?;
+                    let p = f.protection();
+                    v["token_store_protection"] = json!(p.name());
+                    Some((f.dir().display().to_string(), p))
+                }
+                _ => None,
+            };
             if check {
                 let client = match &grant {
                     Some(g) => {
@@ -2252,6 +2288,12 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
                 );
                 if let Some(e) = &resolved.keychain_error {
                     s.push_str(&format!("keychain: {e}\n"));
+                }
+                match &file_store {
+                    Some((dir, p)) => {
+                        s.push_str(&format!("token store: files in {dir}, {}\n", p.label()))
+                    }
+                    None => s.push_str(&format!("token store: {}\n", store.label())),
                 }
                 if let Some(g) = &grant {
                     s.push_str(&format!(
@@ -2293,7 +2335,83 @@ async fn auth_cmd(ctx: &Ctx, cmd: AuthCmd) -> Result<ExitCode> {
             ok()
         }
         AuthCmd::List => auth_list(ctx).await,
+        AuthCmd::Migrate { to } => auth_migrate(ctx, &server, &to).await,
     }
+}
+
+/// The profile's store as `auth login --json` names it.
+fn store_name(ctx: &Ctx) -> &'static str {
+    match auth::store_of(ctx.profile()) {
+        auth::StoreKind::File => "file",
+        _ => "os-keychain",
+    }
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// `carbon auth migrate --to <store>` (zaru ITEM-1069).
+async fn auth_migrate(ctx: &Ctx, server: &str, to: &str) -> Result<ExitCode> {
+    let kind = if to == "file" {
+        auth::StoreKind::File
+    } else {
+        auth::StoreKind::Keychain
+    };
+    let moved = auth::migrate(server, &ctx.profile, kind).await?;
+    let path = ctx.config_path()?;
+    let mut c = ctx.config.clone();
+    c.set_key(
+        &ctx.profile,
+        "token_store",
+        (kind == auth::StoreKind::File).then(|| "file".to_string()),
+    )?;
+    config::save(&path, &c)?;
+    let file = auth::FileStore::from_env()?;
+    let protection = (kind == auth::StoreKind::File).then(|| file.protection());
+    let v = json!({
+        "server": server,
+        "profile": ctx.profile_name(),
+        "to": kind.name(),
+        "moved": moved.iter().map(|(what, f)| json!({"credential": what, "fingerprint": f})).collect::<Vec<_>>(),
+        "token_store_protection": protection.map(|p| p.name()),
+        "dir": file.dir().display().to_string(),
+        "config": path.display().to_string(),
+    });
+    emit(ctx.json, &v, |_| {
+        let what = if moved.is_empty() {
+            "nothing to move".to_string()
+        } else {
+            moved
+                .iter()
+                .map(|(w, f)| {
+                    format!(
+                        "{} (fingerprint {f})",
+                        if w == "sign_in" {
+                            "the sign-in"
+                        } else {
+                            "the held token"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" and ")
+        };
+        let place = match protection {
+            Some(p) => format!("files in {}, {}", file.dir().display(), p.label()),
+            None => "the OS keychain".to_string(),
+        };
+        format!(
+            "Moved {what} for {server}{} to {place}. The profile's token_store is now {} in {}.",
+            ctx.profile_note(),
+            kind.name(),
+            path.display()
+        )
+    });
+    ok()
 }
 
 /// `auth login` on a profile never made makes it, with the server it
@@ -2324,7 +2442,7 @@ fn server_of(s: &Settings) -> String {
 
 /// How a profile is signed in, from the keychain alone: never a token.
 async fn sign_in_of(server: &str, profile: &str) -> Value {
-    if !auth::keychain_enabled() {
+    if auth::store_of(Some(profile)) == auth::StoreKind::Off {
         return json!({"sign_in": "keychain_off"});
     }
     match auth::keychain_get(server, Some(profile)).await {
@@ -2347,6 +2465,7 @@ async fn auth_list(ctx: &Ctx) -> Result<ExitCode> {
             "server": server,
             "workspace": s.workspace,
             "instance": s.instance,
+            "token_store": auth::store_of(Some(&name)).name(),
         });
         let sign_in = match &s.grant {
             Some(g) => json!({"sign_in": "grant", "grant": g, "via": s.via()}),
@@ -2380,11 +2499,16 @@ async fn auth_list(ctx: &Ctx) -> Result<ExitCode> {
                 _ => format!("keychain error: {}", field(p, "error")),
             };
             out.push_str(&format!(
-                "{} {}: {}, workspace {}; {how}\n",
+                "{} {}: {}, workspace {}; {how}{}\n",
                 if p["active"] == json!(true) { "*" } else { " " },
                 field(p, "name"),
                 field(p, "server"),
                 p["workspace"].as_str().unwrap_or("(none)"),
+                if p["token_store"] == json!("file") {
+                    "; tokens in the file store"
+                } else {
+                    ""
+                },
             ));
         }
         out
@@ -2489,6 +2613,7 @@ async fn profiles_cmd(ctx: &Ctx, cmd: ProfilesCmd, path: &std::path::Path) -> Re
                 via: via.filter(|v| v != auth::DEFAULT_PROFILE),
                 grant,
                 broker: None,
+                token_store: None,
             };
             let backed = s.grant.clone();
             c.create(&name, s)?;
@@ -2527,7 +2652,7 @@ async fn profiles_cmd(ctx: &Ctx, cmd: ProfilesCmd, path: &std::path::Path) -> Re
             let mut signed_out = false;
             if s.grant.is_some() {
                 signed_out = auth::held_delete(&server_of(&s), &name).await;
-            } else if auth::keychain_enabled() {
+            } else if auth::store_of(Some(name.as_str())) != auth::StoreKind::Off {
                 let server = server_of(&s);
                 if let Ok(Some(auth::Stored::Oauth(g))) =
                     auth::keychain_get(&server, Some(name.as_str())).await
@@ -4215,6 +4340,7 @@ async fn grant_request_cmd(ctx: &Ctx, a: GrantRequestArgs, name: String) -> Resu
             grant: Some(grant.clone()),
             via: Some(ctx.profile.clone()).filter(|v| v != auth::DEFAULT_PROFILE),
             broker: None,
+            token_store: None,
         },
     )?;
     config::save(&path, &c)?;

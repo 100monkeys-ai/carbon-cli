@@ -2440,6 +2440,178 @@ async fn exec_tells_the_child_its_profile() {
     assert!(!r.stdout.contains(TOKEN) && !r.stderr.contains(TOKEN));
 }
 
+// ------------------------------------------------ the file token store (zaru ITEM-1069)
+
+/// [`carbon`] with `input` on standard input.
+async fn carbon_stdin(server: &str, args: &[&str], extra_env: &[(&str, &str)], input: &str) -> Run {
+    use std::io::Write as _;
+    let server = server.to_string();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let extra: Vec<(String, String)> = extra_env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let input = input.to_string();
+    tokio::task::spawn_blocking(move || {
+        let cfg =
+            std::env::temp_dir().join(format!("carbon-test-no-config-{}", std::process::id()));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_carbon"));
+        cmd.args(&args)
+            .env_remove("CARBON_WORKSPACE")
+            .env_remove("CARBON_TREE")
+            .env_remove("CARBON_INSTANCE")
+            .env("CARBON_SERVER", &server)
+            .env("CARBON_TOKEN", TOKEN)
+            .env("CARBON_KEYRING", "off")
+            .env("CARBON_CONFIG", cfg.join("config.toml"))
+            .env("CARBON_CACHE_DIR", fresh_cache_dir())
+            .env("CARBON_SITE_URL", "http://127.0.0.1:9")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for (k, v) in &extra {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let Output {
+            status,
+            stdout,
+            stderr,
+        } = child.wait_with_output().unwrap();
+        Run {
+            code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+const FILE_TOKEN: &str = "file_tok_789";
+
+#[tokio::test]
+async fn a_file_store_keeps_the_token_in_a_private_file_and_status_names_it() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .accept(&[FILE_TOKEN])
+        .start(|_, _| echo())
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("tokens");
+    let store_s = store.to_str().unwrap().to_string();
+    let env = [
+        ("CARBON_KEYRING", "file"),
+        ("CARBON_TOKEN_DIR", store_s.as_str()),
+        ("CARBON_SYSTEMD_CREDS", "off"),
+        ("CARBON_TOKEN", ""),
+    ];
+    let r = carbon_stdin(
+        &mock.url,
+        &["auth", "login", "--with-token", "--no-verify"],
+        &env,
+        &format!("{FILE_TOKEN}\n"),
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(!r.stdout.contains(FILE_TOKEN) && !r.stderr.contains(FILE_TOKEN));
+    let files: Vec<_> = std::fs::read_dir(&store)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&store), 0o700);
+        assert_eq!(mode(&files[0]), 0o600);
+    }
+
+    let r = carbon(&mock.url, &["--json", "auth", "status"], &env).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["token_source"], "file");
+    assert_eq!(v["token_store"], "file");
+    assert_eq!(v["token_store_protection"], "plaintext");
+    let r = carbon(&mock.url, &["auth", "status"], &env).await;
+    assert!(
+        r.stdout.contains(&format!(
+            "token store: files in {store_s}, plaintext (mode 0600)\n"
+        )),
+        "{}",
+        r.stdout
+    );
+
+    // A call carries the token the file holds.
+    let r = carbon(&mock.url, &["-w", "w-1", "lane", "get", "x"], &env).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        mock.requests()
+            .iter()
+            .filter(|s| s.method == "tools/call")
+            .all(|s| s.headers.get("authorization").map(String::as_str)
+                == Some(&format!("Bearer {FILE_TOKEN}") as &str))
+    );
+}
+
+#[tokio::test]
+async fn a_profile_names_its_token_store_in_the_config() {
+    let mock = echo_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let store_s = tmp.path().join("tokens").to_str().unwrap().to_string();
+    let (_c, cfg) = config_with(&format!(
+        "server = \"{}\"\ntoken_store = \"file\"\n",
+        mock.url
+    ));
+    let env = [
+        ("CARBON_CONFIG", cfg.as_str()),
+        ("CARBON_SERVER", ""),
+        ("CARBON_KEYRING", ""),
+        ("CARBON_TOKEN_DIR", store_s.as_str()),
+        ("CARBON_SYSTEMD_CREDS", "off"),
+    ];
+    let r = carbon("unused", &["--json", "auth", "status"], &env).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["token_store"], "file");
+
+    let (_c2, bad) = config_with("token_store = \"disk\"\n");
+    let r = carbon(
+        "unused",
+        &["auth", "status"],
+        &[("CARBON_CONFIG", bad.as_str())],
+    )
+    .await;
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr.contains("`token_store` is `keychain` or `file`"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[tokio::test]
+async fn migrate_refuses_while_carbon_keyring_turns_the_keychain_off() {
+    let mock = echo_server().await;
+    let r = carbon(&mock.url, &["auth", "migrate", "--to", "file"], &[]).await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr.contains(
+            "`auth migrate --to file` reads the OS keychain, and CARBON_KEYRING turns it off"
+        ),
+        "{}",
+        r.stderr
+    );
+    assert!(mock.tool_calls().is_empty());
+}
+
 // ------------------------------------------------ grant-backed profiles (Carbon Forge ADR-0227 D5)
 
 const GRANT: &str = "6f1c2a3b-0000-4000-8000-0000000000a1";
