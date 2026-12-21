@@ -77,6 +77,9 @@ pub const SCM_TOOLS: &[&str] = &[
     "cuts.notes",
     "archives.verify",
     "archives.deploy_status",
+    // carbon-scm ADR-0010 D8 (Carbon MCP API 4.0.0): a pending's reads and approval.
+    "archives.pending",
+    "archives.approve",
     "chain.verify",
     "clearances.get",
     "clearances.list",
@@ -111,6 +114,8 @@ pub const SCM_TOOLS: &[&str] = &[
     "snapshots.prepare",
     "snapshots.cut",
     "archives.render",
+    // carbon-scm ADR-0010 D8: an admin's for a push.
+    "archives.prepare",
     "clearances.request",
     "clearances.withdraw",
     "clearances.apply_suggestion",

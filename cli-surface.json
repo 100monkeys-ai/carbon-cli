@@ -1390,6 +1390,9 @@
         "render",
         "push",
         "publish",
+        "prepare",
+        "approve",
+        "pending",
         "verify",
         "deploy-status"
       ]
@@ -1405,6 +1408,12 @@
         {
           "multiple": false,
           "name": "--revision",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--pending",
           "required": false,
           "takes_value": true
         }
@@ -1424,6 +1433,12 @@
         {
           "multiple": false,
           "name": "--expect-remote-main",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--pending",
           "required": false,
           "takes_value": true
         },
@@ -1521,6 +1536,91 @@
       ],
       "command": "carbon archive publish",
       "json": "fields:published | fields:deploys,success",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<ACTION>",
+          "required": true,
+          "takes_value": true,
+          "values": [
+            "render",
+            "push"
+          ]
+        },
+        {
+          "multiple": false,
+          "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--revision",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon archive prepare",
+      "json": "tool:archives.prepare",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<PENDING>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--failure",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--note",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon archive approve",
+      "json": "tool:archives.approve",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--state",
+          "required": false,
+          "takes_value": true,
+          "values": [
+            "waiting",
+            "rejected",
+            "ran",
+            "superseded"
+          ]
+        },
+        {
+          "multiple": false,
+          "name": "--awaiting",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--limit",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon archive pending",
+      "json": "tool:archives.pending",
       "json_checked": false
     },
     {

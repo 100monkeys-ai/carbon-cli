@@ -126,7 +126,11 @@ fn the_catalog_is_exactly_the_scm_tools() {
 /// MAJOR for batch 12): the catalog this carbon carries, pinned by its hash,
 /// as nuclear-notes serves it. A person accepts every seat an agent makes or
 /// retires: `tokens.spawn` takes `proposal`, and `seats.list` and `seats.get`
-/// join the API. On 3.6.0, where a tree resolution amends its row
+/// join the API. A render or push an `.archive-rules` row gates is prepared,
+/// approved and run once (carbon-scm ADR-0010 D8): `archives.prepare`,
+/// `archives.approve` and `archives.pending` join it, `archives.render` and
+/// `archives.push` take `pending`, and `snapshots.list` takes
+/// `candidates_awaiting`. On 3.6.0, where a tree resolution amends its row
 /// (`lanes.resolve` takes `drop_entries`, 3.6.0), on 3.5.0's
 /// `sessions.report_usage`, 3.4.0's `expected_composition_hash`, 3.3.0's lane
 /// checkpoints, 3.2.0's spawn `brief`, 3.1.0's `tokens.renew`, 3.0.0's named
@@ -140,7 +144,7 @@ fn the_catalog_is_api_4_0_0_where_a_person_accepts_the_seats_agents_make() {
     assert_eq!(v["api_version"], "4.0.0");
     assert_eq!(
         v["catalog_sha256"],
-        "eb8362546ee58305abdfe0d17572b7eb010cc9c445bedccc3cf3e53e12024494"
+        "2b13decd56ccbb313d8892dd5a2a8a300949022dc1f65f5d2a4c4b635ba21a95"
     );
     let tool = |name: &str| {
         v["tools"]
@@ -158,10 +162,16 @@ fn the_catalog_is_api_4_0_0_where_a_person_accepts_the_seats_agents_make() {
         "lanes.unset_checkpoint",
         "seats.list",
         "seats.get",
+        "archives.prepare",
+        "archives.approve",
+        "archives.pending",
     ] {
         tool(name);
     }
     for (name, arg) in [
+        ("archives.render", "pending"),
+        ("archives.push", "pending"),
+        ("snapshots.list", "candidates_awaiting"),
         ("lanes.resolve", "drop_entries"),
         ("lanes.land", "expected_composition_hash"),
         ("trees.materialize", "through"),

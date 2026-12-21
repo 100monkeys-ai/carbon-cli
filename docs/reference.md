@@ -835,6 +835,7 @@ Options:
 
 - `--cut <CUT>`: Render the revision this cut holds, and tag it nn/<cut>
 - `--revision <REVISION>`: Render this revision of the tree
+- `--pending <PENDING_ID>`: Run this prepared, approved render (`carbon archive prepare render`): what it is bound to renders, once. Required where an `.archive-rules` row matches
 
 ### `carbon archive push`
 
@@ -848,6 +849,7 @@ Options:
 
 - `--rewrite-history`: Force-push a re-render of the whole history (admin; see the tool's notes)
 - `--expect-remote-main <EXPECT_REMOTE_MAIN>`: With --rewrite-history: the remote's current main (40 hex)
+- `--pending <PENDING_ID>`: Run this prepared, approved push (`carbon archive prepare push`): the refs it is bound to are pushed, once. Required where an `.archive-rules` row matches
 - `--cut <CUT>`: With --wait: the cut to follow; default the newest cut rendered for the tree
 - `--wait`: Follow the cut's Actions runs until they finish; exit 1 if any fails
 - `--timeout <DURATION>` (default `30m`): Give up after this long (90s, 30m, 1h)
@@ -873,6 +875,54 @@ Options:
 - `--timeout <DURATION>` (default `30m`): Give up after this long (90s, 30m, 1h)
 - `--interval <DURATION>` (default `5s`): How often to read the deploy status
 - `--no-runs-grace <DURATION>` (default `3m`): Give up on a cut that shows no runs at all for this long
+
+### `carbon archive prepare`
+
+Prepare a render or push that `.archive-rules` gates (archives.prepare): a pending bound to exactly what it will do, run once approved with `carbon archive render|push --pending <id>`
+
+```text
+carbon archive prepare [OPTIONS] <ACTION>
+```
+
+Arguments:
+
+- `<ACTION>` (required): What to prepare: a render (bound to a revision or cut) or a push (bound to the remote and the refs it would send)
+
+Options:
+
+- `--cut <CUT>`: A render: the cut whose revision it renders
+- `--revision <REVISION>`: A render: the revision it renders; default the trunk's latest
+
+### `carbon archive approve`
+
+Approve or reject a pending render or push (archives.approve): as yourself, as a gate's execution, or as a check through a token labelled with the check's name
+
+```text
+carbon archive approve [OPTIONS] <PENDING>
+```
+
+Arguments:
+
+- `<PENDING>` (required): The pending's id, from `carbon archive prepare`
+
+Options:
+
+- `--failure`: Report a failure: from a named approver it rejects the pending for good; from a gate or a check it satisfies nothing
+- `--note <NOTE>`: Why, 1 to 1,024 characters
+
+### `carbon archive pending`
+
+Pending renders and pushes, newest first (archives.pending): the tree's with --tree / CARBON_TREE, else every tree's
+
+```text
+carbon archive pending [OPTIONS]
+```
+
+Options:
+
+- `--state <STATE>` (one of `waiting`, `rejected`, `ran`, `superseded`): Only those in this state
+- `--awaiting <USER_ID>`: Only the waiting ones a matching row still needs this member's approval on (a user id)
+- `--limit <LIMIT>`: At most this many, 1 to 200
 
 ### `carbon archive verify`
 

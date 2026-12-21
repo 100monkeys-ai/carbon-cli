@@ -1315,6 +1315,11 @@ pub enum ArchiveCmd {
         /// Render this revision of the tree.
         #[arg(long)]
         revision: Option<u64>,
+        /// Run this prepared, approved render (`carbon archive prepare render`):
+        /// what it is bound to renders, once. Required where an
+        /// `.archive-rules` row matches.
+        #[arg(long, value_name = "PENDING_ID", conflicts_with_all = ["cut", "revision"])]
+        pending: Option<String>,
     },
     /// Queue a push of the archive to its remote (archives.push); with
     /// --wait, follow the pushed cut's Actions runs to the end.
@@ -1325,6 +1330,11 @@ pub enum ArchiveCmd {
         /// With --rewrite-history: the remote's current main (40 hex).
         #[arg(long)]
         expect_remote_main: Option<String>,
+        /// Run this prepared, approved push (`carbon archive prepare push`):
+        /// the refs it is bound to are pushed, once. Required where an
+        /// `.archive-rules` row matches.
+        #[arg(long, value_name = "PENDING_ID", conflicts_with = "rewrite_history")]
+        pending: Option<String>,
         /// With --wait: the cut to follow; default the newest cut rendered for the tree.
         #[arg(long, requires = "wait")]
         cut: Option<String>,
@@ -1342,6 +1352,49 @@ pub enum ArchiveCmd {
         trees: Vec<String>,
         #[command(flatten)]
         wait: WaitArgs,
+    },
+    /// Prepare a render or push that `.archive-rules` gates
+    /// (archives.prepare): a pending bound to exactly what it will do, run
+    /// once approved with `carbon archive render|push --pending <id>`.
+    Prepare {
+        /// What to prepare: a render (bound to a revision or cut) or a push
+        /// (bound to the remote and the refs it would send).
+        #[arg(value_parser = ["render", "push"])]
+        action: String,
+        /// A render: the cut whose revision it renders.
+        #[arg(long, conflicts_with = "revision")]
+        cut: Option<String>,
+        /// A render: the revision it renders; default the trunk's latest.
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Approve or reject a pending render or push (archives.approve): as
+    /// yourself, as a gate's execution, or as a check through a token
+    /// labelled with the check's name.
+    Approve {
+        /// The pending's id, from `carbon archive prepare`.
+        pending: String,
+        /// Report a failure: from a named approver it rejects the pending
+        /// for good; from a gate or a check it satisfies nothing.
+        #[arg(long)]
+        failure: bool,
+        /// Why, 1 to 1,024 characters.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Pending renders and pushes, newest first (archives.pending): the
+    /// tree's with --tree / CARBON_TREE, else every tree's.
+    Pending {
+        /// Only those in this state.
+        #[arg(long, value_parser = ["waiting", "rejected", "ran", "superseded"])]
+        state: Option<String>,
+        /// Only the waiting ones a matching row still needs this member's
+        /// approval on (a user id).
+        #[arg(long, value_name = "USER_ID")]
+        awaiting: Option<String>,
+        /// At most this many, 1 to 200.
+        #[arg(long)]
+        limit: Option<u32>,
     },
     /// Re-render from empty and compare with the caches (archives.verify).
     Verify {
@@ -5029,23 +5082,84 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
     if let ArchiveCmd::Publish { cut, trees, wait } = cmd {
         return publish_cmd(ctx, cut, trees, wait).await;
     }
+    // carbon-scm ADR-0010 D8: an approval names only its pending, and a
+    // listing names a tree only when one is given.
+    let cmd = match cmd {
+        ArchiveCmd::Approve {
+            pending,
+            failure,
+            note,
+        } => {
+            let mut m = Map::new();
+            m.insert("pending".into(), json!(pending));
+            if failure {
+                m.insert("conclusion".into(), json!("failure"));
+            }
+            put(&mut m, "note", note.map(|n| json!(n)));
+            let v = ctx
+                .session()
+                .await?
+                .call("archives.approve", Value::Object(m))
+                .await?;
+            emit(ctx.json, &v, output::summary);
+            return ok();
+        }
+        ArchiveCmd::Pending {
+            state,
+            awaiting,
+            limit,
+        } => {
+            let mut m = Map::new();
+            put(&mut m, "tree", ctx.tree.clone().map(|t| json!(t)));
+            put(&mut m, "state", state.map(|s| json!(s)));
+            put(&mut m, "awaiting", awaiting.map(|a| json!(a)));
+            put(&mut m, "limit", limit.map(|l| json!(l)));
+            let v = ctx
+                .session()
+                .await?
+                .call("archives.pending", Value::Object(m))
+                .await?;
+            emit(ctx.json, &v, output::summary);
+            return ok();
+        }
+        other => other,
+    };
     let tree = ctx.tree(None)?;
     let s = ctx.session().await?;
     let mut args = Map::new();
     args.insert("tree".into(), json!(tree));
     let tool = match cmd {
-        ArchiveCmd::Publish { .. } => unreachable!("handled above"),
-        ArchiveCmd::Render { cut, revision } => {
+        ArchiveCmd::Publish { .. } | ArchiveCmd::Approve { .. } | ArchiveCmd::Pending { .. } => {
+            unreachable!("handled above")
+        }
+        ArchiveCmd::Render {
+            cut,
+            revision,
+            pending,
+        } => {
             put(&mut args, "cut", cut.map(|c| json!(c)));
             put(&mut args, "revision_id", revision.map(|r| json!(r)));
+            put(&mut args, "pending", pending.map(|p| json!(p)));
             "archives.render"
+        }
+        ArchiveCmd::Prepare {
+            action,
+            cut,
+            revision,
+        } => {
+            args.insert("action".into(), json!(action));
+            put(&mut args, "cut", cut.map(|c| json!(c)));
+            put(&mut args, "revision_id", revision.map(|r| json!(r)));
+            "archives.prepare"
         }
         ArchiveCmd::Push {
             rewrite_history,
             expect_remote_main,
+            pending,
             cut,
             wait,
         } => {
+            put(&mut args, "pending", pending.map(|p| json!(p)));
             if rewrite_history {
                 args.insert("rewrite_history".into(), json!(true));
             }

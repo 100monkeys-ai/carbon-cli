@@ -1,6 +1,6 @@
 {
   "api_version": "4.0.0",
-  "catalog_sha256": "eb8362546ee58305abdfe0d17572b7eb010cc9c445bedccc3cf3e53e12024494",
+  "catalog_sha256": "2b13decd56ccbb313d8892dd5a2a8a300949022dc1f65f5d2a4c4b635ba21a95",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-06-18",
@@ -13,6 +13,52 @@
     "version": "4.0.0"
   },
   "tools": [
+    {
+      "annotations": {},
+      "description": "Approve or reject a waiting pending render or push, as snapshots.approve does a cut candidate: success or failure with a note, through an execution token or a check's token too. A named approver's failure rejects the pending for good. Answers the approval and the pending.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "conclusion": {
+            "description": "Default success. failure from a named approver rejects the pending for good; from a gate or a check it satisfies nothing until a later success.",
+            "enum": [
+              "success",
+              "failure"
+            ],
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "note": {
+            "description": "Why, shown with the approval.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "pending": {
+            "description": "The pending render or push to approve or reject.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "pending"
+        ],
+        "type": "object"
+      },
+      "name": "archives.approve"
+    },
     {
       "annotations": {
         "idempotentHint": true,
@@ -57,6 +103,112 @@
     },
     {
       "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List pending renders and pushes newest first, by tree and state (waiting, rejected, ran or superseded); with awaiting, a member's user id, only the waiting ones a matching .archive-rules row still needs that member's approval on. Each with its rows and what each still needs.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "awaiting": {
+            "description": "A member's user id: only the waiting pendings a matching row still needs that member's approval on.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "waiting",
+              "rejected",
+              "ran",
+              "superseded"
+            ],
+            "type": "string"
+          },
+          "tree": {
+            "description": "The code tree: its path or its id.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "archives.pending"
+    },
+    {
+      "annotations": {
+        "laneless": true
+      },
+      "description": "Prepare a pending render or push under .archive-rules: a render bound to a revision or a cut, a push to the tree's remote and the main and cut tag refs it would send. Answers the pending and each matching row with what it still needs. Approve with archives.approve, then run with archives.render or archives.push and pending. A render is an editor's, a push an admin's.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "What to prepare: a render of a revision or a cut, or a push of what the archive has rendered.",
+            "enum": [
+              "render",
+              "push"
+            ],
+            "type": "string"
+          },
+          "cut": {
+            "description": "A cut: the tree's revision in the snapshot the cut names.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "revision_id": {
+            "description": "One of the tree's revisions. Without it and without `cut`, the current revision.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "tree": {
+            "description": "The code tree: its path or its id.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "tree",
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "archives.prepare"
+    },
+    {
+      "annotations": {
         "idempotentHint": true,
         "laneless": true
       },
@@ -73,6 +225,12 @@
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
             "minLength": 3,
+            "type": "string"
+          },
+          "pending": {
+            "description": "A pending prepared with archives.prepare: run its bound action once every .archive-rules row matching it is satisfied. Required where a row matches.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
           "rewrite_history": {
@@ -118,6 +276,12 @@
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
             "minLength": 3,
+            "type": "string"
+          },
+          "pending": {
+            "description": "A pending prepared with archives.prepare: run its bound action once every .archive-rules row matching it is satisfied. Required where a row matches.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
           "revision_id": {
@@ -1404,6 +1568,8 @@
                 "cut.taken",
                 "archive.pushed",
                 "revert.landed",
+                "archive.approved",
+                "archive.prepared",
                 "atom.alias_created",
                 "atom.alias_deleted",
                 "atom.appended_to_section",
@@ -1552,7 +1718,7 @@
               ],
               "type": "string"
             },
-            "maxItems": 117,
+            "maxItems": 119,
             "minItems": 1,
             "type": "array"
           },
@@ -3328,6 +3494,12 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "candidates_awaiting": {
+            "description": "A member's user id: also answer candidates_awaiting, the open cut candidates a matching .cut-rules row still needs that member's approval on, each as snapshots.get answers it.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
           "include_void": {
             "description": "Voided snapshots too, each with its `voided`. Default false.",
             "type": "boolean"

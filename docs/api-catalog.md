@@ -152,7 +152,13 @@ whole history.
   `seats.list` (live seats unless `include_retired`, `parent`, `children`,
   `caps`) and `seats.get` join the API. `carbon spawn` waits on the proposal
   as `carbon grant request` does, and `carbon seats list` and `carbon seats
-  get` read seats.
+  get` read seats. A render or push an `.archive-rules` row gates is
+  prepared, approved and run once (carbon-scm ADR-0010 D8, Carbon SCM R7.25 to
+  R7.32): `archives.prepare`, `archives.approve` and `archives.pending` join
+  the API, `archives.render` and `archives.push` take `pending`,
+  `archives.set_remote` answers `push_held`, and `snapshots.list` takes
+  `candidates_awaiting`. `carbon archive prepare`, `approve` and `pending`
+  drive them, and `carbon archive render` and `push` take `--pending`.
 - **3.6.0** (MINOR). A tree resolution amends its row (Carbon Forge ADR-0204,
   Update of 2026-12-20, Carbon SCM R5.43a): `lanes.resolve` carries every entry
   of the patch it does not name, with its recorded base, takes `drop_entries`

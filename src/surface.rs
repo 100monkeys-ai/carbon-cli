@@ -183,6 +183,9 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     ("cut approve", "tool:snapshots.approve", false),
     ("cut list", "tool:cuts.list", false),
     ("archive render", "tool:archives.render", false),
+    ("archive prepare", "tool:archives.prepare", false),
+    ("archive approve", "tool:archives.approve", false),
+    ("archive pending", "tool:archives.pending", false),
     (
         "archive push",
         "tool:archives.push | fields:deploys,success",

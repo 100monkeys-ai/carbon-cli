@@ -3112,6 +3112,197 @@ async fn cut_prepares_approves_and_names_a_candidate() {
     assert_eq!(calls[3].1["scope"], "workspace");
 }
 
+#[tokio::test]
+async fn archive_prepares_approves_lists_and_runs_a_pending() {
+    // carbon-scm ADR-0010 D8: a render or push an `.archive-rules` row gates
+    // is prepared, approved (success or failure, with a note), listed, and
+    // run once with --pending.
+    let mock = Mock::builder()
+        .tools(&[
+            "archives.prepare",
+            "archives.approve",
+            "archives.pending",
+            "archives.render",
+            "archives.push",
+        ])
+        .start(|_, _| echo())
+        .await;
+    let id = "5b0c1f4e-7d1a-4c55-9f0e-2a7a3b1c9d10";
+    let member = "0e1d2c3b-4a59-4687-9a8b-7c6d5e4f3a21";
+    let runs: Vec<Vec<&str>> = vec![
+        vec![
+            "-w",
+            "ws-9",
+            "-t",
+            "repos/app",
+            "archive",
+            "prepare",
+            "render",
+            "--cut",
+            "v2",
+        ],
+        vec![
+            "-w",
+            "ws-9",
+            "-t",
+            "repos/app",
+            "archive",
+            "prepare",
+            "push",
+        ],
+        vec!["-w", "ws-9", "archive", "approve", id],
+        vec![
+            "-w",
+            "ws-9",
+            "archive",
+            "approve",
+            id,
+            "--failure",
+            "--note",
+            "not this one",
+        ],
+        vec![
+            "-w",
+            "ws-9",
+            "archive",
+            "pending",
+            "--awaiting",
+            member,
+            "--state",
+            "waiting",
+        ],
+        vec!["-w", "ws-9", "-t", "repos/app", "archive", "pending"],
+        vec![
+            "-w",
+            "ws-9",
+            "-t",
+            "repos/app",
+            "archive",
+            "render",
+            "--pending",
+            id,
+        ],
+        vec![
+            "-w",
+            "ws-9",
+            "-t",
+            "repos/app",
+            "archive",
+            "push",
+            "--pending",
+            id,
+        ],
+    ];
+    for args in &runs {
+        let r = carbon(&mock.url, args, &[]).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let calls = mock.tool_calls();
+    let tools: Vec<&str> = calls.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(
+        tools,
+        vec![
+            "archives.prepare",
+            "archives.prepare",
+            "archives.approve",
+            "archives.approve",
+            "archives.pending",
+            "archives.pending",
+            "archives.render",
+            "archives.push"
+        ]
+    );
+    assert_eq!(
+        calls[0].1,
+        json!({ "workspace": "ws-9", "tree": "repos/app", "action": "render", "cut": "v2" })
+    );
+    assert_eq!(
+        calls[1].1,
+        json!({ "workspace": "ws-9", "tree": "repos/app", "action": "push" })
+    );
+    assert_eq!(calls[2].1, json!({ "workspace": "ws-9", "pending": id }));
+    assert_eq!(
+        calls[3].1,
+        json!({ "workspace": "ws-9", "pending": id, "conclusion": "failure", "note": "not this one" })
+    );
+    // Without a tree, every tree's pendings.
+    assert_eq!(
+        calls[4].1,
+        json!({ "workspace": "ws-9", "awaiting": member, "state": "waiting" })
+    );
+    assert_eq!(
+        calls[5].1,
+        json!({ "workspace": "ws-9", "tree": "repos/app" })
+    );
+    assert_eq!(
+        calls[6].1,
+        json!({ "workspace": "ws-9", "tree": "repos/app", "pending": id })
+    );
+    assert_eq!(
+        calls[7].1,
+        json!({ "workspace": "ws-9", "tree": "repos/app", "pending": id })
+    );
+}
+
+/// A pending runs what it is bound to: --pending with --cut, --revision or
+/// --rewrite-history is refused before any call.
+#[tokio::test]
+async fn archive_pending_runs_alone() {
+    let mock = Mock::builder()
+        .tools(&["archives.render", "archives.push"])
+        .start(|_, _| echo())
+        .await;
+    let id = "5b0c1f4e-7d1a-4c55-9f0e-2a7a3b1c9d10";
+    for args in [
+        vec![
+            "-w",
+            "ws-9",
+            "-t",
+            "repos/app",
+            "archive",
+            "render",
+            "--pending",
+            id,
+            "--cut",
+            "v2",
+        ],
+        vec![
+            "-w",
+            "ws-9",
+            "-t",
+            "repos/app",
+            "archive",
+            "render",
+            "--pending",
+            id,
+            "--revision",
+            "4",
+        ],
+        vec![
+            "-w",
+            "ws-9",
+            "-t",
+            "repos/app",
+            "archive",
+            "push",
+            "--pending",
+            id,
+            "--rewrite-history",
+            "--expect-remote-main",
+            "0000000000000000000000000000000000000000",
+        ],
+    ] {
+        let r = carbon(&mock.url, &args, &[]).await;
+        assert_eq!(r.code, 2, "{args:?}: {}", r.stderr);
+        assert!(
+            r.stderr.contains("cannot be used with"),
+            "{args:?}: {}",
+            r.stderr
+        );
+    }
+    assert!(mock.tool_calls().is_empty());
+}
+
 /// carbon-scm ADR-0010 D7 (zaru ITEM-901): a cut names itself and its
 /// scope. `carbon cut` with no name is refused before any call, with the
 /// sentence that says how; with one it always sends `scope: "workspace"`.
