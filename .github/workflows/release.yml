@@ -12,6 +12,13 @@ name: release
 # The tag's version must be the version in Cargo.toml: the CLI's own version.
 # The Carbon MCP API version it speaks is separate, api/catalog.json's
 # api_version, and the notes name it.
+# A release also carries the extensions release/extensions.json names at its
+# cut (ADR-0009, Update of 2026-12-22, U6): for each, the program carbon-<name>
+# built from its repository at the tag named, whose Cargo.toml must say the
+# version named, with CARBON_MCP_API_VERSION set to the API version this
+# carbon speaks. It is packaged beside carbon in every archive, and the notes
+# name it and its version. A release that names none ships carbon alone. The
+# extension's code never enters this tree, and packaging it moves no version.
 
 on:
   push:
@@ -74,10 +81,40 @@ jobs:
           else
             cargo build --locked --release --target "${{ matrix.target }}"
           fi
+      - name: Build the extensions this release names
+        shell: bash
+        env:
+          # cross builds in a container: let the API version through to it.
+          CROSS_BUILD_ENV_PASSTHROUGH: CARBON_MCP_API_VERSION
+        run: |
+          set -euo pipefail
+          CARBON_MCP_API_VERSION="$(jq -r .api_version api/catalog.json | tr -d '\r')"
+          export CARBON_MCP_API_VERSION
+          case "${{ matrix.target }}" in *windows*) sfx=.exe ;; *) sfx= ;; esac
+          mkdir out
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" out/
+          jq -r '.extensions[] | [.name, .repository, .tag, .version] | @tsv' release/extensions.json \
+            | tr -d '\r' > extensions.tsv
+          while IFS=$'\t' read -r name repo tag version; do
+            git clone --quiet --depth 1 --branch "$tag" "$repo" "ext/$name"
+            got="$(sed -n 's/^version = "\(.*\)"$/\1/p' "ext/$name/Cargo.toml" | head -n 1)"
+            if [ "$got" != "$version" ]; then
+              echo "::error::release/extensions.json names carbon-$name $version at $tag, but its Cargo.toml says ${got:-nothing}"
+              exit 1
+            fi
+            if [ "${{ matrix.cross }}" = "true" ]; then
+              (cd "ext/$name" && cross build --locked --release --target "${{ matrix.target }}")
+            else
+              (cd "ext/$name" && cargo build --locked --release --target "${{ matrix.target }}")
+            fi
+            cp "ext/$name/target/${{ matrix.target }}/release/carbon-$name$sfx" out/
+            echo "built carbon-$name $version for Carbon MCP API $CARBON_MCP_API_VERSION"
+          done < extensions.tsv
+          ls -l out
       - uses: actions/upload-artifact@v4
         with:
           name: bin-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/${{ matrix.exe }}
+          path: out/
           if-no-files-found: error
 
   universal:
@@ -91,14 +128,17 @@ jobs:
           path: artifacts
       - run: |
           set -euo pipefail
-          lipo -create -output carbon \
-            artifacts/bin-x86_64-apple-darwin/carbon \
-            artifacts/bin-aarch64-apple-darwin/carbon
-          lipo -info carbon
+          # carbon and every extension the build made.
+          mkdir out
+          for f in artifacts/bin-aarch64-apple-darwin/*; do
+            n="$(basename "$f")"
+            lipo -create -output "out/$n" "artifacts/bin-x86_64-apple-darwin/$n" "$f"
+            lipo -info "out/$n"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: bin-universal-apple-darwin
-          path: carbon
+          path: out/
           if-no-files-found: error
 
   crates:
@@ -153,15 +193,16 @@ jobs:
           for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl universal-apple-darwin; do
             d="carbon-$v-$t"
             mkdir "$d"
-            cp "artifacts/bin-$t/carbon" "$d/carbon"
-            chmod 755 "$d/carbon"
+            # carbon, and beside it every extension this release names.
+            cp "artifacts/bin-$t/"* "$d/"
+            chmod 755 "$d"/carbon*
             cp LICENSE NOTICE README.md "$d/"
             tar czf "dist/$d.tar.gz" "$d"
           done
           t=x86_64-pc-windows-msvc
           d="carbon-$v-$t"
           mkdir "$d"
-          cp "artifacts/bin-$t/carbon.exe" "$d/"
+          cp "artifacts/bin-$t/"* "$d/"
           cp LICENSE NOTICE README.md "$d/"
           zip -qr "dist/$d.zip" "$d"
           (cd dist && sha256sum -- * > SHA256SUMS)
@@ -174,6 +215,11 @@ jobs:
             git for-each-ref "refs/tags/${GITHUB_REF_NAME}" --format='%(contents)'
             echo
             echo "carbon ${{ needs.version.outputs.version }} speaks Carbon MCP API $(jq -r .api_version api/catalog.json)."
+            if [ "$(jq '.extensions | length' release/extensions.json)" = 0 ]; then
+              echo "It carries no extension."
+            else
+              jq -r '.extensions[] | "It carries carbon-\(.name) \(.version), built from \(.repository) at \(.tag), beside carbon in every archive."' release/extensions.json
+            fi
             echo "Verify a download with \`sha256sum --ignore-missing -c SHA256SUMS\`."
           } > notes.md
       - name: Release

@@ -52,9 +52,35 @@ is the SCM tools of the specification ([The API catalog](api-catalog.md)).
 
 `carbon` holds only commands over the specification's SCM tools (ADR-0009,
 Update of 2026-12-21). Carbon Forge's own commands are in its extension,
-`carbon-forge`, released with Carbon Forge rather than with `carbon`:
+`carbon-forge`, whose code and version are Carbon Forge's, not `carbon`'s:
 `carbon forge ground`, `carbon forge grounding patch`, `carbon forge ledger
 import|archive|unarchive|delete|restore`, `carbon forge import git`, `carbon
 forge grant request`, `carbon forge decision link|unlink` and `carbon forge
 tree archive|unarchive|delete|restore`. It makes each of its calls with
 `carbon call`, under the profile `carbon` chose.
+
+## Extensions in a release
+
+A release of `carbon` may carry extensions, packaged beside `carbon` in every
+archive so that `carbon <name>` works on install (ADR-0009, Update of
+2026-12-22). `release/extensions.json` names them at the release's cut, each
+by `name` (the program is `carbon-<name>`), `repository` (its open code),
+`tag` and `version`:
+
+```json
+{
+  "format": "carbon-release-extensions/1",
+  "extensions": [
+    { "name": "forge", "repository": "https://github.com/100monkeys-ai/carbon-forge-cli", "tag": "nn/X.Y.Z", "version": "X.Y.Z" }
+  ]
+}
+```
+
+The release workflow builds each one from its repository at that tag for
+every target, refuses one whose `Cargo.toml` says another version, and builds
+it with `CARBON_MCP_API_VERSION` set to the Carbon MCP API version this
+`carbon` speaks, so the extension can refuse a `carbon` that speaks another.
+The release's notes name each extension and its version. A release that names
+none ships `carbon` alone. An extension keeps its own version: carrying it
+moves neither `carbon`'s nor the API's. `carbon upgrade` replaces `carbon`
+alone.

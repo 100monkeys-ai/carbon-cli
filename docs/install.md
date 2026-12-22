@@ -30,6 +30,10 @@ tar xzf carbon-5.0.0-x86_64-unknown-linux-musl.tar.gz
 install carbon-5.0.0-x86_64-unknown-linux-musl/carbon ~/.local/bin/
 ```
 
+An archive also holds each extension the release carries, such as
+`carbon-forge`, beside `carbon`; install it the same way. The release's notes
+name each one and its version ([Extensions](extensions.md)).
+
 Releases are **checksummed, not signed**: `SHA256SUMS` proves a download is
 the file the release published, not who published it.
 
