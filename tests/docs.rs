@@ -143,7 +143,9 @@ fn the_catalog_is_the_one_the_specification_generates() {
 /// approved and run once (carbon-scm ADR-0010 D8): `archives.prepare`,
 /// `archives.approve` and `archives.pending` join it, `archives.render` and
 /// `archives.push` take `pending`, and `snapshots.list` takes
-/// `candidates_awaiting`. On 3.6.0, where a tree resolution amends its row
+/// `candidates_awaiting`. `trees.apply_patch`'s upsert takes `replaces`
+/// (carbon-scm ADR-0017). Published 2026-12-21 with the catalog the Carbon SCM
+/// specification 4.0.0 states, which this is. On 3.6.0, where a tree resolution amends its row
 /// (`lanes.resolve` takes `drop_entries`, 3.6.0), on 3.5.0's
 /// `sessions.report_usage`, 3.4.0's `expected_composition_hash`, 3.3.0's lane
 /// checkpoints, 3.2.0's spawn `brief`, 3.1.0's `tokens.renew`, 3.0.0's named
@@ -157,7 +159,7 @@ fn the_catalog_is_api_4_0_0_where_a_person_accepts_the_seats_agents_make() {
     assert_eq!(v["api_version"], "4.0.0");
     assert_eq!(
         v["catalog_sha256"],
-        "2b13decd56ccbb313d8892dd5a2a8a300949022dc1f65f5d2a4c4b635ba21a95"
+        "38a68b75a5b893d4745662012da0e22f122f4cf9299bcb50fe7a3ca748ccbe34"
     );
     let tool = |name: &str| {
         v["tools"]
@@ -195,6 +197,12 @@ fn the_catalog_is_api_4_0_0_where_a_person_accepts_the_seats_agents_make() {
             "{name} takes {arg}"
         );
     }
+    assert_eq!(
+        tool("trees.apply_patch")["inputSchema"]["properties"]["operations"]["items"]["properties"]
+            ["replaces"]["enum"],
+        serde_json::json!(["generated", "vendored", "rewrite"]),
+        "trees.apply_patch upserts take replaces"
+    );
     let spawn = v["tools"]
         .as_array()
         .unwrap()

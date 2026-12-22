@@ -163,6 +163,11 @@ whole history.
   `archives.set_remote` answers `push_held`, and `snapshots.list` takes
   `candidates_awaiting`. `carbon archive prepare`, `approve` and `pending`
   drive them, and `carbon archive render` and `push` take `--pending`.
+  `trees.apply_patch`'s upsert takes `replaces` (`generated`, `vendored` or
+  `rewrite`), required when it replaces an existing text file whole and
+  admitted where the workspace's `.replace-rules` page says (carbon-scm
+  ADR-0017). 4.0.0 is published at the cut of 2026-12-21 with this catalog,
+  `carbon` 5.0.0's.
 - **3.6.0** (MINOR). A tree resolution amends its row (Carbon Forge ADR-0204,
   Update of 2026-12-20, Carbon SCM R5.43a): `lanes.resolve` carries every entry
   of the patch it does not name, with its recorded base, takes `drop_entries`

@@ -1,6 +1,6 @@
 {
   "api_version": "4.0.0",
-  "catalog_sha256": "2b13decd56ccbb313d8892dd5a2a8a300949022dc1f65f5d2a4c4b635ba21a95",
+  "catalog_sha256": "38a68b75a5b893d4745662012da0e22f122f4cf9299bcb50fe7a3ca748ccbe34",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-06-18",
@@ -4099,7 +4099,7 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Change entries of a code tree in one changeset without resending its manifest: patch text in a file as pages.apply_patch does (old_string, new_string, replace_all, regex), upsert a file from content_text or a blob, remove or move one. In order; one refusal refuses all. dry_run predicts each. `lane` stores one lane patch instead, answering rule_conflicts; without it, refused on a protected trunk.",
+      "description": "Change entries of a code tree in one changeset without resending its manifest: patch a file's text as pages.apply_patch does, upsert a new file from content_text or a blob (replacing a text file whole needs `replaces`), remove or move one. In order; one refusal refuses all. dry_run predicts each. `lane` stores one lane patch, answering rule_conflicts; else refused on a protected trunk.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -4240,6 +4240,15 @@
                 "replace_all": {
                   "description": "patch only: replace every match; default false.",
                   "type": "boolean"
+                },
+                "replaces": {
+                  "description": "upsert only, and required when it replaces an existing text file whole: generated (a tool's output), vendored (a copy of a file kept elsewhere) or rewrite (keeps under half the old lines). Change a file with op patch instead; a workspace's .replace-rules page says where a replacement is admitted.",
+                  "enum": [
+                    "generated",
+                    "vendored",
+                    "rewrite"
+                  ],
+                  "type": "string"
                 },
                 "sha256": {
                   "description": "upsert only: a blob this workspace holds; not with content_text.",
