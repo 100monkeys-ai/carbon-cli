@@ -274,8 +274,7 @@ fn the_phenotype_check_compares_a_manifest() {
 /// ADR-169 D5): a state that runs apt-get on such an image points apt at
 /// https first, or the network layer refuses every fetch and the state
 /// fails (zaru ITEM-1343).
-const APT_OVER_HTTPS: &str =
-    "sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources";
+const APT_OVER_HTTPS: &str = "sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources";
 
 #[test]
 fn apt_fetches_over_https_as_the_apt_debian_preset_admits() {
