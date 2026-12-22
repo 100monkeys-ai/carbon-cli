@@ -135,9 +135,14 @@ fn the_catalog_is_the_one_the_specification_generates() {
     assert_eq!(v["server"], serde_json::json!({"name": "carbon-scm-spec"}));
 }
 
-/// Carbon MCP API 4.0.0 (carbon-scm ADR-0016, DEC-16; the coordinator's
-/// MAJOR for batch 12): the catalog this carbon carries, pinned by its hash,
-/// as nuclear-notes serves it. A person accepts every seat an agent makes or
+/// Carbon MCP API 4.1.0 (Jeshua's word, carbon-scm ADR-0004 D7; carbon-scm
+/// ITEM-49): the catalog of 4.0.0 as `carbon` 5.0.0 carries it, under a new
+/// version, because release cut 4.0.0 carried another 4.0.0 catalog
+/// (`2b13decd…`, without `trees.apply_patch`'s `replaces`) and two release
+/// cuts carrying one version with different catalogs stop carbon-scm.com's
+/// build (ADR-0004 D6). The tools, and so the hash, are 4.0.0's as
+/// nuclear-notes serves it. Carbon MCP API 4.0.0 (carbon-scm ADR-0016,
+/// DEC-16; the coordinator's MAJOR for batch 12): A person accepts every seat an agent makes or
 /// retires: `tokens.spawn` takes `proposal`, and `seats.list` and `seats.get`
 /// join the API. A render or push an `.archive-rules` row gates is prepared,
 /// approved and run once (carbon-scm ADR-0010 D8): `archives.prepare`,
@@ -152,11 +157,11 @@ fn the_catalog_is_the_one_the_specification_generates() {
 /// cuts, 2.1.0's child seats and 2.0.0's `lanes.resolve`, which requires
 /// `computed_against`.
 #[test]
-fn the_catalog_is_api_4_0_0_where_a_person_accepts_the_seats_agents_make() {
+fn the_catalog_is_api_4_1_0_where_a_person_accepts_the_seats_agents_make() {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root().join("api/catalog.json")).unwrap())
             .unwrap();
-    assert_eq!(v["api_version"], "4.0.0");
+    assert_eq!(v["api_version"], "4.1.0");
     assert_eq!(
         v["catalog_sha256"],
         "38a68b75a5b893d4745662012da0e22f122f4cf9299bcb50fe7a3ca748ccbe34"

@@ -1,4 +1,11 @@
 {
   "format": "carbon-release-extensions/1",
-  "extensions": []
+  "extensions": [
+    {
+      "name": "forge",
+      "repository": "https://github.com/100monkeys-ai/carbon-forge-cli",
+      "tag": "nn/1.0.0",
+      "version": "1.0.0"
+    }
+  ]
 }

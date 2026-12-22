@@ -147,6 +147,14 @@ What each Carbon MCP API version changed from the one before it, since 1.17.0,
 the version `carbon` 1.11.0 spoke. Each server's own catalog page keeps the
 whole history.
 
+- **4.1.0** (MINOR, Jeshua's word, ADR-0004 D7; carbon-scm ITEM-49). The tools
+  of 4.0.0 as `carbon` 5.0.0 carries them and Carbon Forge serves them
+  (`catalog_sha256` `38a68b75…`), under a new version. Release cut 4.0.0
+  carried an earlier 4.0.0 catalog (`2b13decd…`), in which
+  `trees.apply_patch`'s upsert took no `replaces`; that argument, and the
+  description that names it, are what moved since. Two release cuts carrying
+  one version with different catalogs stop carbon-scm.com's build (ADR-0004
+  D6), so the catalog takes a version of its own. `carbon` 5.0.1 speaks 4.1.0.
 - **4.0.0** (MAJOR). A person accepts every seat an agent makes or retires
   (carbon-scm ADR-0016, Carbon SCM R8.15b, R8.17a, R8.3b to R8.3d).
   `tokens.spawn` naming a new label proposes the child seat to a person and
