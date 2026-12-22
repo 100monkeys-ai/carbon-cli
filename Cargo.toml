@@ -62,6 +62,8 @@ keyring = "3"
 
 [dev-dependencies]
 axum = "0.8"
+# tests/carbon_pipelines.rs reads .carbon/pipelines/ci.yaml and the GitHub workflows.
+serde_yaml = "0.9"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 

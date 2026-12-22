@@ -1,0 +1,213 @@
+# carbon-cli's ci pipeline (zaru ITEM-213; Carbon SCM chapter 12, Pipelines;
+# Carbon Forge ADR-0216 D2, ADR-0217 D2.2 and D4): .github/workflows/ci.yml's
+# checks translated onto AEGIS, so every lane runs them before it lands, not
+# only the mirror's push to main. Its parity with ci.yml, job by job, is
+# recorded on ITEM-213; tests/carbon_pipelines.rs reads this file as Carbon
+# reads a pipeline file.
+#
+# Until the cutover this pipeline only shadows GitHub: its runs never gate,
+# and ci.yml keeps running on the archive's push to main (ADR-0217 D7.1).
+# release.yml stays on GitHub (the reason is in tests/carbon_pipelines.rs).
+#
+# The run's tree is materialized by the start into the volume `tree`
+# (AEGIS ADR-147 C4); each step mounts it read-only at /workspace and works
+# on a copy, so no step's writes reach another's. That is GitHub's
+# actions/checkout.
+#
+# The toolchain is stable Rust, as dtolnay/rust-toolchain@stable installs it
+# on GitHub: the mirrored rust image's, with rustfmt and clippy added. The
+# registry and the target are cached per state, as Swatinem/rust-cache
+# cached them.
+#
+# What ci.yml says and this file cannot:
+# - check's macOS and Windows runners: AEGIS runs no macOS or Windows step
+#   (ADR-0217 D4.3). CHECK_WINDOWS cross-checks clippy for
+#   x86_64-pc-windows-gnu on Linux (carbon-scm ITEM-16); the macOS and
+#   Windows tests stay with GitHub's run on the archive.
+# - verify-phenotype reads the git commit's Carbon-* trailers. A run has no
+#   commit: VERIFY_PHENOTYPE verifies the run's tree against its manifest
+#   digest instead (zaru ITEM-809), and fails, saying so, while the run names
+#   no digest.
+#
+# Images: every image is pinned by digest through ghcr.io/100monkeys-ai/mirror:
+#   rust      docker/library/rust 1-slim-bookworm sha256:e7e97f5b…
+name: ci
+
+# ci.yml runs on push to main, which is lane.landed. A lane is the pull
+# request GitHub never sees (spec 7.3a keeps lane branches off the mirror),
+# so lane.updated is the check before landing; a cut is cut.taken. Every
+# lane runs: no filter (the zaru-fleet coordinator, 2026-12-22, on zaru
+# ITEM-1089). The definition is always the trunk's (R12.6).
+on:
+  lane.updated: {}
+  lane.landed: {}
+  cut.taken: {}
+
+# A trunk run's group is its revision, which no other run shares, so
+# cancel_in_progress cancels only a lane's earlier run (ADR-0217 D3.10).
+concurrency:
+  group: 'ci-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}'
+  cancel_in_progress: true
+
+spec:
+  apiVersion: 100monkeys.ai/v1
+  kind: Workflow
+  metadata:
+    name: carbon-cli-ci
+    version: '1.0.0'
+    description: The carbon-cli ci pipeline, translated from .github/workflows/ci.yml.
+    labels:
+      pipeline: ci
+  spec:
+    initial_state: START
+    states:
+      # Every job needs START, as every GitHub job starts from the event: the
+      # initial state cannot declare needs (AEGIS ADR-015, Update of
+      # 2026-12-19), and a needs state starts once START has ended.
+      START:
+        kind: Action
+        action: update_blackboard
+        args:
+          pipeline: ci
+          revision: '{{input.carbon_pipeline.revision_id}}'
+        transitions: []
+
+      # ---- check: fmt, clippy, test (ubuntu-latest) -----------------------
+      CHECK:
+        kind: ContainerRun
+        name: fmt, clippy, test (linux)
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            rustup component add rustfmt clippy
+            cp -a /workspace/. /src/ && cd /src
+            cargo fmt --all --check
+            cargo clippy --all-targets --locked -- -D warnings
+            cargo test --locked
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: /cache/target
+          CARBON_KEYRING: 'off'
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 4000, memory: 8Gi, timeout: 60m }
+        cache:
+          key: cargo-carbon-cli-check
+          restore_keys: [cargo-carbon-cli-]
+          paths: [/usr/local/rustup, /usr/local/cargo/registry, /cache/target]
+        network:
+          egress:
+            - preset: crates
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+        transitions: []
+
+      # ---- check: windows-latest, clippy only -----------------------------
+      # Translated with loss: AEGIS runs no Windows step. Clippy for the
+      # GNU Windows target catches the cfg and dead-code breaks a landing can
+      # bring (carbon-scm ITEM-16); mingw is the C compiler ring's build
+      # script needs for that target. The Windows tests stay with GitHub.
+      CHECK_WINDOWS:
+        kind: ContainerRun
+        name: clippy (x86_64-pc-windows-gnu, cross-checked on linux)
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            apt-get update
+            apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+            rustup component add clippy
+            rustup target add x86_64-pc-windows-gnu
+            cp -a /workspace/. /src/ && cd /src
+            cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: /cache/target
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 4000, memory: 8Gi, timeout: 60m }
+        cache:
+          key: cargo-carbon-cli-windows
+          restore_keys: [cargo-carbon-cli-]
+          paths: [/usr/local/rustup, /usr/local/cargo/registry, /cache/target]
+        network:
+          egress:
+            - preset: crates
+            - preset: apt-debian
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+        transitions: []
+
+      # ---- verify-phenotype: verify the Carbon-* trailers -----------------
+      # GitHub builds carbon outside the checkout, then verifies HEAD's
+      # Carbon-* trailers against the checked-out tree. A run has no commit,
+      # so the same build verifies the run's tree against its manifest digest
+      # (zaru ITEM-809): the digest the run names, or else the one its
+      # materialization marker records. Without --manifest, carbon seal
+      # verify compares nothing and passes, so with no digest the state
+      # fails, saying so.
+      VERIFY_PHENOTYPE:
+        kind: ContainerRun
+        name: verify the run's tree against its manifest
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            cp -a /workspace/. /src/ && cd /src
+            CARGO_TARGET_DIR=/cache/release cargo build --locked --release
+            manifest="${CARBON_MANIFEST:-}"
+            if [ -z "$manifest" ] && [ -f /workspace/.carbon/materialized.json ]; then
+              manifest="$(sed -n 's/.*"manifest_sha256": *"\([0-9a-f]\{64\}\)".*/\1/p' /workspace/.carbon/materialized.json | head -n 1)"
+            fi
+            if [ -z "$manifest" ]; then
+              echo "This step was not translated: verify-phenotype at .github/workflows/ci.yml:40; the run names no manifest digest to verify its tree against (zaru ITEM-809)."
+              exit 1
+            fi
+            /cache/release/release/carbon seal verify /workspace --manifest "$manifest"
+        env:
+          CARGO_TERM_COLOR: always
+          CARBON_MANIFEST: '{{input.carbon_pipeline.manifest_sha256}}'
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 4000, memory: 8Gi, timeout: 60m }
+        cache:
+          key: cargo-carbon-cli-release
+          restore_keys: [cargo-carbon-cli-]
+          paths: [/usr/local/cargo/registry, /cache/release]
+        network:
+          egress:
+            - preset: crates
+        transitions: []
+
+      # ---- package: package the crate (cargo publish --dry-run) -----------
+      PACKAGE:
+        kind: ContainerRun
+        name: package the crate (cargo publish --dry-run)
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            cp -a /workspace/. /src/ && cd /src
+            cargo package --locked --list
+            cargo publish --locked --dry-run
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: /cache/target
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 4000, memory: 8Gi, timeout: 60m }
+        cache:
+          key: cargo-carbon-cli-package
+          restore_keys: [cargo-carbon-cli-]
+          paths: [/usr/local/cargo/registry, /cache/target]
+        network:
+          egress:
+            - preset: crates
+        transitions: []

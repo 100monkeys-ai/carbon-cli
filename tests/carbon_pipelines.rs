@@ -1,0 +1,306 @@
+//! This repository's Carbon pipelines (zaru ITEM-213; Carbon SCM chapter 12,
+//! Pipelines; Carbon Forge ADR-0216 D2 and ADR-0217 D2.2, D4 and D7).
+//!
+//! `.carbon/pipelines/ci.yaml` is `.github/workflows/ci.yml` translated onto
+//! AEGIS: one inline manifest that Carbon dispatches on every lane, every
+//! landing and every cut, with the definition read from the trunk (R12.6).
+//! These tests read it as Carbon reads a pipeline file (R12.2): exactly its
+//! keys, `name` the file's, `spec` an inline manifest of kind Workflow.
+//!
+//! Each GitHub job keeps a state of its own name (the job id in capitals,
+//! `-` as `_`), and each of `check`'s operating systems is translated or
+//! named in [`OS_NOT_TRANSLATED`] with its reason, so a job or an operating
+//! system added to ci.yml without its translation fails here. Every other
+//! GitHub workflow stays on GitHub with the reason in [`STAYS_ON_GITHUB`].
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use serde_yaml::{Mapping, Value};
+
+const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+
+/// GitHub workflows that are not translated, each with the reason.
+const STAYS_ON_GITHUB: &[(&str, &str)] = &[(
+    "release.yml",
+    "it builds the binaries on macOS and Windows runners and publishes to crates.io and GitHub \
+     Releases; AEGIS has no macOS or Windows runner and no publish binding for this tree, so it \
+     stays on GitHub until the cutover",
+)];
+
+/// The operating systems of ci.yml's `check` matrix with no full state here.
+const OS_NOT_TRANSLATED: &[(&str, &str)] = &[
+    (
+        "macos-latest",
+        "AEGIS runs no macOS step (ADR-0217 D4.3: runs-on macos-* is not translated); \
+         the GitHub run on the archive keeps it (ADR-0217 D7.1)",
+    ),
+    (
+        "windows-latest",
+        "AEGIS runs no Windows step (ADR-0217 D4.3); CHECK_WINDOWS cross-checks clippy for \
+         x86_64-pc-windows-gnu on Linux (carbon-scm ITEM-16), and the tests stay with the \
+         GitHub run on the archive",
+    ),
+];
+
+/// The jobs whose every `run` line the state runs unchanged.
+const SAME_COMMANDS: &[&str] = &["check", "package"];
+
+fn read(path: &str) -> String {
+    std::fs::read_to_string(Path::new(ROOT).join(path))
+        .unwrap_or_else(|e| panic!("{path} is not readable: {e}"))
+}
+
+fn yaml(path: &str) -> Mapping {
+    match serde_yaml::from_str::<Value>(&read(path)) {
+        Ok(Value::Mapping(m)) => m,
+        Ok(other) => panic!("{path} is not a mapping: {other:?}"),
+        Err(e) => panic!("{path} is not YAML: {e}"),
+    }
+}
+
+fn key<'a>(m: &'a Mapping, k: &str) -> Option<&'a Value> {
+    m.get(Value::String(k.to_string()))
+}
+
+fn ci() -> Mapping {
+    yaml(".carbon/pipelines/ci.yaml")
+}
+
+fn spec() -> Mapping {
+    match key(&ci(), "spec") {
+        Some(Value::Mapping(m)) => m.clone(),
+        other => panic!("ci.yaml's spec is not a manifest: {other:?}"),
+    }
+}
+
+fn states() -> Mapping {
+    spec()["spec"]["states"]
+        .as_mapping()
+        .expect("ci.yaml's manifest has states")
+        .clone()
+}
+
+fn github_jobs() -> Mapping {
+    key(&yaml(".github/workflows/ci.yml"), "jobs")
+        .and_then(Value::as_mapping)
+        .expect("ci.yml has jobs")
+        .clone()
+}
+
+/// The state a GitHub job translates to: its id in capitals, `-` as `_`.
+fn state_of_job(job: &str) -> String {
+    job.to_uppercase().replace('-', "_")
+}
+
+/// A state's command, its lines joined.
+fn command_of(state: &str) -> String {
+    let states = states();
+    let command = states
+        .get(Value::String(state.to_string()))
+        .unwrap_or_else(|| panic!("ci.yaml has no state {state}"))["command"]
+        .as_sequence()
+        .unwrap_or_else(|| panic!("{state} has no command"));
+    command
+        .iter()
+        .map(|c| c.as_str().expect("a command string"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn the_pipelines_are_ci_and_nothing_else() {
+    let mut names: Vec<String> = std::fs::read_dir(Path::new(ROOT).join(".carbon/pipelines"))
+        .expect(".carbon/pipelines exists")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["ci.yaml"]);
+}
+
+#[test]
+fn the_envelope_is_what_carbon_reads() {
+    let ci = ci();
+    let mut keys: Vec<&str> = ci
+        .keys()
+        .map(|k| k.as_str().expect("a string key"))
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["concurrency", "name", "on", "spec"]);
+    assert_eq!(key(&ci, "name").and_then(Value::as_str), Some("ci"));
+    let spec = spec();
+    assert_eq!(
+        key(&spec, "kind").and_then(Value::as_str),
+        Some("Workflow"),
+        "spec must be an inline AEGIS manifest of kind Workflow"
+    );
+    let initial = spec["spec"]["initial_state"]
+        .as_str()
+        .expect("the manifest names its initial state");
+    assert!(
+        states().contains_key(Value::String(initial.to_string())),
+        "the initial state {initial} is not a state"
+    );
+}
+
+/// Every lane, every landing and every cut runs ci, with no filter (the
+/// zaru-fleet coordinator, 2026-12-22, on zaru ITEM-1089).
+#[test]
+fn every_lane_landing_and_cut_starts_a_run() {
+    let on = key(&ci(), "on")
+        .and_then(Value::as_mapping)
+        .expect("ci.yaml's on is a mapping")
+        .clone();
+    let mut events: Vec<&str> = on.keys().map(|k| k.as_str().unwrap()).collect();
+    events.sort();
+    assert_eq!(events, ["cut.taken", "lane.landed", "lane.updated"]);
+    for (event, filters) in &on {
+        let filters = filters.as_mapping().cloned().unwrap_or_default();
+        assert!(
+            filters.is_empty(),
+            "{} filters {filters:?}: every lane, landing and cut runs ci",
+            event.as_str().unwrap()
+        );
+    }
+}
+
+#[test]
+fn every_github_job_has_its_state() {
+    let states = states();
+    let missing: Vec<String> = github_jobs()
+        .keys()
+        .map(|k| state_of_job(k.as_str().unwrap()))
+        .filter(|s| !states.contains_key(Value::String(s.clone())))
+        .collect();
+    assert!(missing.is_empty(), "ci.yml jobs with no state: {missing:?}");
+}
+
+#[test]
+fn every_os_of_check_is_translated_or_has_a_reason() {
+    let jobs = github_jobs();
+    let os: BTreeSet<String> = jobs[&Value::String("check".into())]["strategy"]["matrix"]["os"]
+        .as_sequence()
+        .expect("check runs over a matrix of os")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let mut expected: BTreeSet<String> = OS_NOT_TRANSLATED
+        .iter()
+        .map(|(o, _)| o.to_string())
+        .collect();
+    expected.insert("ubuntu-latest".to_string());
+    assert_eq!(
+        os, expected,
+        "check's operating systems are ubuntu-latest, translated as CHECK, and OS_NOT_TRANSLATED"
+    );
+    assert!(
+        states().contains_key(Value::String("CHECK_WINDOWS".into())),
+        "windows-latest's clippy cross-check is CHECK_WINDOWS"
+    );
+}
+
+#[test]
+fn every_github_workflow_is_translated_or_stays_with_a_reason() {
+    let mut files: Vec<String> = std::fs::read_dir(Path::new(ROOT).join(".github/workflows"))
+        .expect(".github/workflows exists")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    let mut expected: Vec<String> = STAYS_ON_GITHUB.iter().map(|(f, _)| f.to_string()).collect();
+    expected.push("ci.yml".to_string());
+    expected.sort();
+    assert_eq!(
+        files, expected,
+        "ci.yml is translated; every other workflow is in STAYS_ON_GITHUB"
+    );
+}
+
+/// GitHub's commands run unchanged: every `run` line of the job is a line of
+/// its state's command.
+#[test]
+fn the_states_run_the_github_commands() {
+    let jobs = github_jobs();
+    for job in SAME_COMMANDS {
+        let command = command_of(&state_of_job(job));
+        let lines: BTreeSet<&str> = command.lines().map(str::trim).collect();
+        let steps = jobs[&Value::String(job.to_string())]["steps"]
+            .as_sequence()
+            .unwrap_or_else(|| panic!("{job} has steps"));
+        for step in steps {
+            let Some(run) = step["run"].as_str() else {
+                continue;
+            };
+            // `set -…` is the shell's setup, which each state makes for itself.
+            for line in run
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("set -"))
+            {
+                assert!(
+                    lines.contains(line),
+                    "{job}'s `{line}` is not in {}'s command",
+                    state_of_job(job)
+                );
+            }
+        }
+    }
+    // cargo test runs with no keychain, as on GitHub.
+    let check = &states()[&Value::String("CHECK".into())];
+    assert_eq!(check["env"]["CARBON_KEYRING"].as_str(), Some("off"));
+}
+
+/// The trailer check verifies the run's tree against a manifest digest; with
+/// none to compare, `carbon seal verify` compares nothing and passes, so the
+/// state must never run it without `--manifest` (zaru ITEM-809).
+#[test]
+fn the_phenotype_check_compares_a_manifest() {
+    let command = command_of("VERIFY_PHENOTYPE");
+    let verify: Vec<&str> = command
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("seal verify"))
+        .collect();
+    assert!(
+        !verify.is_empty(),
+        "VERIFY_PHENOTYPE runs carbon seal verify"
+    );
+    for line in verify {
+        assert!(line.contains("--manifest"), "`{line}` compares nothing");
+    }
+}
+
+/// Every image a state or service pulls is pinned by digest from our mirror.
+#[test]
+fn every_image_is_pinned_from_our_mirror() {
+    fn walk(v: &Value, at: &str, out: &mut Vec<String>) {
+        match v {
+            Value::Mapping(m) => {
+                for (k, v) in m {
+                    let k = k.as_str().unwrap_or("?");
+                    if k == "image" {
+                        if let Some(image) = v.as_str() {
+                            if !(image.starts_with("ghcr.io/100monkeys-ai/mirror/")
+                                && image.contains("@sha256:"))
+                            {
+                                out.push(format!("{at}.{k}: {image}"));
+                            }
+                        }
+                    }
+                    walk(v, &format!("{at}.{k}"), out);
+                }
+            }
+            Value::Sequence(s) => {
+                for (i, v) in s.iter().enumerate() {
+                    walk(v, &format!("{at}[{i}]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut refused = Vec::new();
+    walk(&Value::Mapping(spec()), "spec", &mut refused);
+    assert!(
+        refused.is_empty(),
+        "images not pinned by digest from ghcr.io/100monkeys-ai/mirror/: {refused:?}"
+    );
+}
