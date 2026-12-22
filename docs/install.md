@@ -126,7 +126,8 @@ After `initialize`, `carbon` reads the Carbon MCP API version the server
 implements, its `initialize` answer's `_meta["carbon-scm.com/api"]`, and
 compares it with the Carbon MCP API version it speaks. `serverInfo.version`
 is the server's own version (Carbon Forge answers its own API version there)
-and is never read as the API's:
+and is never read as the API's; `carbon version --server --json` reports it
+as `server.version`, for an extension that checks its vendor's API by it:
 
 | Server advertises | What carbon does |
 | --- | --- |

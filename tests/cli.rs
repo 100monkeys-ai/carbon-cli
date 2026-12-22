@@ -1359,6 +1359,39 @@ async fn version_against_a_server() {
     );
 }
 
+/// carbon-scm ITEM-45, ADR-0009 U8: an extension learns the server's own
+/// version, its `serverInfo.version` (Carbon Forge answers its own API
+/// version there), from `carbon version --server --json`, apart from the
+/// Carbon MCP API version the server implements.
+#[tokio::test]
+async fn version_against_a_server_names_the_servers_own_version() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .server_version(Some(carbon_cli::mcp::MCP_API_VERSION))
+        .server_info_version(Some("1.2.3"))
+        .start(|_, _| echo())
+        .await;
+    let r = carbon("unused", &["version", "--server", &mock.url, "--json"], &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["server"]["version"], "1.2.3");
+    assert_eq!(v["server"]["mcp_api"], carbon_cli::mcp::MCP_API_VERSION);
+
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .server_version(Some(carbon_cli::mcp::MCP_API_VERSION))
+        .server_info_version(None)
+        .start(|_, _| echo())
+        .await;
+    let r = carbon("unused", &["version", "--server", &mock.url, "--json"], &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert!(
+        v["server"].get("version").is_some_and(Value::is_null),
+        "a server that names no version of its own answers null: {v}"
+    );
+}
+
 #[tokio::test]
 async fn a_major_mismatch_refuses_unless_ignored() {
     let mock = Mock::builder()

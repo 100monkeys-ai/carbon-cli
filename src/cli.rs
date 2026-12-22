@@ -2374,9 +2374,18 @@ async fn version_cmd(ctx: &Ctx) -> Result<ExitCode> {
     if ctx.server_from_cli {
         let client = ctx.client().await?;
         let (server_version, verdict) = client.version_check().await?;
+        // The server's own version, apart from the API it implements: an
+        // extension checks its vendor's API by it (ADR-0009 U8).
+        let own = client
+            .initialize()
+            .await?
+            .pointer("/serverInfo/version")
+            .cloned()
+            .unwrap_or(Value::Null);
         v["server"] = json!({
             "url": ctx.server(),
             "mcp_api": server_version,
+            "version": own,
             "compat": verdict,
         });
     }
