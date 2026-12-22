@@ -188,6 +188,8 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     ("lane approve", "tool:lanes.approve", false),
     ("lane land", "tool:lanes.land", false),
     ("lane abandon", "tool:lanes.abandon", false),
+    ("lane checkpoint", "tool:lanes.set_checkpoint", false),
+    ("lane uncheckpoint", "tool:lanes.unset_checkpoint", false),
     ("clearance request", "tool:clearances.request", false),
     ("cut", "tool:snapshots.cut", false),
     ("cut notes", "tool:cuts.notes", false),

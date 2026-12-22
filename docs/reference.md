@@ -300,6 +300,7 @@ Options:
 - `--limit <LIMIT>`: At most this many entries in one answer
 - `--offset <OFFSET>`: Start at this entry (from a previous answer's next_offset)
 - `--all`: Follow next_offset and answer every entry
+- `--through <THROUGH>`: With --lane: read the lane through this checkpoint, as though it ended there (`carbon lane checkpoint` names one). The answer must name the checkpoint, or nothing is shown
 
 ### `carbon tree grep`
 
@@ -475,6 +476,7 @@ Options:
 - `--expect <PATH=SHA256|absent>`: What an entry held when you read it: <path>=<sha256|absent> (repeatable). Overrides --base and the materialize marker; the server refuses the patch if the lane now holds something else
 - `--base <REVISION>`: The trunk revision your copy was read at, for a copy with no materialize marker (`materialize --no-marker`, or files from elsewhere): each whole entry the patch replaces, removes or moves names what that revision held. Overrides the marker
 - `--idempotency-key <IDEMPOTENCY_KEY>`: Retry key: a repeat with the same arguments answers the first result
+- `--checkpoint <NAME>`: Name the patch this call stores on the lane as a checkpoint, in the same call: `red` for the failing test of red first (ADR-0014). `carbon tree get --lane LANE --through NAME` reads the lane as though it ended there
 
 ## `carbon lane`
 
@@ -663,6 +665,36 @@ Arguments:
 Options:
 
 - `--reason <REASON>` (required): Why the lane is abandoned: kept on the lane
+
+### `carbon lane checkpoint`
+
+Name one patch of an open lane as a checkpoint (lanes.set_checkpoint): `carbon tree get --through` reads the lane as though it ended there, and compacting the lane never folds it
+
+```text
+carbon lane checkpoint [OPTIONS] <LABEL> <NAME>
+```
+
+Arguments:
+
+- `<LABEL>` (required): The lane's label or id
+- `<NAME>` (required): The checkpoint's name, such as red
+
+Options:
+
+- `--sequence <SEQUENCE>`: The patch's sequence on the lane; default its last live patch
+
+### `carbon lane uncheckpoint`
+
+Stop naming a checkpoint on an open lane (lanes.unset_checkpoint); the patch stays
+
+```text
+carbon lane uncheckpoint [OPTIONS] <LABEL> <NAME>
+```
+
+Arguments:
+
+- `<LABEL>` (required): The lane's label or id
+- `<NAME>` (required): The checkpoint's name
 
 ## `carbon clearance`
 

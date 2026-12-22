@@ -4689,3 +4689,154 @@ async fn seats_get_reads_a_retired_seat_by_label() {
         assert!(r.stdout.contains(want), "{want} in {}", r.stdout);
     }
 }
+
+/// carbon-scm ITEM-44 (ADR-0014, lane checkpoints): red first is recorded
+/// with no materialized copy. `carbon patch --checkpoint` names the patch it
+/// stores as a checkpoint in the same trees.apply_patch call; `carbon lane
+/// checkpoint` and `carbon lane uncheckpoint` are lanes.set_checkpoint and
+/// lanes.unset_checkpoint; `carbon tree get --through` reads a lane through
+/// a checkpoint, and refuses an answer that does not name it.
+#[tokio::test]
+async fn red_first_is_recorded_as_a_checkpoint_and_read_through_it() {
+    let mock = Mock::builder()
+        .tools(&[
+            "trees.apply_patch",
+            "trees.get",
+            "lanes.set_checkpoint",
+            "lanes.unset_checkpoint",
+        ])
+        .start(|_, _| {
+            handler(|tool, args| {
+                if tool != "trees.get" {
+                    return Reply::Json(json!({"tool": tool, "arguments": args}));
+                }
+                // This server reads through checkpoints, except on the lane
+                // x/old, where it answers the whole lane and names none.
+                let through = match (args.get("lane"), args.get("through")) {
+                    (Some(l), Some(t)) if l.as_str() != Some("x/old") => {
+                        json!({"name": t, "sequence": 1})
+                    }
+                    _ => Value::Null,
+                };
+                Reply::Json(json!({
+                    "path": "repos/x",
+                    "revision_id": 7,
+                    "manifest_sha256": "a".repeat(64),
+                    "composition_hash": "c".repeat(64),
+                    "through": through,
+                    "entries": []
+                }))
+            })
+        })
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let runs: Vec<Vec<&str>> = vec![
+        vec![
+            "-w",
+            "ws",
+            "--tree",
+            "repos/x",
+            "patch",
+            "--lane",
+            "fix/x",
+            "--intent",
+            "test: the failing test first",
+            "--replace",
+            "tests/a.rs",
+            "--old",
+            "// tests",
+            "--new",
+            "#[test]\nfn a() {}",
+            "--checkpoint",
+            "red",
+        ],
+        vec![
+            "-w",
+            "ws",
+            "lane",
+            "checkpoint",
+            "fix/x",
+            "red",
+            "--sequence",
+            "1",
+        ],
+        vec!["-w", "ws", "lane", "uncheckpoint", "fix/x", "red"],
+        vec![
+            "-w",
+            "ws",
+            "tree",
+            "get",
+            "repos/x",
+            "--lane",
+            "fix/x",
+            "--through",
+            "red",
+        ],
+    ];
+    for args in &runs {
+        let r = carbon_in(&mock.url, Some(tmp.path()), args, &[]).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+        if args.contains(&"--through") {
+            assert!(r.stdout.contains("through red"), "{}", r.stdout);
+        }
+    }
+    let calls = mock.tool_calls();
+    let tools: Vec<&str> = calls.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(
+        tools,
+        [
+            "trees.apply_patch",
+            "lanes.set_checkpoint",
+            "lanes.unset_checkpoint",
+            "trees.get"
+        ]
+    );
+    assert_eq!(calls[0].1["lane"], "fix/x");
+    assert_eq!(calls[0].1["checkpoint"], "red");
+    assert_eq!(
+        calls[1].1,
+        json!({"workspace": "ws", "lane": "fix/x", "name": "red", "sequence": 1})
+    );
+    assert_eq!(
+        calls[2].1,
+        json!({"workspace": "ws", "lane": "fix/x", "name": "red"})
+    );
+    assert_eq!(
+        calls[3].1,
+        json!({"workspace": "ws", "path_or_id": "repos/x", "lane": "fix/x", "through": "red"})
+    );
+
+    // --through reads a lane: without --lane it is a usage error, sent nowhere.
+    let bare = carbon(
+        &mock.url,
+        &["-w", "ws", "tree", "get", "repos/x", "--through", "red"],
+        &[],
+    )
+    .await;
+    assert_eq!(bare.code, 2, "{}", bare.stderr);
+    // An answer that names no checkpoint is the whole lane, not the lane
+    // through it, so it is refused rather than printed.
+    let old = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws",
+            "tree",
+            "get",
+            "repos/x",
+            "--lane",
+            "x/old",
+            "--through",
+            "red",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(old.code, 1, "{}", old.stderr);
+    assert!(
+        old.stderr.contains("through checkpoint red"),
+        "{}",
+        old.stderr
+    );
+    assert_eq!(mock.tool_calls().len(), 5);
+}

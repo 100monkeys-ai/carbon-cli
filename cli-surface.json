@@ -359,6 +359,12 @@
           "name": "--all",
           "required": false,
           "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--through",
+          "required": false,
+          "takes_value": true
         }
       ],
       "command": "carbon tree get",
@@ -841,6 +847,12 @@
           "name": "--idempotency-key",
           "required": false,
           "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--checkpoint",
+          "required": false,
+          "takes_value": true
         }
       ],
       "command": "carbon patch",
@@ -859,7 +871,9 @@
         "review",
         "approve",
         "land",
-        "abandon"
+        "abandon",
+        "checkpoint",
+        "uncheckpoint"
       ]
     },
     {
@@ -1195,6 +1209,50 @@
       ],
       "command": "carbon lane abandon",
       "json": "tool:lanes.abandon",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LABEL>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "<NAME>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--sequence",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon lane checkpoint",
+      "json": "tool:lanes.set_checkpoint",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<LABEL>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "<NAME>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon lane uncheckpoint",
+      "json": "tool:lanes.unset_checkpoint",
       "json_checked": false
     },
     {

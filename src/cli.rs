@@ -597,6 +597,11 @@ pub struct TreeGetArgs {
     /// Follow next_offset and answer every entry.
     #[arg(long, conflicts_with = "offset")]
     pub all: bool,
+    /// With --lane: read the lane through this checkpoint, as though it
+    /// ended there (`carbon lane checkpoint` names one). The answer must name
+    /// the checkpoint, or nothing is shown.
+    #[arg(long, requires = "lane")]
+    pub through: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -748,6 +753,12 @@ pub struct PatchArgs {
     /// Retry key: a repeat with the same arguments answers the first result.
     #[arg(long)]
     pub idempotency_key: Option<String>,
+    /// Name the patch this call stores on the lane as a checkpoint, in the
+    /// same call: `red` for the failing test of red first (ADR-0014). `carbon
+    /// tree get --lane LANE --through NAME` reads the lane as though it ended
+    /// there.
+    #[arg(long, value_name = "NAME")]
+    pub checkpoint: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -919,6 +930,26 @@ pub enum LaneCmd {
         /// Why the lane is abandoned: kept on the lane.
         #[arg(long)]
         reason: String,
+    },
+    /// Name one patch of an open lane as a checkpoint
+    /// (lanes.set_checkpoint): `carbon tree get --through` reads the lane as
+    /// though it ended there, and compacting the lane never folds it.
+    Checkpoint {
+        /// The lane's label or id.
+        label: String,
+        /// The checkpoint's name, such as red.
+        name: String,
+        /// The patch's sequence on the lane; default its last live patch.
+        #[arg(long)]
+        sequence: Option<u64>,
+    },
+    /// Stop naming a checkpoint on an open lane (lanes.unset_checkpoint);
+    /// the patch stays.
+    Uncheckpoint {
+        /// The lane's label or id.
+        label: String,
+        /// The checkpoint's name.
+        name: String,
     },
 }
 
@@ -2904,6 +2935,9 @@ async fn tree_get(ctx: &Ctx, a: TreeGetArgs) -> Result<ExitCode> {
             Selector::Trunk => {}
             Selector::Lane(l) => {
                 args.insert("lane".into(), json!(l));
+                if let Some(t) = &a.through {
+                    args.insert("through".into(), json!(t));
+                }
             }
             Selector::Revision(r) => {
                 args.insert("revision_id".into(), json!(r));
@@ -2922,6 +2956,16 @@ async fn tree_get(ctx: &Ctx, a: TreeGetArgs) -> Result<ExitCode> {
             args.insert("offset".into(), json!(offset));
         }
         let page = s.call("trees.get", Value::Object(args)).await?;
+        // A server that does not read through checkpoints answers the whole
+        // lane and names none: that is not what was asked for.
+        if let Some(t) = &a.through {
+            let answered = page.pointer("/through/name").and_then(Value::as_str);
+            if answered != Some(t.as_str()) {
+                bail!(
+                    "trees.get answered the lane, not the lane through checkpoint {t}; the server does not read through lane checkpoints, so nothing is shown"
+                );
+            }
+        }
         let next = page.get("next_offset").and_then(Value::as_u64);
         match &mut first {
             None => first = Some(page),
@@ -2950,6 +2994,14 @@ async fn tree_get(ctx: &Ctx, a: TreeGetArgs) -> Result<ExitCode> {
             field(v, "revision_id"),
             field(v, "manifest_sha256")
         );
+        if let Some(t) = v.get("through").filter(|t| !t.is_null()) {
+            out.push_str(&format!(
+                "through {} (patch {}) composition {}\n",
+                field(t, "name"),
+                field(t, "sequence"),
+                field(v, "composition_hash")
+            ));
+        }
         if v.get("conflict").is_some_and(|c| !c.is_null()) {
             out.push_str(&format!("conflict:\n{}\n", output::json(&v["conflict"])));
         }
@@ -3343,6 +3395,9 @@ pub async fn prepare_patch(
         "idempotency_key",
         a.idempotency_key.as_ref().map(|k| json!(k)),
     );
+    if let Some(c) = &a.checkpoint {
+        args.insert("checkpoint".into(), json!(c));
+    }
     Ok(PreparedPatch {
         args,
         markers,
@@ -3837,6 +3892,23 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
                 landed_against_tested(&v, copy.as_ref());
             }
             return ok();
+        }
+        LaneCmd::Checkpoint {
+            label,
+            name,
+            sequence,
+        } => {
+            let mut a = Map::new();
+            a.insert("lane".into(), json!(label));
+            a.insert("name".into(), json!(name));
+            put(&mut a, "sequence", sequence.map(|q| json!(q)));
+            ("lanes.set_checkpoint", a)
+        }
+        LaneCmd::Uncheckpoint { label, name } => {
+            let mut a = Map::new();
+            a.insert("lane".into(), json!(label));
+            a.insert("name".into(), json!(name));
+            ("lanes.unset_checkpoint", a)
         }
         LaneCmd::Abandon { label, reason } => {
             let mut a = Map::new();
