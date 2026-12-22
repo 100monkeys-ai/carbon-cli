@@ -26,6 +26,14 @@ the same for a push already rendered. `archive deploy-status [--cut c] [--wait]`
 only reads, and without `--cut` it picks the newest cut rendered for the tree.
 With `--json`, the watch prints `{"deploys": [...], "success": bool}`.
 
+A cut is the release unit. A tree whose submodule link pins another tree of
+the cut (a reference `tree:<workspace>/<path>@<cut>`) is pushed after it, once
+that push is done, so the commit the link names is on its remote before the
+tree's own CI checks it out; naming a tree publishes the trees it pins too,
+each only when its remote lacks its render. With no tree and no `--tree`,
+`archive publish --cut <cut>` publishes the whole cut: every tree with an
+archive remote whose remote does not hold its render, and none other.
+
 ## A gated cut
 
 Where a row of the workspace's `.cut-rules` page matches the cut's name

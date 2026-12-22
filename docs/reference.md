@@ -842,7 +842,7 @@ Options:
 
 ### `carbon archive publish`
 
-Render a cut and push it, for one or more trees: `archives.render` then `archives.push` per tree; with --wait, follow every deploy
+Render a cut and push it (`archives.render` then `archives.push` per tree), each tree after the trees of the cut its submodule links pin; with --wait, follow every deploy
 
 ```text
 carbon archive publish [OPTIONS] --cut <CUT> [TREE]...
@@ -850,7 +850,7 @@ carbon archive publish [OPTIONS] --cut <CUT> [TREE]...
 
 Arguments:
 
-- `<TREE>...`: The trees to publish; default --tree / CARBON_TREE
+- `<TREE>...`: The trees to publish, with each tree of the cut they pin; default --tree / CARBON_TREE, else every tree of the cut whose remote does not hold its render
 
 Options:
 

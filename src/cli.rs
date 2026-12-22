@@ -1088,13 +1088,16 @@ pub enum ArchiveCmd {
         #[command(flatten)]
         wait: WaitArgs,
     },
-    /// Render a cut and push it, for one or more trees: `archives.render`
-    /// then `archives.push` per tree; with --wait, follow every deploy.
+    /// Render a cut and push it (`archives.render` then `archives.push` per
+    /// tree), each tree after the trees of the cut its submodule links pin;
+    /// with --wait, follow every deploy.
     Publish {
         /// The cut to publish (snapshots.cut makes it; a cut never moves).
         #[arg(long)]
         cut: String,
-        /// The trees to publish; default --tree / CARBON_TREE.
+        /// The trees to publish, with each tree of the cut they pin; default
+        /// --tree / CARBON_TREE, else every tree of the cut whose remote does
+        /// not hold its render.
         #[arg(value_name = "TREE")]
         trees: Vec<String>,
         #[command(flatten)]
@@ -5272,23 +5275,225 @@ fn outcome_of(v: &Value) -> Outcome {
     }
 }
 
+/// A tree of a cut, as `carbon archive publish` reads it at the cut.
+struct CutTree {
+    /// Whether it has an archive remote to push to.
+    remote: bool,
+    /// The trees of the cut its submodule links pin, by path.
+    pins: Vec<String>,
+}
+
+/// The path of the tree a submodule link's reference names, from
+/// `tree:<workspace>/<path>@<cut>` (spec R3.11).
+fn pinned_tree(reference: &str) -> Option<&str> {
+    let rest = reference.strip_prefix("tree:")?;
+    let (_, rest) = rest.split_once('/')?;
+    let (path, _) = rest.rsplit_once('@')?;
+    (!path.is_empty()).then_some(path)
+}
+
+/// The cut's snapshot, and the code trees it holds as (id, path), in its
+/// manifest's order.
+async fn trees_of_cut(s: &Session, cut: &str) -> Result<(String, Vec<(String, String)>)> {
+    let mut snapshot = None;
+    let mut trees = Vec::new();
+    let mut offset = 0;
+    loop {
+        let mut args = json!({"cut": cut, "kind": "tree", "limit": 1000});
+        if offset > 0 {
+            args["offset"] = json!(offset);
+        }
+        let page = s.call("snapshots.materialize", args).await?;
+        if snapshot.is_none() {
+            snapshot = page
+                .get("snapshot_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        let entries = page.get("entries").and_then(Value::as_array);
+        for e in entries.into_iter().flatten() {
+            if e.get("status").and_then(Value::as_str) == Some("purged") {
+                continue;
+            }
+            let kind = e.get("kind").and_then(Value::as_str);
+            let id = e.get("entity_id").and_then(Value::as_str).unwrap_or("");
+            let path = e.get("path").and_then(Value::as_str);
+            if let (Some("tree"), Some(path)) = (kind, path) {
+                trees.push((id.to_owned(), path.to_owned()));
+            }
+        }
+        match page.get("next_offset").and_then(Value::as_u64) {
+            Some(n) if n > offset => offset = n,
+            _ => break,
+        }
+    }
+    let Some(snapshot) = snapshot else {
+        bail!("snapshots.materialize answered no snapshot_id for cut {cut}");
+    };
+    Ok((snapshot, trees))
+}
+
+/// `tree` at the snapshot `snap`: whether it has an archive remote, and the
+/// trees of `held`, the cut's, that its submodule links pin.
+async fn read_at_cut(s: &Session, tree: &str, snap: &str, held: &[String]) -> Result<CutTree> {
+    let mut remote = false;
+    let mut pins: Vec<String> = Vec::new();
+    let mut offset = 0;
+    loop {
+        let mut args = json!({"path_or_id": tree, "snapshot_id": snap, "limit": 1000});
+        if offset > 0 {
+            args["offset"] = json!(offset);
+        }
+        let page = s.call("trees.get", args).await?;
+        if offset == 0 {
+            remote = page.get("archive_remote").is_some_and(|r| !r.is_null());
+        }
+        let entries = page.get("entries").and_then(Value::as_array);
+        for e in entries.into_iter().flatten() {
+            let Some(p) = e.get("ref").and_then(Value::as_str).and_then(pinned_tree) else {
+                continue;
+            };
+            let link = e.get("mode").and_then(Value::as_str) == Some("160000");
+            let in_cut = held.iter().any(|h| h.as_str() == p);
+            let fresh = in_cut && !pins.iter().any(|q| q.as_str() == p);
+            if link && p != tree && fresh {
+                pins.push(p.to_owned());
+            }
+        }
+        match page.get("next_offset").and_then(Value::as_u64) {
+            Some(n) if n > offset => offset = n,
+            _ => break,
+        }
+    }
+    Ok(CutTree { remote, pins })
+}
+
+/// The trees of the cut that `tree` pins, as read.
+fn pins_of(read: &[(String, CutTree)], tree: &str) -> Vec<String> {
+    let found = read.iter().find(|(p, _)| p == tree);
+    found.map(|(_, c)| c.pins.clone()).unwrap_or_default()
+}
+
+/// `roots` and every tree they pin, each after the trees it pins, depth
+/// first; a pin already on the way (a cycle) is not followed again.
+fn pinned_first(roots: &[String], read: &[(String, CutTree)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut stack: Vec<(String, bool)> = roots.iter().rev().map(|r| (r.clone(), false)).collect();
+    while let Some((t, after_pins)) = stack.pop() {
+        if after_pins {
+            out.push(t);
+            continue;
+        }
+        if seen.contains(&t) {
+            continue;
+        }
+        seen.push(t.clone());
+        stack.push((t.clone(), true));
+        for p in pins_of(read, &t).into_iter().rev() {
+            stack.push((p, false));
+        }
+    }
+    out
+}
+
+/// The commit a tree's latest push left on its remote, when that push is
+/// done: archives.deploy_status's `push_job`.
+fn pushed_sha(status: &Value) -> Option<&str> {
+    let job = status.get("push_job")?;
+    if job.get("state").and_then(Value::as_str) != Some("done") {
+        return None;
+    }
+    job.get("pushed_sha").and_then(Value::as_str)
+}
+
+/// Wait until the push of `tree` this publish queued is done, so that a tree
+/// pinning it is pushed only once the commit its link names is on the remote.
+async fn await_push(s: &Session, tree: &str, cut: &str, w: &WaitArgs) -> Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        let v = deploy_status(s, tree, cut).await?;
+        let job = v.get("push_job").cloned().unwrap_or(Value::Null);
+        let state = job.get("state").and_then(Value::as_str);
+        if state == Some("done") {
+            return Ok(());
+        }
+        if state == Some("failed") {
+            let why = job.get("last_error").and_then(Value::as_str);
+            bail!(
+                "the push of {tree} failed ({}), so no tree that pins it was pushed",
+                why.unwrap_or("no reason given")
+            );
+        }
+        if started.elapsed() >= w.timeout {
+            bail!(
+                "{tree}'s push is not done after {}s (--timeout); nothing pinning it was pushed",
+                w.timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(w.interval).await;
+    }
+}
+
 /// `carbon archive publish`: render the cut and queue its push for each tree,
-/// stopping at the first refusal; then, with --wait, follow every deploy.
+/// each after the trees of the cut its submodule links pin and once their
+/// push is done, stopping at the first refusal; then, with --wait, follow
+/// every deploy. A cut is the release unit (zaru ITEM-1305): with no tree it
+/// publishes every tree of the cut whose remote does not hold its render, and
+/// a tree that is only pinned is pushed only when its remote lacks it.
 async fn publish_cmd(
     ctx: &Ctx,
     cut: String,
     trees: Vec<String>,
     wait: WaitArgs,
 ) -> Result<ExitCode> {
-    let trees = if trees.is_empty() {
-        vec![ctx.tree(None)?]
+    let named: Vec<String> = if trees.is_empty() {
+        ctx.tree(None).ok().into_iter().collect()
     } else {
         trees
     };
     let s = ctx.session().await?;
+    let (snap, held) = trees_of_cut(&s, &cut)
+        .await
+        .with_context(|| format!("reading the trees of cut {cut}; nothing was pushed"))?;
+    // A tree named by its id is its path in the cut, as links name it.
+    let named: Vec<String> = named
+        .into_iter()
+        .map(|n| match held.iter().find(|(id, _)| *id == n) {
+            Some((_, path)) => path.clone(),
+            None => n,
+        })
+        .collect();
+    let all = named.is_empty();
+    let paths: Vec<String> = held.iter().map(|(_, p)| p.clone()).collect();
+    let mut queue = if all { paths.clone() } else { named.clone() };
+    let starts = queue.clone();
+    let mut read: Vec<(String, CutTree)> = Vec::new();
+    while let Some(t) = queue.pop() {
+        if read.iter().any(|(p, _)| *p == t) {
+            continue;
+        }
+        let c = read_at_cut(&s, &t, &snap, &paths)
+            .await
+            .with_context(|| format!("reading {t} at cut {cut}; nothing was pushed"))?;
+        queue.extend(c.pins.iter().cloned());
+        read.push((t, c));
+    }
+    // With no tree named, a tree with no archive remote is left out, unless a
+    // tree that is published pins it: then its push is refused, naming it.
+    let remote = |t: &str| read.iter().any(|(p, c)| p == t && c.remote);
+    let roots: Vec<String> = starts.into_iter().filter(|t| !all || remote(t)).collect();
+    let plan = pinned_first(&roots, &read);
+    for t in &plan {
+        let pins = pins_of(&read, t);
+        if !pins.is_empty() {
+            eprintln!("{t} pins {}: published first", pins.join(", "));
+        }
+    }
     let mut published = Vec::new();
+    let mut pushed: Vec<String> = Vec::new();
     let mut priors: Vec<(Vec<String>, bool)> = Vec::new();
-    for tree in &trees {
+    for tree in &plan {
         let r = s
             .call("archives.render", json!({"tree": tree, "cut": cut}))
             .await
@@ -5302,15 +5507,27 @@ async fn publish_cmd(
             "{tree}: rendered cut {cut} as commit {}",
             &commit[..commit.len().min(12)]
         );
-        // The runs the commit already has, before this push: a commit the remote
-        // already holds starts none of its own (--wait must not report those).
-        let before = if wait.wait {
+        // The deploy before this push: the commit its remote holds, and the
+        // runs the commit already has (--wait must not report those).
+        let checked = all || !named.contains(tree);
+        let before = if wait.wait || checked {
             deploy_status(&s, tree, &cut).await.ok()
         } else {
             None
         };
+        if checked && before.as_ref().and_then(pushed_sha) == Some(commit) {
+            eprintln!(
+                "{tree}: its remote already holds commit {}, so it is not pushed",
+                &commit[..commit.len().min(12)]
+            );
+            let mut entry = json!({"tree": tree, "cut": cut, "render": r, "push": null});
+            entry["skipped"] = json!("already_on_remote");
+            published.push(entry);
+            continue;
+        }
         let prior: Vec<String> = before
             .as_ref()
+            .filter(|_| wait.wait)
             .map(|v| deploy::runs(v).into_iter().map(|r| r.id).collect())
             .unwrap_or_default();
         let prior_ok = before
@@ -5323,6 +5540,9 @@ async fn publish_cmd(
             );
         }
         priors.push((prior, prior_ok));
+        for p in pins_of(&read, tree).iter().filter(|p| pushed.contains(p)) {
+            await_push(&s, p, &cut, &wait).await?;
+        }
         let p = s
             .call("archives.push", json!({"tree": tree}))
             .await
@@ -5332,9 +5552,10 @@ async fn publish_cmd(
             p.get("job_id").and_then(Value::as_str).unwrap_or("-")
         );
         published.push(json!({"tree": tree, "cut": cut, "render": r, "push": p}));
+        pushed.push(tree.clone());
     }
     if wait.wait {
-        let targets = trees
+        let targets = pushed
             .iter()
             .zip(priors)
             .map(|(t, (prior, prior_ok))| Target {
@@ -5347,15 +5568,17 @@ async fn publish_cmd(
     }
     let v = json!({"published": published});
     emit(ctx.json, &v, |_| {
+        if pushed.is_empty() {
+            return format!("Nothing was pushed: every tree's remote already holds cut {cut}.");
+        }
         format!(
             "Published cut {cut} to {} tree{}; follow with `carbon archive deploy-status --cut {cut} --wait`.",
-            trees.len(),
-            if trees.len() == 1 { "" } else { "s" }
+            pushed.len(),
+            if pushed.len() == 1 { "" } else { "s" }
         )
     });
     ok()
 }
-
 // ------------------------------------------------------------------ seal
 
 fn seal_verify_cmd(ctx: &Ctx, a: SealVerifyArgs) -> Result<ExitCode> {

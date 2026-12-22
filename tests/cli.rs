@@ -1652,6 +1652,91 @@ fn deploy_reply(cut: &str, state: &str) -> Value {
 
 const FAST: [&str; 4] = ["--interval", "10ms", "--no-runs-grace", "200ms"];
 
+/// The snapshot of the mock cuts below.
+const SNAP: &str = "5b0c1f4e-7d1a-4c55-9f0e-2a7a3b1c9d11";
+
+/// snapshots.materialize's page of a cut holding these trees.
+fn cut_of(paths: &[&str]) -> Value {
+    let entries: Vec<Value> = paths
+        .iter()
+        .map(|p| json!({"kind": "tree", "entity_id": p, "path": p, "status": "present"}))
+        .collect();
+    json!({"snapshot_id": SNAP, "entries": entries, "next_offset": null})
+}
+
+/// trees.get of a tree at a cut: an archive remote and no submodule link.
+fn tree_with_remote() -> Value {
+    json!({"archive_remote": {"host": "github", "remote": "https://github.com/o/r.git"},
+           "entries": [{"path": "README.md", "mode": "100644"}], "next_offset": null})
+}
+
+/// Cut v8 (zaru ITEM-1305): repos/app, whose submodule link vendor/proto
+/// pins repos/proto at the cut; repos/proto; repos/site, whose remote already
+/// holds its render; and repos/notes, which has no archive remote. The
+/// manifest lists repos/app first, so pushing in its order would push the app
+/// before the commit it pins. Each push is recorded in `pushed`, and a tree's
+/// push job reads done, its remote holding the render, once it is pushed.
+fn cut_v8(pushed: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> common::Handler {
+    let cut = ["repos/app", "repos/proto", "repos/site", "repos/notes"];
+    handler(move |name, args| {
+        let tree = args["tree"]
+            .as_str()
+            .or(args["path_or_id"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let commit = |t: &str| match t {
+            "repos/app" => "a1".repeat(20),
+            "repos/proto" => "b2".repeat(20),
+            "repos/site" => "c3".repeat(20),
+            _ => "d4".repeat(20),
+        };
+        match name {
+            "snapshots.materialize" => Reply::Json(cut_of(&cut)),
+            "trees.get" => {
+                let remote = if tree == "repos/notes" {
+                    Value::Null
+                } else {
+                    json!({"host": "github", "remote": "https://github.com/o/r.git"})
+                };
+                let mut entries = vec![json!({"path": "README.md", "mode": "100644"})];
+                if tree == "repos/app" {
+                    let pin = "tree:ws/repos/proto@v8";
+                    let link = json!({"path": "vendor/proto", "mode": "160000", "ref": pin});
+                    entries.push(link);
+                }
+                Reply::Json(json!({"archive_remote": remote, "entries": entries}))
+            }
+            "archives.render" => {
+                Reply::Json(json!({"tree": tree, "commit_sha1": commit(&tree), "cut": args["cut"]}))
+            }
+            "archives.push" => {
+                pushed.lock().unwrap().push(tree.clone());
+                Reply::Json(json!({"job_id": "j-1", "queued": true}))
+            }
+            "archives.deploy_status" => {
+                let done = pushed.lock().unwrap().iter().any(|t| *t == tree);
+                let sha = if tree == "repos/site" || done {
+                    commit(&tree)
+                } else {
+                    "0f".repeat(20)
+                };
+                let job = json!({"id": "j-1", "state": "done", "pushed_sha": sha});
+                Reply::Json(json!({"cut": args["cut"], "runs": [], "push_job": job}))
+            }
+            other => Reply::Error(format!("unexpected {other}")),
+        }
+    })
+}
+
+/// The pushes and push-job reads, in order, as "<tool> <tree>".
+fn pushes_and_reads(calls: &[(String, Value)]) -> Vec<String> {
+    calls
+        .iter()
+        .filter(|(t, _)| t == "archives.push" || t == "archives.deploy_status")
+        .map(|(t, a)| format!("{t} {}", a["tree"].as_str().unwrap_or("")))
+        .collect()
+}
+
 /// A cut that renders to a commit the remote already had starts no run: the
 /// earlier push's runs are not reported as this push's deploy.
 #[tokio::test]
@@ -1660,6 +1745,8 @@ async fn publish_wait_does_not_count_an_earlier_pushs_runs() {
         .tools(CARBON_TOOLS)
         .start(move |_, _| {
             handler(move |name, args| match name {
+                "snapshots.materialize" => Reply::Json(cut_of(&["repos/a"])),
+                "trees.get" => Reply::Json(tree_with_remote()),
                 "archives.render" => {
                     Reply::Json(json!({"commit_sha1": "ab".repeat(20), "cut": args["cut"]}))
                 }
@@ -1699,6 +1786,8 @@ async fn publish_renders_and_pushes_each_tree_then_follows_every_deploy() {
             let reads = r2.clone();
             let pushed = p2.clone();
             handler(move |name, args| match name {
+                "snapshots.materialize" => Reply::Json(cut_of(&["repos/a", "repos/b"])),
+                "trees.get" => Reply::Json(tree_with_remote()),
                 "archives.render" => {
                     Reply::Json(json!({"commit_sha1": "ab".repeat(20), "cut": args["cut"]}))
                 }
@@ -1738,7 +1827,7 @@ async fn publish_renders_and_pushes_each_tree_then_follows_every_deploy() {
     let names: Vec<String> = mock.tool_calls().into_iter().map(|(t, _)| t).collect();
     let names: Vec<&String> = names
         .iter()
-        .filter(|n| *n != "archives.deploy_status")
+        .filter(|n| n.starts_with("archives.") && *n != "archives.deploy_status")
         .collect();
     assert_eq!(
         names[..4],
@@ -1770,6 +1859,92 @@ async fn publish_renders_and_pushes_each_tree_then_follows_every_deploy() {
         r.stdout.contains("repos/b: deployed (cut v9"),
         "{}",
         r.stdout
+    );
+}
+
+/// zaru ITEM-1305: a cut is the release unit, so `archive publish --cut`
+/// with no tree publishes the cut, not a part of it: every tree whose remote
+/// does not hold its render at the cut, each after the trees its submodule
+/// links pin, and only once their push is done. A tree whose remote already
+/// holds its render is not pushed, and a tree with no archive remote is not
+/// rendered.
+#[tokio::test]
+async fn publish_with_no_tree_pushes_every_tree_of_the_cut_its_remote_lacks_pinned_first() {
+    let pushed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let p2 = pushed.clone();
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(move |_, _| cut_v8(p2))
+        .await;
+    let mut args = vec!["-w", "ws", "--json", "archive", "publish", "--cut", "v8"];
+    args.extend(FAST);
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert_eq!(*pushed.lock().unwrap(), ["repos/proto", "repos/app"]);
+    let calls = mock.tool_calls();
+    let rendered: Vec<&str> = calls
+        .iter()
+        .filter(|(t, _)| t == "archives.render")
+        .map(|(_, a)| a["tree"].as_str().unwrap_or(""))
+        .collect();
+    assert!(!rendered.contains(&"repos/notes"), "{rendered:?}");
+    assert!(rendered.contains(&"repos/site"), "{rendered:?}");
+    let seq = pushes_and_reads(&calls);
+    let proto = seq.iter().position(|s| s == "archives.push repos/proto");
+    let app = seq.iter().position(|s| s == "archives.push repos/app");
+    let (Some(proto), Some(app)) = (proto, app) else {
+        panic!("{seq:?}")
+    };
+    assert!(
+        seq[proto..app]
+            .iter()
+            .any(|s| s == "archives.deploy_status repos/proto"),
+        "the app is pushed only once the push of the tree it pins is done: {seq:?}"
+    );
+    assert!(
+        r.stderr.contains("repos/site: its remote already holds"),
+        "{}",
+        r.stderr
+    );
+    let out: Value = serde_json::from_str(&r.stdout).unwrap();
+    let site = out["published"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["tree"] == "repos/site")
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(site["push"], Value::Null, "{out}");
+    assert_eq!(site["skipped"], "already_on_remote", "{out}");
+}
+
+/// zaru ITEM-1305: naming a tree publishes it and every tree of the cut its
+/// submodule links pin, those first; a tree it does not pin is left alone.
+#[tokio::test]
+async fn publish_of_a_named_tree_pushes_the_trees_it_pins_first() {
+    let pushed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let p2 = pushed.clone();
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(move |_, _| cut_v8(p2))
+        .await;
+    let mut args = vec!["-w", "ws", "archive", "publish", "--cut", "v8"];
+    args.push("repos/app");
+    args.extend(FAST);
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert_eq!(*pushed.lock().unwrap(), ["repos/proto", "repos/app"]);
+    let rendered: Vec<String> = mock
+        .tool_calls()
+        .into_iter()
+        .filter(|(t, _)| t == "archives.render")
+        .map(|(_, a)| a["tree"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(rendered, ["repos/proto", "repos/app"]);
+    assert!(
+        r.stderr.contains("repos/app pins repos/proto"),
+        "{}",
+        r.stderr
     );
 }
 

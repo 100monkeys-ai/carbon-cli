@@ -74,7 +74,7 @@ carbon lane land fix/typo --intent "fix: a typo"
 | `carbon cut <name> --candidate <id>` | `snapshots.cut` | name an approved candidate; refused until every matching rule is satisfied |
 | `carbon cut notes --to <cut> [--from <cut>]` / `carbon cut list` | `cuts.notes` / `cuts.list` | notes from changeset intents; the cuts |
 | `carbon archive render\|push\|verify\|deploy-status` | `archives.*` | the git phenotype |
-| `carbon archive publish --cut <cut> [TREE...] [--wait]` | `archives.render` + `archives.push` | render a cut and push it, for each tree |
+| `carbon archive publish --cut <cut> [TREE...] [--wait]` | `archives.render` + `archives.push` | render a cut and push it: the trees named and each tree they pin, those first, or with no tree every tree whose remote lacks it |
 | `carbon archive push --wait` / `deploy-status --wait` | `archives.deploy_status` | follow the cut's Actions runs until they finish |
 | `carbon seal verify ...` | (offline) | digests, trailers, seals and signatures, no network |
 | `carbon call <tool> '<json>'` | any | any tool the server offers |
