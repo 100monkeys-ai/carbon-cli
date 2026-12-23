@@ -435,6 +435,7 @@ pub const CARBON_TOOLS: &[&str] = &[
     "lanes.abandon",
     "snapshots.cut",
     "snapshots.get",
+    "snapshots.materialize",
     "cuts.notes",
     "cuts.list",
     "archives.render",
