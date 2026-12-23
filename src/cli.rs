@@ -1178,7 +1178,7 @@ pub struct WaitArgs {
     /// How often to read the deploy status.
     #[arg(long, value_name = "DURATION", default_value = "5s", value_parser = deploy::parse_duration)]
     pub interval: std::time::Duration,
-    /// Give up on a cut that shows no runs at all for this long.
+    /// Give up on a cut that shows no runs at all for this long once its push is done.
     #[arg(long, value_name = "DURATION", default_value = "3m", value_parser = deploy::parse_duration)]
     pub no_runs_grace: std::time::Duration,
 }
@@ -5043,10 +5043,7 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
                 emit(ctx.json, &v, output::summary);
                 return ok();
             }
-            eprintln!(
-                "{tree}: push queued (job {})",
-                v.get("job_id").and_then(Value::as_str).unwrap_or("-")
-            );
+            eprintln!("{tree}: {}", queued_push(&v));
             let (cut, first) = resolve_cut(&s, &tree, cut).await?;
             return watch_deploys(ctx, &s, vec![Target::new(tree, cut, Some(first))], &wait).await;
         }
@@ -5071,6 +5068,13 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
         return Ok(ExitCode::from(EXIT_VERIFY));
     }
     ok()
+}
+
+/// Where a push stands as `archives.push` answered it, naming its job.
+fn queued_push(push: &Value) -> String {
+    let words = deploy::push_words(push.get("job"));
+    let id = push.get("job_id").and_then(Value::as_str).unwrap_or("-");
+    format!("{} (job {id})", words.as_deref().unwrap_or("push queued"))
 }
 
 /// `archives.deploy_status` for a tree and cut.
@@ -5125,6 +5129,8 @@ enum Outcome {
     Success,
     Failure,
     NoRuns,
+    /// The push failed, so nothing reached the remote.
+    PushFailed,
     TimedOut,
     /// The remote already had the commit: this push started no run.
     AlreadyPushed,
@@ -5136,6 +5142,7 @@ impl Outcome {
             Outcome::Success => "success",
             Outcome::Failure => "failure",
             Outcome::NoRuns => "no_runs",
+            Outcome::PushFailed => "push_failed",
             Outcome::TimedOut => "timed_out",
             Outcome::AlreadyPushed => "already_pushed",
         }
@@ -5213,7 +5220,9 @@ async fn watch_deploys(
             let phase = Phase::of(&v);
             if phase.finished() {
                 t.outcome = Some(outcome_of(&v));
-            } else if phase == Phase::Waiting {
+            } else if phase == Phase::Waiting && deploy::push_failed(&v) {
+                t.outcome = Some(Outcome::PushFailed);
+            } else if phase == Phase::Waiting && !deploy::push_pending(&v) {
                 let since = *waiting_since[i].get_or_insert_with(std::time::Instant::now);
                 if since.elapsed() >= w.no_runs_grace {
                     t.outcome = Some(if t.prior.is_empty() {
@@ -5259,7 +5268,7 @@ async fn watch_deploys(
             );
             match t.outcome {
                 Some(Outcome::NoRuns) => println!(
-                    "  no Actions runs appeared within {}s: the push may still be queued, or the remote has no workflow for this commit",
+                    "  no Actions runs appeared within {}s: the remote may have no workflow for this commit",
                     w.no_runs_grace.as_secs()
                 ),
                 Some(Outcome::AlreadyPushed) => println!(
@@ -5431,10 +5440,9 @@ async fn await_push(s: &Session, tree: &str, cut: &str, w: &WaitArgs) -> Result<
             return Ok(());
         }
         if state == Some("failed") {
-            let why = job.get("last_error").and_then(Value::as_str);
             bail!(
                 "the push of {tree} failed ({}), so no tree that pins it was pushed",
-                why.unwrap_or("no reason given")
+                deploy::push_failure(&job)
             );
         }
         if started.elapsed() >= w.timeout {
@@ -5504,6 +5512,8 @@ async fn publish_cmd(
     }
     let mut published = Vec::new();
     let mut pushed: Vec<String> = Vec::new();
+    // Each push as last read, for the closing report.
+    let mut pushes: Vec<String> = Vec::new();
     let mut priors: Vec<(Vec<String>, bool)> = Vec::new();
     for tree in &plan {
         let r = s
@@ -5554,15 +5564,17 @@ async fn publish_cmd(
         priors.push((prior, prior_ok));
         for p in pins_of(&read, tree).iter().filter(|p| pushed.contains(p)) {
             await_push(&s, p, &cut, &wait).await?;
+            if let Some(i) = pushed.iter().position(|t| t == p) {
+                pushes[i] = "push done".into();
+            }
         }
         let p = s
             .call("archives.push", json!({"tree": tree}))
             .await
             .map_err(|e| anyhow!(e).context(format!("pushing {tree}")))?;
-        eprintln!(
-            "{tree}: push queued (job {})",
-            p.get("job_id").and_then(Value::as_str).unwrap_or("-")
-        );
+        let words = queued_push(&p);
+        eprintln!("{tree}: {words}");
+        pushes.push(words);
         published.push(json!({"tree": tree, "cut": cut, "render": r, "push": p}));
         pushed.push(tree.clone());
     }
@@ -5583,11 +5595,20 @@ async fn publish_cmd(
         if pushed.is_empty() {
             return format!("Nothing was pushed: every tree's remote already holds cut {cut}.");
         }
-        format!(
-            "Published cut {cut} to {} tree{}; follow with `carbon archive deploy-status --cut {cut} --wait`.",
+        // zaru ITEM-1725: archives.push only queues, so nothing here says a
+        // commit is on its remote unless its job was read as done.
+        let mut out = format!(
+            "Queued the push of cut {cut} for {} tree{}; a queued push has not reached its remote yet:\n",
             pushed.len(),
             if pushed.len() == 1 { "" } else { "s" }
-        )
+        );
+        for (tree, words) in pushed.iter().zip(&pushes) {
+            out.push_str(&format!("  {tree}: {words}\n"));
+        }
+        out.push_str(&format!(
+            "Follow each with `carbon archive deploy-status -t <tree> --cut {cut} --wait`."
+        ));
+        out
     });
     ok()
 }
