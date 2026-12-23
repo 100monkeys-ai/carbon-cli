@@ -1,6 +1,6 @@
 # carbon-cli's ci pipeline (zaru ITEM-213; Carbon SCM chapter 12, Pipelines;
 # Carbon Forge ADR-0216 D2, ADR-0217 D2.2 and D4): .github/workflows/ci.yml's
-# checks translated onto AEGIS, so every lane runs them before it lands, not
+# checks translated onto AEGIS, so a lane can run them before it lands, not
 # only the mirror's push to main. Its parity with ci.yml, job by job, is
 # recorded on ITEM-213; tests/carbon_pipelines.rs reads this file as Carbon
 # reads a pipeline file.
@@ -35,13 +35,14 @@ name: ci
 
 # ci.yml runs on push to main, which is lane.landed. A lane is the pull
 # request GitHub never sees (spec 7.3a keeps lane branches off the mirror),
-# so lane.updated is the check before landing; a cut is cut.taken. Every
-# lane runs: no filter (the zaru-fleet coordinator, 2026-12-22, on zaru
-# ITEM-1089). The definition is always the trunk's (R12.6).
+# so its check before landing is asked for, once it is ready to land
+# (pipelines.run naming the lane, on: manual), never started by each patch
+# (Jeshua, 2026-12-23, zaru ITEM-1341). A cut is cut.taken. The definition is
+# always the trunk's (R12.6).
 on:
-  lane.updated: {}
   lane.landed: {}
   cut.taken: {}
+  manual: {}
 
 # A trunk run's group is its revision, which no other run shares, so
 # cancel_in_progress cancels only a lane's earlier run (ADR-0217 D3.10).

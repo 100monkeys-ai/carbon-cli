@@ -2,8 +2,9 @@
 //! Pipelines; Carbon Forge ADR-0216 D2 and ADR-0217 D2.2, D4 and D7).
 //!
 //! `.carbon/pipelines/ci.yaml` is `.github/workflows/ci.yml` translated onto
-//! AEGIS: one inline manifest that Carbon dispatches on every lane, every
-//! landing and every cut, with the definition read from the trunk (R12.6).
+//! AEGIS: one inline manifest that Carbon dispatches on every landing and
+//! every cut, and on a lane only when asked, with the definition read from
+//! the trunk (R12.6).
 //! These tests read it as Carbon reads a pipeline file (R12.2): exactly its
 //! keys, `name` the file's, `spec` an inline manifest of kind Workflow.
 //!
@@ -143,8 +144,9 @@ fn the_envelope_is_what_carbon_reads() {
     );
 }
 
-/// Every lane, every landing and every cut runs ci, with no filter (the
-/// zaru-fleet coordinator, 2026-12-22, on zaru ITEM-1089).
+/// Every landing and every cut runs ci, with no filter. A lane's patch
+/// starts no run: a lane is run when asked, once it is ready to land
+/// (Jeshua, 2026-12-23, zaru ITEM-1341).
 #[test]
 fn every_lane_landing_and_cut_starts_a_run() {
     let on = key(&ci(), "on")
@@ -153,12 +155,12 @@ fn every_lane_landing_and_cut_starts_a_run() {
         .clone();
     let mut events: Vec<&str> = on.keys().map(|k| k.as_str().unwrap()).collect();
     events.sort();
-    assert_eq!(events, ["cut.taken", "lane.landed", "lane.updated"]);
+    assert_eq!(events, ["cut.taken", "lane.landed", "manual"]);
     for (event, filters) in &on {
         let filters = filters.as_mapping().cloned().unwrap_or_default();
         assert!(
             filters.is_empty(),
-            "{} filters {filters:?}: every lane, landing and cut runs ci",
+            "{} filters {filters:?}: every landing and cut runs ci",
             event.as_str().unwrap()
         );
     }
