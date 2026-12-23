@@ -838,7 +838,7 @@ Options:
 - `--wait`: Follow the cut's Actions runs until they finish; exit 1 if any fails
 - `--timeout <DURATION>` (default `30m`): Give up after this long (90s, 30m, 1h)
 - `--interval <DURATION>` (default `5s`): How often to read the deploy status
-- `--no-runs-grace <DURATION>` (default `3m`): Give up on a cut that shows no runs at all for this long
+- `--no-runs-grace <DURATION>` (default `3m`): Give up on a cut that shows no runs at all for this long once its push is done
 
 ### `carbon archive publish`
 
@@ -858,7 +858,7 @@ Options:
 - `--wait`: Follow the cut's Actions runs until they finish; exit 1 if any fails
 - `--timeout <DURATION>` (default `30m`): Give up after this long (90s, 30m, 1h)
 - `--interval <DURATION>` (default `5s`): How often to read the deploy status
-- `--no-runs-grace <DURATION>` (default `3m`): Give up on a cut that shows no runs at all for this long
+- `--no-runs-grace <DURATION>` (default `3m`): Give up on a cut that shows no runs at all for this long once its push is done
 
 ### `carbon archive prepare`
 
@@ -935,7 +935,7 @@ Options:
 - `--wait`: Follow the cut's Actions runs until they finish; exit 1 if any fails
 - `--timeout <DURATION>` (default `30m`): Give up after this long (90s, 30m, 1h)
 - `--interval <DURATION>` (default `5s`): How often to read the deploy status
-- `--no-runs-grace <DURATION>` (default `3m`): Give up on a cut that shows no runs at all for this long
+- `--no-runs-grace <DURATION>` (default `3m`): Give up on a cut that shows no runs at all for this long once its push is done
 
 ## `carbon seal`
 

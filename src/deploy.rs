@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use serde_json::Value;
 
-/// How long a cut may show no runs at all before the watch gives up on it:
-/// the push job may still be queued, or the remote has no workflow for it.
+/// How long a cut whose push is done may show no runs at all before the watch
+/// gives up on it: the remote may have no workflow for it.
 pub const DEFAULT_NO_RUNS_GRACE: Duration = Duration::from_secs(180);
 /// How long a whole watch may take.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -93,6 +93,49 @@ pub fn runs(status: &Value) -> Vec<Run> {
         .unwrap_or_default()
 }
 
+fn job_state(job: Option<&Value>) -> Option<&str> {
+    job?.get("state").and_then(Value::as_str)
+}
+
+/// Why a push job failed: its `failure`, which a server gives once it has.
+pub fn push_failure(job: &Value) -> &str {
+    ["failure", "last_error"]
+        .iter()
+        .find_map(|k| job.get(*k).and_then(Value::as_str))
+        .unwrap_or("no reason given")
+}
+
+/// Where a push job stands, in words: `job` as archives.push answers it, or
+/// `push_job` of archives.deploy_status. `None` once it is done, and where
+/// the server names no job.
+pub fn push_words(job: Option<&Value>) -> Option<String> {
+    let state = job_state(job)?;
+    let job = job?;
+    Some(match state {
+        "queued" => match job.get("queue_position").and_then(Value::as_u64) {
+            Some(n) => format!("push queued, position {n}"),
+            None => "push queued".into(),
+        },
+        "running" => "push running".into(),
+        "retrying" => format!("push retrying after: {}", push_failure(job)),
+        "failed" => format!("push FAILED: {}", push_failure(job)),
+        _ => return None,
+    })
+}
+
+/// Whether the tree's latest push has yet to reach the remote.
+pub fn push_pending(status: &Value) -> bool {
+    matches!(
+        job_state(status.get("push_job")),
+        Some("queued" | "running" | "retrying")
+    )
+}
+
+/// Whether the tree's latest push failed.
+pub fn push_failed(status: &Value) -> bool {
+    job_state(status.get("push_job")) == Some("failed")
+}
+
 /// The word a run shows: its conclusion once completed, else its status.
 pub fn run_state(r: &Run) -> &str {
     match (&r.conclusion, r.status.as_str()) {
@@ -172,6 +215,12 @@ pub fn changes(label: &str, before: Option<&Value>, now: &Value) -> Vec<String> 
             ));
         }
     }
+    let was = before.and_then(|b| push_words(b.get("push_job")));
+    let push = push_words(now.get("push_job"));
+    if push != was {
+        let line = push.unwrap_or_else(|| "push done".into());
+        out.push(format!("{label}: {line}"));
+    }
     for r in runs(now) {
         let prev = old.iter().find(|o| o.id == r.id);
         if prev.map(run_state) != Some(run_state(&r)) {
@@ -185,11 +234,13 @@ pub fn changes(label: &str, before: Option<&Value>, now: &Value) -> Vec<String> 
 /// The final table for one cut: one line per run, failures with their URL.
 pub fn render(label: &str, status: &Value) -> String {
     let phase = Phase::of(status);
+    let push = push_words(status.get("push_job"));
     let head = match phase {
         Phase::Success => "deployed",
         Phase::Failure => "FAILED",
         Phase::InProgress => "still running",
-        Phase::Waiting => "no runs",
+        // No run yet: the push has not reached the remote, or started none.
+        Phase::Waiting => push.as_deref().unwrap_or("no runs"),
     };
     let mut out = format!(
         "{label}: {head} (cut {}, commit {})\n",
@@ -250,6 +301,32 @@ mod tests {
     fn status(summary: &str, runs: Value) -> Value {
         json!({"cut": "c1", "commit_id": "ed62d2450a736ed282b5272af4b90739111b1c97",
                "remote": "https://github.com/o/r.git", "summary": summary, "runs": runs})
+    }
+
+    #[test]
+    fn a_push_is_named_until_it_is_done() {
+        let with = |job: Value| {
+            let mut v = status("none", json!([]));
+            v["push_job"] = job;
+            v
+        };
+        let queued = with(json!({"state": "queued", "queue_position": 4}));
+        let running = with(json!({"state": "running"}));
+        let done = with(json!({"state": "done"}));
+        let failed = with(json!({"state": "failed", "failure": "refused", "last_error": null}));
+        assert!(push_pending(&queued) && push_pending(&running));
+        assert!(!push_pending(&done) && !push_pending(&failed));
+        assert!(push_failed(&failed) && !push_failed(&done));
+        assert_eq!(push_words(None), None);
+        assert_eq!(push_words(Some(&Value::Null)), None);
+        assert_eq!(
+            changes("t", Some(&queued), &running),
+            vec!["t: push running"]
+        );
+        assert_eq!(changes("t", Some(&running), &done), vec!["t: push done"]);
+        assert!(render("t", &queued).starts_with("t: push queued, position 4 (cut c1"));
+        assert!(render("t", &failed).starts_with("t: push FAILED: refused (cut c1"));
+        assert!(render("t", &done).starts_with("t: no runs (cut c1"));
     }
 
     #[test]
