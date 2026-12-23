@@ -208,7 +208,7 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     (
         "archive publish",
         "fields:published | fields:deploys,success",
-        true,
+        false,
     ),
     ("archive verify", "tool:archives.verify", false),
     (

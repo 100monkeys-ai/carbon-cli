@@ -19,17 +19,11 @@ carbon archive publish --cut release-42 --wait repos/app repos/site
 the tree gets the tag `nn/<cut>`), queues each push, and with `--wait` follows
 every tree's GitHub Actions runs until they finish. It prints each run's
 change of state as it happens, then one table per tree, and exits 1 if any
-run failed (with the run's URL), if a push failed (with the server's reason),
-if a cut shows no runs within `--no-runs-grace` (default 3m) of its push being
-done, or if `--timeout` (default 30m) passes.
+run failed (with the run's URL), if a cut shows no runs within
+`--no-runs-grace` (default 3m), or if `--timeout` (default 30m) passes.
 `--interval` sets how often it reads (default 5s). `archive push --wait` does
 the same for a push already rendered. `archive deploy-status [--cut c] [--wait]`
 only reads, and without `--cut` it picks the newest cut rendered for the tree.
-A push is a queued job, and it can take minutes. Without `--wait`,
-`archive publish` ends once the pushes are queued: it says so and names each
-tree's job. Until the cut has a run, `archive deploy-status` reports the push
-job instead: `push queued, position N`, `push running`, `push retrying` or
-`push FAILED` with the reason. `no runs` means the push is done.
 With `--json`, the watch prints `{"deploys": [...], "success": bool}`.
 
 A cut is the release unit. A tree whose submodule link pins another tree of

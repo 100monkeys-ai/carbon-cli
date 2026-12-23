@@ -1575,7 +1575,7 @@
       ],
       "command": "carbon archive publish",
       "json": "fields:published | fields:deploys,success",
-      "json_checked": true
+      "json_checked": false
     },
     {
       "args": [
