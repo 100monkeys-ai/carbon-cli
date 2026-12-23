@@ -2,7 +2,7 @@
 name = "carbon-scm-cli"
 version = "5.0.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "Apache-2.0"
 description = "The open-source command-line client for Carbon SCM: every command is a call against the record."
 repository = "https://github.com/100monkeys-ai/carbon-cli"
@@ -66,6 +66,10 @@ axum = "0.8"
 serde_yaml = "0.9"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+
+# From Rust 1.88 clippy asks for a let chain in place of a nested if.
+[lints.clippy]
+collapsible_if = "allow"
 
 [profile.release]
 lto = true

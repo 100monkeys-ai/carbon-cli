@@ -5,7 +5,7 @@ description: Install carbon from crates.io with cargo, or download a binary from
 
 ## From crates.io
 
-With Rust 1.85 or later:
+With Rust 1.89 or later:
 
 ```sh
 cargo install --locked carbon-scm-cli
@@ -94,7 +94,7 @@ end-to-end tests check each command they run with `--json` against its own, and
 
 ## From source
 
-The latest commit on the GitHub mirror, with Rust 1.85 or later:
+The latest commit on the GitHub mirror, with Rust 1.89 or later:
 
 ```sh
 cargo install --locked --git https://github.com/100monkeys-ai/carbon-cli

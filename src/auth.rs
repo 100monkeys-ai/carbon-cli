@@ -1004,6 +1004,70 @@ pub async fn held_delete_all(server: &str, profile: &str) -> bool {
     )
 }
 
+/// How long a process waits for another to renew a credential they share.
+const RENEW_WAIT: Duration = Duration::from_secs(60);
+
+/// Held while this process renews the credential an account keeps, so the
+/// processes sharing it renew it once (zaru ITEM-1746). The operating system
+/// releases it when the file closes, a killed process's included.
+pub struct RenewLock {
+    _file: std::fs::File,
+}
+
+/// Wait to be the one process renewing `account`'s credential. Whoever holds
+/// the lock reads the store again before renewing: another process may have
+/// done it. None where nothing is stored, where the lock cannot be kept, or
+/// after [`RENEW_WAIT`]: the renewal then goes ahead without it.
+pub async fn renew_lock(profile: Option<&str>, account: &str) -> Option<RenewLock> {
+    if store_of(profile) == StoreKind::Off {
+        return None;
+    }
+    let store = FileStore::from_env().ok()?;
+    store.ensure_dir().ok()?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
+    }
+    let file = o.open(store.path(account, "lock")).ok()?;
+    let until = std::time::Instant::now() + RENEW_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(RenewLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Refresh the profile's sign-in, unless another process just has. Its
+/// refresh token works once: two processes presenting it are a replay, which
+/// ends the whole sign-in.
+async fn refresh_shared(
+    server: &str,
+    profile: Option<&str>,
+    held: crate::oauth::Grant,
+) -> Result<crate::oauth::Grant> {
+    let _one = renew_lock(profile, &account(server, profile)).await;
+    let grant = match keychain_get(server, profile).await? {
+        Some(Stored::Oauth(now_kept)) => now_kept,
+        _ => held,
+    };
+    if !grant.needs_refresh(crate::oauth::now()) {
+        return Ok(grant);
+    }
+    let http = crate::oauth::http()?;
+    let fresh = crate::oauth::refresh(&http, &grant).await.map_err(|e| {
+        anyhow!("Your sign-in to {server} has expired; run `carbon auth login`. ({e:#})")
+    })?;
+    keychain_set_grant(server, profile, &fresh).await?;
+    Ok(fresh)
+}
+
 /// Resolve the token for one invocation: `--token-stdin`, then
 /// `CARBON_TOKEN`, then the keychain.
 pub async fn resolve(server: &str, profile: Option<&str>, token_stdin: bool) -> Result<Resolved> {
@@ -1044,14 +1108,7 @@ pub async fn resolve(server: &str, profile: Option<&str>, token_stdin: bool) -> 
         },
         Ok(Some(Stored::Oauth(grant))) => {
             let grant = if grant.needs_refresh(crate::oauth::now()) {
-                let http = crate::oauth::http()?;
-                let fresh = crate::oauth::refresh(&http, &grant).await.map_err(|e| {
-                    anyhow!(
-                        "Your sign-in to {server} has expired; run `carbon auth login`. ({e:#})"
-                    )
-                })?;
-                keychain_set_grant(server, profile, &fresh).await?;
-                fresh
+                refresh_shared(server, profile, grant).await?
             } else {
                 grant
             };

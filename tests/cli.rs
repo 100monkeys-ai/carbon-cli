@@ -1714,7 +1714,7 @@ fn cut_v8(pushed: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> common::Hand
                 Reply::Json(json!({"job_id": "j-1", "queued": true}))
             }
             "archives.deploy_status" => {
-                let done = pushed.lock().unwrap().iter().any(|t| *t == tree);
+                let done = pushed.lock().unwrap().contains(&tree);
                 let sha = if tree == "repos/site" || done {
                     commit(&tree)
                 } else {

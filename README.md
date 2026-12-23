@@ -54,7 +54,7 @@ built from [`docs/`](docs/) in this tree:
 
 ## Quick start
 
-With Rust 1.85 or later:
+With Rust 1.89 or later:
 
 ```sh
 cargo install --locked carbon-scm-cli

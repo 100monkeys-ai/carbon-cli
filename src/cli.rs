@@ -1373,7 +1373,8 @@ impl Ctx {
     /// A grant-backed profile's client and the token it acts with (carbon-scm
     /// spec R13.16, R13.17): the token it holds under this grant while more
     /// than a minute is left, else one exchanged now. A held token the server
-    /// refuses is dropped and exchanged for once.
+    /// refuses is dropped and exchanged for once, by one of the processes
+    /// sharing the session; the others take the token it got.
     async fn grant_client(&self, server: &str, grant: &str) -> Result<(McpClient, auth::Held)> {
         let make = |held: auth::Held| -> Result<(McpClient, auth::Held)> {
             let client = McpClient::new(ClientOptions {
@@ -1384,6 +1385,7 @@ impl Ctx {
             })?;
             Ok((client, held))
         };
+        let mut refused = None;
         if let Some(held) = auth::held_get(server, &self.profile, self.session.as_deref(), grant)
             .await
             .filter(|h| h.fresh(crate::oauth::now()))
@@ -1395,11 +1397,21 @@ impl Ctx {
             let checked = client.initialize().await.map(|_| ());
             match checked {
                 Ok(()) => return Ok((client, held)),
-                Err(e) if e.is_auth() => {
-                    auth::held_delete(server, &self.profile, self.session.as_deref()).await;
-                }
+                Err(e) if e.is_auth() => refused = Some(held.token),
                 Err(e) => return Err(e.into()),
             }
+        }
+        let session = self.session.as_deref();
+        let account = auth::held_account(server, &self.profile, session);
+        let _one = auth::renew_lock(Some(&self.profile), &account).await;
+        if let Some(held) = auth::held_get(server, &self.profile, session, grant)
+            .await
+            .filter(|h| h.fresh(crate::oauth::now()) && refused.as_ref() != Some(&h.token))
+        {
+            return make(held);
+        }
+        if refused.is_some() {
+            auth::held_delete(server, &self.profile, session).await;
         }
         let held = exchange(self, server, grant).await?;
         make(held)
