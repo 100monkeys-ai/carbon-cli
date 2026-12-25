@@ -100,6 +100,22 @@ fn the_release_names_its_extensions_in_one_file() {
     }
 }
 
+/// carbon-scm ITEM-45: carbon is built with the list, so `carbon upgrade`
+/// knows which extensions its release carries; crates.io builds it from the
+/// package, which must hold the file.
+#[test]
+fn the_crate_holds_the_list_of_extensions() {
+    let include = read("Cargo.toml")
+        .lines()
+        .find(|l| l.starts_with("include = "))
+        .expect("Cargo.toml names what the crate holds")
+        .to_owned();
+    assert!(
+        include.contains("\"/release/extensions.json\""),
+        "{include}"
+    );
+}
+
 #[test]
 fn every_target_builds_every_extension_for_this_carbons_api() {
     let build = runs_of("build");

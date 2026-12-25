@@ -7,14 +7,33 @@ pub fn json(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
-/// Print `v` as JSON, or as the human rendering.
+/// `text` as it is written to a terminal: every control character but
+/// newline and tab (C0, DEL, C1) and every bidi control is shown as its
+/// `\u{..}` escape. JSON output escapes controls already.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let bidi = matches!(
+            c,
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        if (c.is_control() && c != '\n' && c != '\t') || bidi {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Print `v` as JSON, or as the human rendering made [`printable`].
 pub fn emit(as_json: bool, v: &Value, human: impl FnOnce(&Value) -> String) {
     if as_json {
         println!("{}", json(v));
     } else {
         let s = human(v);
         if !s.trim().is_empty() {
-            println!("{}", s.trim_end());
+            println!("{}", printable(s.trim_end()));
         }
     }
 }
@@ -89,4 +108,19 @@ pub fn entries(v: &Value) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every control character and bidi control is shown as its escape; a
+    /// newline and a tab stay, and plain text is unchanged.
+    #[test]
+    fn printable_shows_controls_as_escapes() {
+        let shown = super::printable("a\u{1b}]52;c;YQ==\u{7}b\u{9b}2Jc\u{202e}d\u{7f}\n\te");
+        assert_eq!(
+            shown,
+            "a\\u{1b}]52;c;YQ==\\u{7}b\\u{9b}2Jc\\u{202e}d\\u{7f}\n\te"
+        );
+        assert_eq!(super::printable("plain text, ok"), "plain text, ok");
+    }
 }

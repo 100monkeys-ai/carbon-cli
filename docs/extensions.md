@@ -56,7 +56,10 @@ Update of 2026-12-21). Carbon Forge's own commands are in its extension,
 `carbon forge ground`, `carbon forge grounding patch`, `carbon forge ledger
 import|archive|unarchive|delete|restore`, `carbon forge import git`, `carbon
 forge grant request`, `carbon forge decision link|unlink` and `carbon forge
-tree archive|unarchive|delete|restore`. It makes each of its calls with
+tree archive|unarchive|delete|restore`. Those are the commands that moved out of
+`carbon`; `carbon-forge` 1.0.0 has more (`item`, `question`, `notice`, `seat`,
+`propose`, `pipeline`, `migrate`, `workspace`), and `carbon forge --help` lists
+them all. It makes each of its calls with
 `carbon call`, under the profile `carbon` chose.
 
 ## Extensions in a release
@@ -82,5 +85,9 @@ it with `CARBON_MCP_API_VERSION` set to the Carbon MCP API version this
 `carbon` speaks, so the extension can refuse a `carbon` that speaks another.
 The release's notes name each extension and its version. A release that names
 none ships `carbon` alone. An extension keeps its own version: carrying it
-moves neither `carbon`'s nor the API's. `carbon upgrade` replaces `carbon`
-alone.
+moves neither `carbon`'s nor the API's.
+
+`carbon upgrade` installs them with `carbon`, in the same folder, and adds the
+ones a `carbon` of the same release lacks. When `carbon <name>` finds no
+program and this release carries `carbon-<name>`, the error says how to
+install it.

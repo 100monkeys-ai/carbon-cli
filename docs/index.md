@@ -84,7 +84,8 @@ carbon lane land fix/typo --intent "fix: a typo"
 
 Typed commands check the server's `tools/list` before calling: the server's
 schema, not this binary, is authoritative, and a tool the server does not offer
-is a clear error. `carbon call` reaches every tool, so the CLI never lags the
+is a clear error. The list is [kept between runs](authentication.md#kept-sessions)
+for a short while, and never refuses anything by itself. `carbon call` reaches every tool, so the CLI never lags the
 protocol; the ADR's form `carbon call trees.get --json '{"path_or_id":"repos/x"}'`
 works as written. `workspace` is added when absent; a workspace the arguments
 name is where the call acts, and only a `--workspace` or `CARBON_WORKSPACE`

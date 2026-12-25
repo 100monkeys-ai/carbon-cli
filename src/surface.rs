@@ -29,6 +29,10 @@ pub const EXIT_CODES: &[(u8, &str)] = &[
         3,
         "a verification failed (a digest, manifest, seal, signature, catalog, an archive in conflict), or a comparison found a breaking change (`api diff`, `changes`)",
     ),
+    (
+        75,
+        "held: the server answered a notice to every caller in place of the result and carried nothing out; stdout holds the notice, and the same call may be sent again once it is closed",
+    ),
 ];
 
 /// Environment variables carbon reads besides those its parser names.
@@ -55,7 +59,10 @@ pub const READS_ENV: &[(&str, &str)] = &[
         "seconds one OS keychain call may take before carbon stops, saying how to unlock it; 10 by default",
     ),
     ("CARBON_CONFIG", "the config file's path"),
-    ("CARBON_CACHE_DIR", "the cache directory (version notices)"),
+    (
+        "CARBON_CACHE_DIR",
+        "the cache directory (version notices, kept MCP sessions and tool lists)",
+    ),
     (
         "CARBON_SITE_URL",
         "the site serving the release index, API catalogs and CLI surfaces (default https://carbon-scm.com)",
@@ -77,6 +84,10 @@ pub const SETS_ENV: &[(&str, &str)] = &[
     ("CARBON_CONFIG", "spawn: the child's own config file"),
     ("CARBON_MCP_CONFIG", "spawn: the child's MCP client config"),
     ("CARBON_SPAWN_DIR", "spawn: the child's private directory"),
+    (
+        "CARBON_USAGE_FILE",
+        "spawn: the file the child's harness appends its usage to",
+    ),
     ("CARBON_SEAT", "spawn: the child seat's label"),
 ];
 
@@ -138,7 +149,7 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     ("version", "fields:carbon,mcp_api,server?", true),
     (
         "upgrade",
-        "fields:from,to,api_version,server_api_version,path,signed,installed,asset?,sha256?",
+        "fields:from,to,api_version,server_api_version,path,signed,installed,asset?,sha256?,extensions?",
         true,
     ),
     ("tools", "items:name,description?,inputSchema?", false),

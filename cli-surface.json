@@ -177,6 +177,16 @@
           "name": "--via",
           "required": false,
           "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--token-store",
+          "required": false,
+          "takes_value": true,
+          "values": [
+            "keychain",
+            "file"
+          ]
         }
       ],
       "command": "carbon config profiles create",
@@ -231,7 +241,7 @@
         }
       ],
       "command": "carbon upgrade",
-      "json": "fields:from,to,api_version,server_api_version,path,signed,installed,asset?,sha256?",
+      "json": "fields:from,to,api_version,server_api_version,path,signed,installed,asset?,sha256?,extensions?",
       "json_checked": true
     },
     {
@@ -2011,7 +2021,7 @@
   ],
   "env": {
     "reads": {
-      "CARBON_CACHE_DIR": "the cache directory (version notices)",
+      "CARBON_CACHE_DIR": "the cache directory (version notices, kept MCP sessions and tool lists)",
       "CARBON_CONFIG": "the config file's path",
       "CARBON_INSTANCE": "named by the parser (an option's value)",
       "CARBON_KEYCHAIN_TIMEOUT": "seconds one OS keychain call may take before carbon stops, saying how to unlock it; 10 by default",
@@ -2065,6 +2075,10 @@
         "name": "CARBON_SPAWN_DIR"
       },
       {
+        "for": "spawn: the file the child's harness appends its usage to",
+        "name": "CARBON_USAGE_FILE"
+      },
+      {
         "for": "spawn: the child seat's label",
         "name": "CARBON_SEAT"
       }
@@ -2086,6 +2100,10 @@
     {
       "code": 3,
       "meaning": "a verification failed (a digest, manifest, seal, signature, catalog, an archive in conflict), or a comparison found a breaking change (`api diff`, `changes`)"
+    },
+    {
+      "code": 75,
+      "meaning": "held: the server answered a notice to every caller in place of the result and carried nothing out; stdout holds the notice, and the same call may be sent again once it is closed"
     }
   ],
   "format": "carbon-cli-surface/1",

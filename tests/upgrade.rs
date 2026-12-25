@@ -10,6 +10,7 @@
 mod common;
 
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use carbon_cli::release;
@@ -23,16 +24,40 @@ struct Run {
 }
 
 async fn carbon(server: &str, site: &str, args: &[&str]) -> Run {
+    carbon_at(
+        Path::new(env!("CARGO_BIN_EXE_carbon")),
+        None,
+        server,
+        site,
+        args,
+    )
+    .await
+}
+
+/// Run the carbon at `exe`, with `path` as its whole `PATH` when given.
+async fn carbon_at(
+    exe: &Path,
+    path: Option<&Path>,
+    server: &str,
+    site: &str,
+    args: &[&str],
+) -> Run {
+    let exe = exe.to_path_buf();
+    let path = path.map(Path::to_path_buf);
     let server = server.to_string();
     let site = site.to_string();
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     tokio::task::spawn_blocking(move || {
         let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(&exe);
+        if let Some(path) = &path {
+            cmd.env("PATH", path);
+        }
         let Output {
             status,
             stdout,
             stderr,
-        } = Command::new(env!("CARGO_BIN_EXE_carbon"))
+        } = cmd
             .args(&args)
             .env_remove("CARBON_WORKSPACE")
             .env_remove("CARBON_TREE")
@@ -87,6 +112,21 @@ fn index(releases: Vec<Value>) -> Vec<u8> {
 /// This platform's release asset for `version`, holding `binary` where the
 /// release workflow puts it.
 fn asset(version: &str, binary: &[u8]) -> (String, Vec<u8>) {
+    asset_carrying(version, binary, &[])
+}
+
+/// A program's file name on this platform.
+fn program(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// [`asset`], with these programs beside `carbon`, as the release workflow
+/// packages the extensions a release names.
+fn asset_carrying(
+    version: &str,
+    binary: &[u8],
+    extensions: &[(String, &[u8])],
+) -> (String, Vec<u8>) {
     let platform = release::platform().expect("a platform releases are built for");
     let name = release::asset_name(version, platform);
     let inner = release::binary_in_asset(version, platform);
@@ -100,6 +140,11 @@ fn asset(version: &str, binary: &[u8]) -> (String, Vec<u8>) {
         z.start_file(format!("carbon-{version}-{platform}/LICENSE"), opts)
             .unwrap();
         z.write_all(b"Apache-2.0").unwrap();
+        for (file, data) in extensions {
+            z.start_file(format!("carbon-{version}-{platform}/{file}"), opts)
+                .unwrap();
+            z.write_all(data).unwrap();
+        }
         z.finish().unwrap();
         buf.into_inner()
     } else {
@@ -117,6 +162,9 @@ fn asset(version: &str, binary: &[u8]) -> (String, Vec<u8>) {
             b"Apache-2.0",
             0o644,
         );
+        for (file, data) in extensions {
+            add(&format!("carbon-{version}-{platform}/{file}"), data, 0o755);
+        }
         add(&inner, binary, 0o755);
         t.into_inner().unwrap().finish().unwrap()
     };
@@ -147,6 +195,49 @@ async fn site_with(
     f.insert("/cli/releases.json".into(), index(releases(&site)));
     drop(f);
     site
+}
+
+/// A site whose index lists one release, `version`, speaking this carbon's
+/// API, whose asset carries `extensions` beside `binary`.
+async fn site_carrying(version: &str, binary: &[u8], extensions: &[(String, &[u8])]) -> String {
+    let files: common::Files = Default::default();
+    let site = static_site(files.clone()).await;
+    let api = carbon_cli::mcp::MCP_API_VERSION;
+    let (name, bytes) = asset_carrying(version, binary, extensions);
+    let sums = format!("{}  {name}\n", release::sha256_hex(&bytes));
+    let mut f = files.lock().unwrap();
+    f.insert(format!("/dl/{version}/{name}"), bytes);
+    f.insert(format!("/dl/{version}/SHA256SUMS"), sums.into_bytes());
+    f.insert(
+        "/cli/releases.json".into(),
+        index(vec![entry(&site, version, api)]),
+    );
+    drop(f);
+    site
+}
+
+/// The extensions this carbon's release names (release/extensions.json).
+fn named_extensions() -> Vec<String> {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/release/extensions.json");
+    let v: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    v["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// This carbon under a directory of its own, so an upgrade of the running
+/// carbon replaces that name and never the one the other tests run.
+fn installed_carbon() -> (tempfile::TempDir, PathBuf) {
+    let built = Path::new(env!("CARGO_BIN_EXE_carbon"));
+    let dir = tempfile::tempdir_in(built.parent().unwrap()).unwrap();
+    let exe = dir.path().join(program("carbon"));
+    if std::fs::hard_link(built, &exe).is_err() {
+        std::fs::copy(built, &exe).unwrap();
+    }
+    (dir, exe)
 }
 
 fn next_major() -> String {
@@ -283,6 +374,132 @@ async fn upgrade_installs_the_release_for_the_servers_major_and_checks_it() {
     assert!(r.stdout.contains("matches SHA256SUMS"), "{}", r.stdout);
     assert!(r.stdout.contains("not signed"), "{}", r.stdout);
     assert_eq!(std::fs::read(&target).unwrap(), b"#!new carbon binary\n");
+}
+
+/// carbon-scm ITEM-45: a release carries its extensions beside `carbon`
+/// (ADR-0009 U6), so an upgrade that installed `carbon` alone would leave
+/// `carbon <name>` with nothing to run, or with the last release's program.
+#[tokio::test]
+async fn upgrade_installs_the_extensions_the_release_carries() {
+    let v = "7.1.0";
+    let ext = program("carbon-xyz");
+    let site = site_carrying(v, b"new carbon", &[(ext.clone(), b"new extension")]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join(program("carbon"));
+    std::fs::write(&target, b"old").unwrap();
+    std::fs::write(dir.path().join(&ext), b"old extension").unwrap();
+    let args = ["upgrade", "--to", v, "--path", target.to_str().unwrap()];
+    let r = carbon("http://127.0.0.1:9/api/mcp", &site, &args).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stdout.contains("carbon-xyz installed at"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("PATH"),
+        "it says when PATH does not find the extension: {}",
+        r.stdout
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"new carbon");
+    assert_eq!(
+        std::fs::read(dir.path().join(&ext)).unwrap(),
+        b"new extension"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        2,
+        "the programs, and no other file of the archive"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.path().join(&ext))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    let r = carbon("http://127.0.0.1:9/api/mcp", &site, &json_args).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out: Value = serde_json::from_str(&r.stdout).expect(&r.stdout);
+    assert_eq!(out["extensions"][0]["name"], "xyz");
+    assert_eq!(out["extensions"][0]["on_path"], false);
+}
+
+/// A carbon installed by an older `carbon upgrade`, or by cargo, stands
+/// alone: upgrading to the release already in use adds what it lacks.
+#[tokio::test]
+async fn upgrade_to_the_release_in_use_adds_the_extensions_it_lacks() {
+    let named = named_extensions();
+    let Some(first) = named.first() else {
+        return;
+    };
+    let current = env!("CARGO_PKG_VERSION");
+    let files: Vec<(String, &[u8])> = named
+        .iter()
+        .map(|n| (program(&format!("carbon-{n}")), &b"an extension"[..]))
+        .collect();
+    let site = site_carrying(current, b"never installed", &files).await;
+    let (dir, exe) = installed_carbon();
+    let empty = tempfile::tempdir().unwrap();
+    let nowhere = "http://127.0.0.1:9/api/mcp";
+    // The command that is missing says how to get it, before and after.
+    let r = carbon_at(&exe, Some(empty.path()), nowhere, &site, &[first.as_str()]).await;
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(r.stderr.contains("`carbon upgrade`"), "{}", r.stderr);
+    let args = ["upgrade", "--to", current, "--json"];
+    let r = carbon_at(&exe, Some(empty.path()), nowhere, &site, &args).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out: Value = serde_json::from_str(&r.stdout).expect(&r.stdout);
+    assert_eq!(out["installed"], true);
+    for (file, data) in &files {
+        assert_eq!(&std::fs::read(dir.path().join(file)).unwrap(), data);
+    }
+    assert_ne!(
+        std::fs::metadata(&exe).unwrap().len(),
+        b"never installed".len() as u64,
+        "carbon is this release already, and stays"
+    );
+    let r = carbon_at(&exe, Some(empty.path()), nowhere, &site, &[first.as_str()]).await;
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(r.stderr.contains("not on PATH"), "{}", r.stderr);
+    // With nothing missing there is nothing to do.
+    let r = carbon_at(&exe, Some(empty.path()), nowhere, &site, &args).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out: Value = serde_json::from_str(&r.stdout).expect(&r.stdout);
+    assert_eq!(out["installed"], false);
+}
+
+/// carbon-scm ITEM-46: the index lacks a release until the site is deployed,
+/// and the newest it lists is then older than the carbon that reads it.
+#[tokio::test]
+async fn upgrade_without_a_version_never_installs_an_older_release() {
+    let api = carbon_cli::mcp::MCP_API_VERSION;
+    let site = site_with(
+        |s| vec![entry(s, "0.0.1", api)],
+        &[("0.0.1", b"an older carbon")],
+        None,
+    )
+    .await;
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .server_version(Some(api))
+        .start(|_, _| echo())
+        .await;
+    let (_dir, exe) = installed_carbon();
+    let r = carbon_at(&exe, None, &mock.url, &site, &["upgrade", "--json"]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out: Value = serde_json::from_str(&r.stdout).expect(&r.stdout);
+    assert_eq!(out["installed"], false);
+    assert_eq!(out["to"], "0.0.1");
+    assert_ne!(
+        std::fs::metadata(&exe).unwrap().len(),
+        b"an older carbon".len() as u64,
+        "the running carbon is newer, and stays"
+    );
+    let r = carbon_at(&exe, None, &mock.url, &site, &["upgrade"]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stdout.contains("newer than"), "{}", r.stdout);
+    assert!(r.stdout.contains("--to 0.0.1"), "{}", r.stdout);
 }
 
 #[tokio::test]

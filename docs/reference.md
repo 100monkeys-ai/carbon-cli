@@ -167,6 +167,7 @@ Options:
 - `--activate`: Also make it the active profile
 - `--grant <GRANT>`: The seat grant (its UUID, from Settings › Agent grants) the profile acts under
 - `--via <NAME>`: The profile whose credential exchanges under the grant; `default` when not given
+- `--token-store <STORE>` (one of `keychain`, `file`): Where the profile keeps its tokens; a grant-backed profile takes its via profile's setting when not given
 
 #### `carbon config profiles activate`
 
@@ -202,7 +203,7 @@ carbon version [OPTIONS]
 
 ## `carbon upgrade`
 
-Install another carbon release for this platform from GitHub Releases, in place of this one: with no --to, the newest release whose Carbon MCP API has the server's MAJOR (from carbon-scm.com/cli/releases.json). The asset must match the release's SHA256SUMS; releases are checksummed, not signed. The binary is replaced atomically
+Install another carbon release for this platform from GitHub Releases, in place of this one: with no --to, the newest release whose Carbon MCP API has the server's MAJOR (from carbon-scm.com/cli/releases.json). The asset must match the release's SHA256SUMS; releases are checksummed, not signed. Each binary is replaced atomically: carbon, and the extensions the release carries, which are installed beside it
 
 ```text
 carbon upgrade [OPTIONS]

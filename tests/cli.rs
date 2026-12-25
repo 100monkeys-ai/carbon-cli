@@ -167,6 +167,39 @@ async fn every_command_passes_the_workspace() {
     assert_eq!(calls[8].1["cut"], "v1");
 }
 
+/// A server may answer a notice to every caller in place of a tool's result
+/// and carry nothing out (Carbon Forge, zaru ITEM-1814). Every command, not
+/// only `call`, prints it on stdout and exits with a code of its own, so a
+/// script never takes it as done; carbon sends the call once and never
+/// closes the notice.
+#[tokio::test]
+async fn a_held_call_prints_the_notice_and_exits_with_its_own_code() {
+    let notice = json!({
+        "message": "NOT CARRIED OUT: a deploy is running",
+        "notice_instead_of_result": true,
+        "close_with": {"tool": "broadcasts.ack", "arguments": {"broadcasts": ["b-1"]}},
+    });
+    let answer = notice.clone();
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .schema("trees.get", scoped_schema(&["path_or_id"]))
+        .start(move |_, _| handler(move |_, _| Reply::Json(answer.clone())))
+        .await;
+    let runs: [&[&str]; 3] = [
+        &["-w", "ws-9", "call", "trees.get", "{\"path_or_id\":\"x\"}"],
+        &["-w", "ws-9", "lane", "get", "cli/initial"],
+        &["-w", "ws-9", "--tree", "repos/x", "tree", "get", "--json"],
+    ];
+    for (i, args) in runs.into_iter().enumerate() {
+        let r = carbon(&mock.url, args, &[]).await;
+        assert_eq!(r.code, 75, "{args:?}: {}", r.stderr);
+        let out: Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(out, notice, "{args:?}");
+        assert!(r.stderr.contains("was not carried out"), "{}", r.stderr);
+        assert_eq!(mock.tool_calls().len(), i + 1, "sent once, nothing closed");
+    }
+}
+
 /// A workspace the credential cannot act in is refused by the server in
 /// one sentence, whatever the reason. The CLI adds what to do about it: the
 /// token's permissions decide, so widen them or use another credential.
@@ -2721,6 +2754,109 @@ async fn exec_tells_the_child_its_profile() {
     assert!(!r.stdout.contains(TOKEN) && !r.stderr.contains(TOKEN));
 }
 
+// ------------------------------------------------ a write with no answer
+
+#[tokio::test]
+async fn a_write_without_an_answer_is_sent_once_and_names_the_call_that_shows_it() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| handler(|_, _| Reply::Http(502, "bad gateway".into())))
+        .await;
+    let r = carbon(
+        &mock.url,
+        &[
+            "call",
+            "snapshots.cut",
+            r#"{"workspace":"w-1","scope":"workspace","name":"v1"}"#,
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(mock.tool_calls().len(), 1);
+    for said in [
+        "snapshots.cut: HTTP 502",
+        "may have done it",
+        "did not send it again",
+        "`carbon call cuts.list`",
+    ] {
+        assert!(r.stderr.contains(said), "{said}: {}", r.stderr);
+    }
+}
+
+#[tokio::test]
+async fn a_write_whose_connection_drops_says_that_it_may_have_been_done() {
+    // The server's task dies with the request in hand, which closes the
+    // connection with no answer.
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| handler(|_, _| panic!("the connection drops here, as this test asks")))
+        .await;
+    let r = carbon(
+        &mock.url,
+        &["call", "lanes.create", r#"{"workspace":"w-1","label":"x"}"#],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(mock.tool_calls().len(), 1);
+    assert!(
+        r.stderr.contains("no answer came from the server")
+            && r.stderr.contains("may have done it")
+            && r.stderr.contains("`carbon call lanes.list`"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[tokio::test]
+async fn a_keyed_write_without_an_answer_says_to_send_the_same_key() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| handler(|_, _| Reply::Http(502, "bad gateway".into())))
+        .await;
+    let r = carbon(
+        &mock.url,
+        &[
+            "call",
+            "lanes.land",
+            r#"{"workspace":"w-1","label":"x","idempotency_key":"k-1"}"#,
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(mock.tool_calls().len(), 1);
+    assert!(
+        r.stderr.contains("with the same idempotency_key"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[tokio::test]
+async fn a_read_without_an_answer_and_a_refused_write_say_nothing_of_it() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .read_only(&["lanes.get"])
+        .start(|_, _| {
+            handler(|tool, _| match tool {
+                "lanes.get" => Reply::Http(502, "bad gateway".into()),
+                _ => Reply::Rpc(-32004, "the label is taken".into(), json!({})),
+            })
+        })
+        .await;
+    for args in [
+        ["call", "lanes.get", r#"{"workspace":"w-1","label":"x"}"#],
+        ["call", "lanes.create", r#"{"workspace":"w-1","label":"x"}"#],
+    ] {
+        let r = carbon(&mock.url, &args, &[]).await;
+        assert_eq!(r.code, 1, "{}", r.stderr);
+        assert!(!r.stderr.contains("may have done it"), "{}", r.stderr);
+    }
+    assert_eq!(mock.tool_calls().len(), 2);
+}
+
 // ------------------------------------------------ rate limits (zaru ITEM-1071)
 
 #[tokio::test]
@@ -3620,6 +3756,40 @@ async fn a_grant_profile_is_made_with_no_request_and_never_signs_in_itself() {
         assert_eq!(r.code, 1, "{text}");
         assert!(r.stderr.contains(says), "{text}: {}", r.stderr);
     }
+}
+
+/// zaru ITEM-2079: a grant-backed profile keeps its tokens where its via
+/// profile does, unless `--token-store` says otherwise.
+#[tokio::test]
+async fn a_grant_profile_takes_the_token_store_of_its_via_profile() {
+    let mock = echo_server().await;
+    let (_tmp, cfg) = config_with("token_store = \"file\"\n");
+    let env = [("CARBON_CONFIG", cfg.as_str())];
+    for args in [
+        &["worker-5", "--grant", GRANT][..],
+        &["worker-6", "--grant", GRANT, "--token-store", "keychain"][..],
+        &["plain"][..],
+    ] {
+        let mut all = vec!["config", "profiles", "create"];
+        all.extend(args);
+        let r = carbon(&mock.url, &all, &env).await;
+        assert_eq!(r.code, 0, "{}", r.stderr);
+    }
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let table = |name: &str| {
+        let from = text.find(&format!("[profiles.{name}]")).unwrap();
+        let rest = &text[from + 1..];
+        rest[..rest.find("\n[").unwrap_or(rest.len())].to_string()
+    };
+    assert!(
+        table("worker-5").contains("token_store = \"file\""),
+        "{text}"
+    );
+    assert!(
+        table("worker-6").contains("token_store = \"keychain\""),
+        "{text}"
+    );
+    assert!(!table("plain").contains("token_store"), "{text}");
 }
 
 #[tokio::test]

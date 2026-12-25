@@ -116,6 +116,17 @@ impl Broker {
     }
 }
 
+/// The client `carbon mcp proxy` forwards with.
+fn proxy_http() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("carbon/", env!("CARGO_PKG_VERSION"), " mcp-proxy"))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(600))
+        .redirect(crate::mcp::same_origin_redirects())
+        .build()
+        .map_err(|e| anyhow!("cannot make an HTTP client: {e}"))
+}
+
 /// `carbon mcp proxy` (ADR-0234 D6, as amended 2026-12-19): an MCP server on
 /// stdio for a harness, forwarding each message to the Carbon MCP endpoint
 /// `endpoint` with the broker's current token, asked for on each request,
@@ -125,12 +136,7 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
     use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
     use serde_json::{Value, json};
 
-    let http = reqwest::Client::builder()
-        .user_agent(concat!("carbon/", env!("CARGO_PKG_VERSION"), " mcp-proxy"))
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(600))
-        .build()
-        .map_err(|e| anyhow!("cannot make an HTTP client: {e}"))?;
+    let http = proxy_http()?;
     let mut session: Option<String> = None;
     let mut protocol: Option<String> = None;
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
@@ -247,7 +253,7 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": reason}}),
             );
         } else if let Some(reason) = &failure {
-            eprintln!("carbon mcp proxy: {reason}");
+            eprintln!("carbon mcp proxy: {}", crate::output::printable(reason));
         }
         for a in answers {
             stdout.write_all(format!("{a}\n").as_bytes()).await?;
@@ -255,4 +261,51 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
         stdout.flush().await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// zaru ITEM-1875: the proxy's client answers a redirect to another
+    /// origin (here another port) as it came, and sends that origin nothing.
+    #[tokio::test]
+    async fn the_proxy_stays_with_its_endpoint() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        let elsewhere = axum::Router::new().route(
+            "/api/mcp",
+            axum::routing::post(move || async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                "{}"
+            }),
+        );
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/api/mcp", other.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(other, elsewhere).await.unwrap() });
+
+        let origin = axum::Router::new().route(
+            "/api/mcp",
+            axum::routing::post(move || async move {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, target)],
+                )
+            }),
+        );
+        let named = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/api/mcp", named.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(named, origin).await.unwrap() });
+
+        let answer = super::proxy_http()
+            .unwrap()
+            .post(endpoint)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status().as_u16(), 307);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
 }

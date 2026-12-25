@@ -148,19 +148,107 @@ pub struct Report {
     pub entries: Vec<ManifestEntry>,
 }
 
+/// The Unicode code points HFS+ ignores when it compares names, so that a
+/// name holding them is another name without them (git's `next_hfs_char`).
+fn hfs_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+    )
+}
+
+/// Whether a filesystem this client writes on reads `seg` as `.git` (zaru
+/// ITEM-1859): `.git` in any case, also once HFS+'s ignorable code points
+/// are dropped, NTFS's trailing dots and spaces are dropped and anything
+/// from a `:` (an NTFS stream) is cut; or NTFS's 8.3 short name `GIT~1`.
+/// git's own `is_ntfs_dotgit` and `is_hfs_dotgit`.
+fn is_dotgit(seg: &str) -> bool {
+    let visible: String = seg.chars().filter(|c| !hfs_ignorable(*c)).collect();
+    let name = visible.split(':').next().unwrap_or("");
+    let name = name.trim_end_matches(['.', ' ']);
+    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("git~1")
+}
+
 /// A path the record may hold: relative, slash-separated, with no empty,
-/// `.`, `..` or `.git` segment, and nothing a filesystem would read as a root.
+/// `.`, `..` or `.git` segment (in any spelling a filesystem reads as
+/// `.git`), no `:` on Windows, and nothing a filesystem would read as a
+/// root.
 pub fn validate_entry_path(p: &str) -> Result<()> {
     let bad = p.is_empty()
         || p.starts_with('/')
         || p.contains('\\')
         || p.contains('\0')
-        || p.split('/').any(|seg| {
-            seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git")
-        })
-        || (p.len() >= 2 && p.as_bytes()[1] == b':');
+        || p.split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || is_dotgit(seg))
+        || (p.len() >= 2 && p.as_bytes()[1] == b':')
+        || (cfg!(windows) && p.contains(':'));
     if bad {
         bail!("the record names an entry path this client will not write: {p:?}");
+    }
+    Ok(())
+}
+
+/// A path as a case-insensitive filesystem (APFS, NTFS) compares it. The
+/// record's paths are NFC already (spec R3.1), so case is the fold left.
+fn folded(path: &str) -> String {
+    path.to_lowercase()
+}
+
+/// Refuse a record in which an entry lies under a symlink or a file entry,
+/// compared case-insensitively (zaru ITEM-1530): on a case-insensitive
+/// filesystem, `a/b` beside a symlink `A` is written through `A`, outside
+/// the copy. A submodule link is a directory its own entries sit under.
+pub fn refuse_entries_under_links(entries: &[Value]) -> Result<()> {
+    let leaves: std::collections::HashSet<String> = entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.get("mode").and_then(Value::as_str).unwrap_or("100644"),
+                "100644" | "100755" | "120000"
+            )
+        })
+        .filter_map(|e| e.get("path").and_then(Value::as_str).map(folded))
+        .collect();
+    for e in entries {
+        let Some(path) = e.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let f = folded(path);
+        for (i, _) in f.match_indices('/') {
+            let ancestor = &f[..i];
+            if leaves.contains(ancestor) {
+                bail!(
+                    "the record names {path:?} under {ancestor:?}, a file or a link; this client will not write through it"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to create `path` unless its parent, as far as it exists and
+/// resolved through any link, is inside `root` (zaru ITEM-1530). Checked
+/// before any directory is created for it.
+fn ensure_inside(root: &Path, path: &Path) -> Result<()> {
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", root.display()))?;
+    let mut existing = path.parent();
+    while let Some(dir) = existing {
+        if std::fs::symlink_metadata(dir).is_ok() {
+            break;
+        }
+        existing = dir.parent();
+    }
+    let resolved = existing
+        .ok_or_else(|| anyhow!("{} has no parent", path.display()))?
+        .canonicalize()
+        .with_context(|| format!("cannot resolve the directory of {}", path.display()))?;
+    if !resolved.starts_with(&root) {
+        bail!(
+            "{} resolves outside the copy; nothing is written there",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -478,6 +566,7 @@ pub async fn materialize(
                 .with_context(|| format!("the entry at {path} is malformed"))?,
         );
     }
+    refuse_entries_under_links(&raw_entries)?;
     let partial = req.path_prefix.is_some() || req.perspective.is_some();
     let manifest_verified = if partial {
         false
@@ -586,6 +675,12 @@ pub async fn materialize(
 /// say) is recorded like any other entry; only a tree that itself holds the
 /// marker's exact path gets no marker, with a note.
 fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Report) -> Result<()> {
+    if !crate::marker::folder_is_ours(root) {
+        report.notes.push(
+            "the tree holds .carbon as a link or a file, so no materialize marker was written; carbon patch from this copy needs --base <revision> or --expect".into(),
+        );
+        return Ok(());
+    }
     if report
         .entries
         .iter()
@@ -692,6 +787,7 @@ async fn write_entries(
         match mode.as_str() {
             "100644" | "100755" => {
                 let sha = sha.ok_or_else(|| anyhow!("the entry at {path} has no sha256"))?;
+                ensure_inside(root, &dest)?;
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)
                         .with_context(|| format!("cannot create the directory of {path}"))?;
@@ -808,6 +904,7 @@ async fn write_entries(
             }
             .into());
         }
+        ensure_inside(root, &dest)?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -846,6 +943,81 @@ mod tests {
         ] {
             assert!(validate_entry_path(bad).is_err(), "{bad}");
         }
+    }
+
+    /// zaru ITEM-1530: an entry under a symlink or a file entry is refused,
+    /// compared as a case-insensitive filesystem compares names, so no
+    /// entry is ever written through a link the tree placed.
+    #[test]
+    fn entries_under_a_link_or_a_file_are_refused() {
+        let entry = |path: &str, mode: &str| json!({"path": path, "mode": mode});
+        for bad in [
+            vec![entry("A", "120000"), entry("a/b", "120000")],
+            vec![entry("A", "120000"), entry("A/b", "100644")],
+            vec![entry("lib", "120000"), entry("Lib/deep/x.rs", "100644")],
+            vec![entry("f", "100644"), entry("F/x", "100644")],
+        ] {
+            assert!(refuse_entries_under_links(&bad).is_err(), "{bad:?}");
+        }
+        for ok in [
+            vec![entry("dir/x", "100644"), entry("dir/y", "120000")],
+            vec![
+                entry("vendor/lib", "160000"),
+                entry("vendor/lib/x", "100644"),
+            ],
+            vec![entry("a", "120000"), entry("ab/c", "100644")],
+        ] {
+            assert!(refuse_entries_under_links(&ok).is_ok(), "{ok:?}");
+        }
+    }
+
+    /// zaru ITEM-1530: nothing is created where the path's parent resolves
+    /// outside the copy, whatever the record says.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_whose_parent_resolves_outside_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("A")).unwrap();
+        assert!(ensure_inside(root.path(), &root.path().join("A/b")).is_err());
+        assert!(ensure_inside(root.path(), &root.path().join("A/x/y/b")).is_err());
+        assert!(!outside.path().join("x").exists());
+        assert!(ensure_inside(root.path(), &root.path().join("dir/b")).is_ok());
+        assert!(ensure_inside(root.path(), &root.path().join("b")).is_ok());
+    }
+
+    /// zaru ITEM-1859: a segment a filesystem reads as `.git` is refused as
+    /// `.git` is. NTFS drops trailing dots and spaces, names `.git` by its
+    /// 8.3 short name `GIT~1` and opens a stream after `:`; HFS+ ignores some
+    /// Unicode code points (git's `is_ntfs_dotgit` and `is_hfs_dotgit`).
+    #[test]
+    fn entry_paths_that_name_git_on_ntfs_or_hfs_are_refused() {
+        for bad in [
+            ".git./config",
+            ".git /config",
+            ".git . ./hooks/post-checkout",
+            "GIT~1/config",
+            "a/git~1/hooks/pre-commit",
+            ".g\u{200c}it/config",
+            ".git\u{200d}/config",
+            "\u{feff}.git/config",
+            ".GIT\u{206f}/hooks/x",
+            "a/.git::$INDEX_ALLOCATION/x",
+            ".git:stream",
+        ] {
+            assert!(validate_entry_path(bad).is_err(), "{bad:?}");
+        }
+        for ok in [
+            ".github/x",
+            ".gitignore",
+            "a/git~1.txt",
+            "git/x",
+            "a/.gitkeep",
+        ] {
+            assert!(validate_entry_path(ok).is_ok(), "{ok:?}");
+        }
+        // On Windows any `:` names a stream or a drive, so none is written.
+        assert_eq!(validate_entry_path("a/b:c").is_err(), cfg!(windows));
     }
 
     #[test]

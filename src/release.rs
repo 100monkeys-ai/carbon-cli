@@ -33,6 +33,9 @@ pub const MISMATCH_CODE: &str = "api_major_mismatch";
 pub const NOT_SIGNED: &str = "carbon releases are checksummed (SHA256SUMS), not signed: the checksum proves the download matches what the release published, not who published it";
 /// The largest archive or binary `carbon upgrade` accepts.
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// The extensions this carbon's release carries, as its cut names them
+/// (ADR-0009, Update of 2026-12-22, U6).
+const EXTENSIONS: &str = include_str!("../release/extensions.json");
 
 /// The site in use: `$CARBON_SITE_URL`, else carbon-scm.com, with no trailing `/`.
 pub fn site() -> String {
@@ -335,6 +338,31 @@ pub fn binary_in_asset(version: &str, platform: &str) -> String {
     format!("carbon-{version}-{platform}/{exe}")
 }
 
+/// The names of the extensions this carbon's release carries: `<name>` for
+/// the program `carbon-<name>`. `tests/release.rs` checks the file.
+pub fn carried() -> Vec<String> {
+    let v: Value = serde_json::from_str(EXTENSIONS).unwrap_or_default();
+    v["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The file name of an extension's program, when `path` in an asset is one:
+/// `carbon-<name>` directly in the asset's folder, `.exe` on Windows.
+fn extension_file(path: &str, version: &str, platform: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let file = path
+        .trim_start_matches("./")
+        .strip_prefix(&format!("carbon-{version}-{platform}/"))?;
+    let program = file.starts_with(crate::extension::PREFIX)
+        && !file.contains('/')
+        && (!platform.contains("windows") || file.ends_with(".exe"));
+    program.then(|| file.to_string())
+}
+
 /// `SHA256SUMS` (`sha256sum` output) as file name → lowercase hex digest.
 pub fn parse_sums(text: &str) -> BTreeMap<String, String> {
     text.lines()
@@ -392,6 +420,49 @@ pub fn extract(asset: &str, bytes: &[u8], inner: &str) -> Result<Vec<u8>> {
         }
     }
     bail!("{asset} holds no {inner}")
+}
+
+/// The extensions a release asset holds beside its `carbon`, each as its
+/// file name and bytes; none in a release that carries none.
+pub fn extensions_in_asset(
+    asset: &str,
+    bytes: &[u8],
+    version: &str,
+    platform: &str,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut found = Vec::new();
+    if asset.ends_with(".zip") {
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .with_context(|| format!("{asset} is not a zip archive"))?;
+        for i in 0..z.len() {
+            let f = z.by_index(i).with_context(|| format!("reading {asset}"))?;
+            let Some(file) = extension_file(f.name(), version, platform) else {
+                continue;
+            };
+            let mut out = Vec::new();
+            f.take(MAX_BYTES).read_to_end(&mut out)?;
+            found.push((file, out));
+        }
+        return Ok(found);
+    }
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    for entry in tar
+        .entries()
+        .with_context(|| format!("{asset} is not a gzip tar archive"))?
+    {
+        let entry = entry.with_context(|| format!("reading {asset}"))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path()?.to_string_lossy().into_owned();
+        let Some(file) = extension_file(&path, version, platform) else {
+            continue;
+        };
+        let mut out = Vec::new();
+        entry.take(MAX_BYTES).read_to_end(&mut out)?;
+        found.push((file, out));
+    }
+    Ok(found)
 }
 
 /// Replace the file at `path` with `bytes`, atomically: written beside it,

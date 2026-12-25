@@ -59,9 +59,9 @@ impl Grant {
         serde_json::to_string(self).expect("a grant serializes")
     }
 
-    /// True when the access token expires within the refresh skew.
-    pub fn needs_refresh(&self, now: i64) -> bool {
-        self.expires_at - now <= REFRESH_SKEW_SECS
+    /// True when the access token has `secs` seconds or less left.
+    pub fn ends_within(&self, secs: i64, now: i64) -> bool {
+        self.expires_at - now <= secs
     }
 }
 
@@ -87,6 +87,7 @@ pub fn http() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(concat!("carbon-cli/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
+        .redirect(crate::mcp::same_origin_redirects())
         .build()
         .context("could not build an HTTP client")
 }
@@ -139,7 +140,58 @@ fn str_field(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_owned)
 }
 
-/// Find the authorization server for an MCP URL.
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether `url` is https, or http on this machine's loopback.
+fn web_or_loopback(url: &Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => url.host_str().is_some_and(is_loopback_host),
+        _ => false,
+    }
+}
+
+/// `url`, an endpoint the authorization server's metadata names, when it is
+/// https or http on this machine's loopback; any other scheme is refused,
+/// so a hostile server cannot make the sign-in open a local handler or send
+/// a code or token in the clear (zaru ITEM-1531).
+pub fn checked_endpoint(what: &str, url: &str) -> Result<String> {
+    let u = Url::parse(url)
+        .with_context(|| format!("the authorization server's {what} {url} is not a URL"))?;
+    if !web_or_loopback(&u) {
+        bail!(
+            "the authorization server's {what} {url} is not https (or http on this machine's loopback); nothing was opened"
+        );
+    }
+    Ok(url.to_string())
+}
+
+/// Whether the sign-in may hand `url` to the system opener.
+pub fn openable(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| web_or_loopback(&u))
+}
+
+/// Whether two URLs have the same scheme, host and port.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (Url::parse(a), Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// Find the authorization server for an MCP URL. The resource its metadata
+/// names is the token's, so it must be on the server asked (RFC 9728,
+/// section 3.3).
 pub async fn discover(http: &reqwest::Client, mcp_url: &str) -> Result<AuthServer> {
     let mut prm = None;
     for url in resource_metadata_urls(mcp_url)? {
@@ -152,14 +204,16 @@ pub async fn discover(http: &reqwest::Client, mcp_url: &str) -> Result<AuthServe
         anyhow!("{mcp_url} publishes no OAuth metadata; sign in with a token: `carbon auth login --with-token`")
     })?;
     let resource = str_field(&prm, "resource").unwrap_or_else(|| mcp_url.to_string());
+    if !same_origin(&resource, mcp_url) {
+        bail!("{mcp_url}'s OAuth metadata is for another server, {resource}; nothing was opened");
+    }
     let issuer = prm
         .get("authorization_servers")
         .and_then(Value::as_array)
         .and_then(|a| a.first())
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("{mcp_url}'s OAuth metadata names no authorization server"))?
-        .to_string();
-    let meta_url = server_metadata_url(&issuer)?;
+        .ok_or_else(|| anyhow!("{mcp_url}'s OAuth metadata names no authorization server"))?;
+    let meta_url = server_metadata_url(&checked_endpoint("address", issuer)?)?;
     let meta = get_json(http, &meta_url)
         .await?
         .ok_or_else(|| anyhow!("{meta_url} answered no authorization-server metadata"))?;
@@ -174,14 +228,20 @@ pub async fn discover(http: &reqwest::Client, mcp_url: &str) -> Result<AuthServe
     if !methods.iter().any(|m| m == "S256") {
         bail!("the authorization server does not offer PKCE S256");
     }
+    let registration_endpoint = need("registration_endpoint").map_err(|_| {
+        anyhow!("the authorization server offers no client registration; sign in with a token: `carbon auth login --with-token`")
+    })?;
     Ok(AuthServer {
         resource,
-        authorization_endpoint: need("authorization_endpoint")?,
-        token_endpoint: need("token_endpoint")?,
-        registration_endpoint: need("registration_endpoint").map_err(|_| {
-            anyhow!("the authorization server offers no client registration; sign in with a token: `carbon auth login --with-token`")
-        })?,
-        revocation_endpoint: str_field(&meta, "revocation_endpoint"),
+        authorization_endpoint: checked_endpoint(
+            "authorization_endpoint",
+            &need("authorization_endpoint")?,
+        )?,
+        token_endpoint: checked_endpoint("token_endpoint", &need("token_endpoint")?)?,
+        registration_endpoint: checked_endpoint("registration_endpoint", &registration_endpoint)?,
+        revocation_endpoint: str_field(&meta, "revocation_endpoint")
+            .map(|url| checked_endpoint("revocation_endpoint", &url))
+            .transpose()?,
     })
 }
 
@@ -275,8 +335,10 @@ pub fn authorize_url(
     state: &str,
     note: &str,
 ) -> Result<String> {
-    let mut u = Url::parse(&a.authorization_endpoint)
-        .with_context(|| format!("{} is not a URL", a.authorization_endpoint))?;
+    let mut u = Url::parse(&checked_endpoint(
+        "authorization_endpoint",
+        &a.authorization_endpoint,
+    )?)?;
     u.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", client_id)
@@ -400,8 +462,13 @@ fn is_wsl() -> bool {
 }
 
 /// Open a URL in the default browser without waiting for it; false when no
-/// opener could be started. The URL is always printed as well.
+/// opener could be started, or when the URL is not one the sign-in opens
+/// (https, or http on loopback; zaru ITEM-1531). The URL is always printed
+/// as well.
 pub fn open_browser(url: &str) -> bool {
+    if !openable(url) {
+        return false;
+    }
     let tries: Vec<(&str, Vec<&str>)> = if cfg!(target_os = "macos") {
         vec![("open", vec![url])]
     } else if cfg!(windows) {
@@ -590,7 +657,7 @@ mod tests {
         assert!(Grant::from_json("plain-token").is_none());
         let d = format!("{g:?}");
         assert!(!d.contains("secret"), "{d}");
-        assert!(g.needs_refresh(950) && !g.needs_refresh(900));
+        assert!(g.ends_within(REFRESH_SKEW_SECS, 950) && !g.ends_within(REFRESH_SKEW_SECS, 900));
     }
 
     #[test]
@@ -623,6 +690,151 @@ mod tests {
         ] {
             assert!(u.contains(part), "{u} lacks {part}");
         }
+    }
+
+    /// zaru ITEM-1531: an endpoint the sign-in opens or sends to is https,
+    /// or http on this machine's loopback (RFC 8252's redirect); any other
+    /// scheme a server's metadata names is refused before anything is
+    /// opened, so a hostile server cannot make the OS opener launch a local
+    /// handler (file:, smb:, a custom app scheme).
+    #[test]
+    fn only_https_or_loopback_http_endpoints_are_used() {
+        for ok in [
+            "https://carbonforge.dev/api/oauth/authorize",
+            "http://127.0.0.1:8080/authorize",
+            "http://localhost:3000/authorize",
+            "http://[::1]:9/authorize",
+        ] {
+            assert!(
+                checked_endpoint("authorization_endpoint", ok).is_ok(),
+                "{ok}"
+            );
+            assert!(openable(ok), "{ok}");
+        }
+        for bad in [
+            "file:///nonexistent-carbon-test",
+            "javascript:alert(1)",
+            "smb://host/share",
+            "vscode://carbon/test",
+            "data:text/html,carbon",
+            "http://carbonforge.dev/api/oauth/authorize",
+            "http://127.0.0.1.example.test/authorize",
+            "not a url",
+        ] {
+            assert!(
+                checked_endpoint("authorization_endpoint", bad).is_err(),
+                "{bad}"
+            );
+            assert!(!openable(bad), "{bad}");
+        }
+        let a = AuthServer {
+            resource: "https://carbonforge.dev/api/mcp".into(),
+            authorization_endpoint: "file:///nonexistent-carbon-test".into(),
+            token_endpoint: String::new(),
+            registration_endpoint: String::new(),
+            revocation_endpoint: None,
+        };
+        assert!(authorize_url(&a, "cid", "http://127.0.0.1:5/callback", "ch", "st", "n").is_err());
+    }
+
+    async fn listen() -> (tokio::net::TcpListener, String) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        (l, origin)
+    }
+
+    /// zaru ITEM-1531: a redirect stays with the server here too, so a token
+    /// request is sent to the endpoint the grant names and to no other.
+    #[tokio::test]
+    async fn a_token_request_stays_with_its_endpoint() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        let elsewhere = axum::Router::new().route(
+            "/token",
+            axum::routing::post(move || async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                r#"{"access_token": "a", "expires_in": 3600}"#
+            }),
+        );
+        let (other, other_origin) = listen().await;
+        tokio::spawn(async move { axum::serve(other, elsewhere).await.unwrap() });
+
+        let target = format!("{other_origin}/token");
+        let named = axum::Router::new().route(
+            "/token",
+            axum::routing::post(move || async move {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, target)],
+                )
+            }),
+        );
+        let (l, origin) = listen().await;
+        tokio::spawn(async move { axum::serve(l, named).await.unwrap() });
+
+        let grant: Grant = serde_json::from_value(json!({
+            "kind": "oauth",
+            "client_id": "cid",
+            "token_endpoint": format!("{origin}/token"),
+            "resource": format!("{origin}/api/mcp"),
+            "access_token": "held",
+            "expires_at": 0,
+            "refresh_token": "renews",
+        }))
+        .unwrap();
+        assert!(refresh(&http().unwrap(), &grant).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// A server whose metadata names `resource` and `issuer`, its own when
+    /// `None`; answers its MCP URL.
+    async fn publishing(resource: Option<&str>, issuer: Option<&str>) -> String {
+        let (l, origin) = listen().await;
+        let mcp = format!("{origin}/api/mcp");
+        let of_resource = json!({
+            "resource": resource.unwrap_or(&mcp),
+            "authorization_servers": [issuer.unwrap_or(&origin)],
+        })
+        .to_string();
+        let of_server = json!({
+            "authorization_endpoint": format!("{origin}/authorize"),
+            "token_endpoint": format!("{origin}/token"),
+            "registration_endpoint": format!("{origin}/register"),
+            "code_challenge_methods_supported": ["S256"],
+        })
+        .to_string();
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/oauth-protected-resource/api/mcp",
+                axum::routing::get(move || async move { of_resource }),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                axum::routing::get(move || async move { of_server }),
+            );
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        mcp
+    }
+
+    /// zaru ITEM-1531: the resource a server's metadata names is that
+    /// server's own (RFC 9728, section 3.3), and its authorization server's
+    /// address is held to the same rule as the endpoints.
+    #[tokio::test]
+    async fn the_metadata_speaks_for_the_server_named() {
+        let http = http().unwrap();
+        let own = publishing(None, None).await;
+        assert_eq!(discover(&http, &own).await.unwrap().resource, own);
+
+        let other = publishing(Some("https://carbonforge.dev/api/mcp"), None).await;
+        let e = discover(&http, &other).await.unwrap_err().to_string();
+        assert!(e.contains("another server"), "{e}");
+
+        let plain = publishing(None, Some("http://auth.example.test")).await;
+        let e = discover(&http, &plain).await.unwrap_err().to_string();
+        assert!(e.contains("is not https"), "{e}");
     }
 
     #[test]

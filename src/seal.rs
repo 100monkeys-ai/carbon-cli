@@ -304,6 +304,7 @@ const CHANGESET: &[&str] = &[
     "at",
     "members",
 ];
+const CHANGESET_V2_EXTRA: &[&str] = &["lane"];
 const SNAPSHOT: &[&str] = &[
     "v",
     "kind",
@@ -315,7 +316,7 @@ const SNAPSHOT: &[&str] = &[
     "at",
 ];
 
-/// R2.11, R2.21, R2.23: the seal bytes of a revision, changeset or snapshot
+/// R2.11, R2.21, R2.22b, R2.23: the seal bytes of a revision, changeset or snapshot
 /// seal, from exactly its fields. A row naming no version is `nn-seal/1`.
 /// A changeset's members are ordered per R2.20.
 pub fn seal_bytes(fields: &Value) -> Result<String, SealError> {
@@ -341,6 +342,12 @@ pub fn seal_bytes(fields: &Value) -> Result<String, SealError> {
             .copied()
             .collect(),
         ("nn-seal/1", "changeset") => CHANGESET.to_vec(),
+        // R2.22b: a changeset a lane landed binds the lane's landing event.
+        ("nn-seal/2", "changeset") => CHANGESET
+            .iter()
+            .chain(CHANGESET_V2_EXTRA)
+            .copied()
+            .collect(),
         ("nn-seal/1", "snapshot") => SNAPSHOT.to_vec(),
         ("nn-seal/1" | "nn-seal/2", _) => return Err(SealError::UnknownKind { kind, v }),
         _ => return Err(SealError::UnknownVersion(v)),
@@ -658,6 +665,35 @@ mod tests {
             seal_hash(&f).unwrap(),
             "6f15127ecb0e93310111728408acb3045e52cea35113ae07498464573b527b8d"
         );
+    }
+
+    #[test]
+    fn a_changeset_a_lane_landed_binds_its_landing_event() {
+        // R2.22b. The vector is the server's own (seal.test.ts).
+        let mut f = json!({
+            "v": "nn-seal/2", "kind": "changeset", "workspace_id": WS,
+            "changeset_id": "44444444-4444-4444-8444-444444444444",
+            "actor": USER, "intent_hash": rep("cc", 32), "entity_count": 2,
+            "at": "1760652000123456",
+            "members": [
+                {"kind": "page", "entity_id": PAGE, "revision_id": "42", "seal_hash": rep("aa", 32)},
+                {"kind": "atom", "entity_id": "55555555-5555-4555-8555-555555555555", "revision_id": "7", "seal_hash": rep("bb", 32)}
+            ],
+            "lane": {
+                "lane_id": "77777777-7777-4777-8777-777777777777",
+                "event_seal_hash": rep("bb", 32)
+            }
+        });
+        assert_eq!(
+            seal_hash(&f).unwrap(),
+            "e96c4cec392108ffb56204fa76a620ce7ab4682aededd6115a6aaba3442b82e5"
+        );
+        // The version and the landing go together: neither passes without the other.
+        f["v"] = json!("nn-seal/1");
+        assert!(matches!(seal_bytes(&f), Err(SealError::Extra { .. })));
+        f["v"] = json!("nn-seal/2");
+        f.as_object_mut().unwrap().remove("lane");
+        assert_eq!(seal_bytes(&f), Err(SealError::Missing("lane".into())));
     }
 
     #[test]

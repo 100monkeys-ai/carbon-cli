@@ -78,6 +78,54 @@ pub fn find(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     None
 }
 
+/// The file name of `carbon-<name>` as a release packages it.
+fn program(name: &str) -> String {
+    format!("{PREFIX}{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// The extensions this carbon's release carries that are neither beside
+/// `carbon`, the file at that path, nor on `PATH`: a carbon installed without
+/// them, by cargo or by a `carbon upgrade` that replaced `carbon` alone.
+pub fn missing(carbon: &Path) -> Vec<String> {
+    let path = path_var();
+    crate::release::carried()
+        .into_iter()
+        .filter(|name| {
+            !carbon.with_file_name(program(name)).is_file() && find(name, path.as_deref()).is_none()
+        })
+        .collect()
+}
+
+/// Whether `carbon <name>` runs the program at `file`: the first on `PATH`.
+pub fn runs(name: &str, file: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    find(name, path_var().as_deref())
+        .is_some_and(|found| real(&found).is_some() && real(&found) == real(file))
+}
+
+/// What to do when nothing on `PATH` answers `carbon <name>` and this
+/// carbon's release carries `carbon-<name>`; none for any other name.
+pub fn hint(name: &str) -> Option<String> {
+    if !crate::release::carried().iter().any(|n| n == name) {
+        return None;
+    }
+    let beside = std::env::current_exe()
+        .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe))
+        .map(|exe| exe.with_file_name(program(name)))
+        .ok()
+        .filter(|p| p.is_file());
+    Some(match beside {
+        Some(p) => format!(
+            "hint: {} is installed, but its folder is not on PATH: add it to PATH",
+            p.display()
+        ),
+        None => format!(
+            "hint: `carbon {name}` runs the program carbon-{name}, which carbon {}'s release carries: `carbon upgrade` installs it beside carbon",
+            env!("CARGO_PKG_VERSION")
+        ),
+    })
+}
+
 /// Every built-in command's name and alias.
 pub fn builtins() -> Vec<String> {
     let mut out = vec!["help".to_string()];

@@ -25,6 +25,7 @@ pub mod config;
 pub mod deploy;
 pub mod extension;
 pub mod git;
+pub mod kept;
 pub mod marker;
 pub mod materialize;
 pub mod mcp;

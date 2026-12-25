@@ -17,6 +17,7 @@ use crate::auth::{self, TokenSource};
 use crate::catalog;
 use crate::config::{self, Config, Settings};
 use crate::deploy::{self, Phase};
+use crate::kept;
 use crate::marker;
 use crate::materialize::{self, MaterializeError, Selector};
 use crate::mcp::{self, ClientOptions, McpClient, McpError};
@@ -39,6 +40,10 @@ pub const EXIT_ERROR: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 /// A verification failed: a digest, a manifest, a seal or a signature.
 pub const EXIT_VERIFY: u8 = 3;
+/// The server held the call: it answered a notice in place of the result and
+/// carried nothing out, so the same call may be sent again. sysexits'
+/// `EX_TEMPFAIL`.
+pub const EXIT_HELD: u8 = 75;
 
 const ABOUT: &str = "The Carbon SCM command-line client. The commit is a call; the record is the store; Git is a phenotype.";
 const LONG_ABOUT: &str = "The Carbon SCM command-line client.\n\nEvery command is one call, or a short fixed sequence of calls, against a Carbon SCM server (Carbon Forge, or any server that implements the specification). There is no clone, checkout, status, commit, pull or push of a local tree: reads go to the record, writes are explicit operations with an intent on a lane, and `materialize` writes a verified, disposable build input that no command ever reads back.";
@@ -116,7 +121,8 @@ pub enum Command {
     /// in place of this one: with no --to, the newest release whose Carbon MCP
     /// API has the server's MAJOR (from carbon-scm.com/cli/releases.json). The
     /// asset must match the release's SHA256SUMS; releases are checksummed,
-    /// not signed. The binary is replaced atomically.
+    /// not signed. Each binary is replaced atomically: carbon, and the
+    /// extensions the release carries, which are installed beside it.
     Upgrade(UpgradeArgs),
     /// List the tools the server offers (tools/list).
     Tools,
@@ -491,6 +497,10 @@ pub enum ProfilesCmd {
         /// when not given.
         #[arg(long, value_name = "NAME", requires = "grant", value_parser = parse_profile)]
         via: Option<String>,
+        /// Where the profile keeps its tokens; a grant-backed profile takes its
+        /// via profile's setting when not given.
+        #[arg(long, value_name = "STORE", value_parser = ["keychain", "file"])]
+        token_store: Option<String>,
     },
     /// Make a profile the one used without --profile or CARBON_PROFILE.
     Activate {
@@ -1256,6 +1266,7 @@ fn parse_session(raw: &str) -> std::result::Result<String, String> {
 }
 
 /// The resolved flags and config for one invocation.
+#[derive(Clone)]
 pub struct Ctx {
     /// The chosen profile (ADR-0011 D3) and its own settings.
     profile: String,
@@ -1338,7 +1349,7 @@ impl Ctx {
     async fn client(&self) -> Result<McpClient> {
         let server = self.server();
         if let Some(grant) = self.settings.grant.as_deref() {
-            return Ok(self.grant_client(&server, grant).await?.0);
+            return self.grant_caller(&server, grant).await;
         }
         // A spawned child's profile: the token its broker holds now, and
         // never any other credential (Carbon Forge ADR-0234 D4.1).
@@ -1347,12 +1358,12 @@ impl Ctx {
             if self.debug {
                 eprintln!("# server {server}; token from the child's broker at {socket}");
             }
-            return Ok(McpClient::new(ClientOptions {
+            return Ok(self.keeping(McpClient::new(ClientOptions {
                 endpoint: server,
                 token: Some(token),
                 debug: self.debug,
                 ignore_version: self.ignore_version,
-            })?);
+            })?));
         }
         let resolved = auth::resolve(&server, self.profile(), self.token_stdin).await?;
         if self.debug {
@@ -1362,27 +1373,78 @@ impl Ctx {
             }
         }
         let token = resolved.for_request(&server)?;
-        Ok(McpClient::new(ClientOptions {
+        Ok(self.keeping(McpClient::new(ClientOptions {
             endpoint: server,
             token,
             debug: self.debug,
             ignore_version: self.ignore_version,
-        })?)
+        })?))
+    }
+
+    /// `client`, keeping its MCP session for this profile and session's next
+    /// run (zaru ITEM-1787), so that a call is one request.
+    fn keeping(&self, client: McpClient) -> McpClient {
+        let Some(dir) = kept::cache_dir() else {
+            return client;
+        };
+        let caller = [
+            Some(self.profile.as_str()),
+            self.session.as_deref(),
+            self.settings.broker.as_deref(),
+        ]
+        .map(Option::unwrap_or_default)
+        .join("\n");
+        client.keeping(dir, caller)
+    }
+
+    /// The client a grant-backed profile calls with. While the token it holds
+    /// has an MCP session kept, that session is resumed without asking the
+    /// server first whether it still takes the token; a call it then refuses
+    /// is sent again with a token exchanged for once (R13.17).
+    async fn grant_caller(&self, server: &str, grant: &str) -> Result<McpClient> {
+        let held = auth::held_get(server, &self.profile, self.session.as_deref(), grant)
+            .await
+            .filter(|h| h.fresh(crate::oauth::now()));
+        if let Some(held) = held {
+            let client = self.keeping(McpClient::new(ClientOptions {
+                endpoint: server.to_string(),
+                token: Some(held.token),
+                debug: self.debug,
+                ignore_version: self.ignore_version,
+            })?);
+            if client.has_kept_session() {
+                if self.debug {
+                    eprintln!("# server {server}; the token held under seat grant {grant}");
+                }
+                let (ctx, server, grant) = (self.clone(), server.to_string(), grant.to_string());
+                return Ok(client.renewing(Box::new(move |refused| {
+                    let (ctx, server, grant) = (ctx.clone(), server.clone(), grant.clone());
+                    Box::pin(async move {
+                        ctx.exchanged(&server, &grant, Some(refused))
+                            .await
+                            .map(|held| held.token)
+                            .map_err(|e| McpError::NotRenewed(format!("{e:#}")))
+                    })
+                })));
+            }
+        }
+        Ok(self.grant_client(server, grant).await?.0)
     }
 
     /// A grant-backed profile's client and the token it acts with (carbon-scm
-    /// spec R13.16, R13.17): the token it holds under this grant while more
+    /// spec R13.16, R13.17): the token it holds under this grant until its
+    /// renewal time ([`auth::held_renew_at`]), as a rule while more
     /// than a minute is left, else one exchanged now. A held token the server
-    /// refuses is dropped and exchanged for once, by one of the processes
-    /// sharing the session; the others take the token it got.
+    /// refuses is dropped and exchanged for once. The server is always asked
+    /// whether it takes a held token.
     async fn grant_client(&self, server: &str, grant: &str) -> Result<(McpClient, auth::Held)> {
         let make = |held: auth::Held| -> Result<(McpClient, auth::Held)> {
-            let client = McpClient::new(ClientOptions {
+            let client = self.keeping(McpClient::new(ClientOptions {
                 endpoint: server.to_string(),
                 token: Some(held.token.clone()),
                 debug: self.debug,
                 ignore_version: self.ignore_version,
-            })?;
+            })?);
             Ok((client, held))
         };
         let mut refused = None;
@@ -1401,20 +1463,31 @@ impl Ctx {
                 Err(e) => return Err(e.into()),
             }
         }
+        make(self.exchanged(server, grant, refused).await?)
+    }
+
+    /// A token exchanged under the profile's seat grant in place of the one
+    /// the server `refused`, by one of the processes sharing the session; the
+    /// others take the token it got.
+    async fn exchanged(
+        &self,
+        server: &str,
+        grant: &str,
+        refused: Option<auth::Token>,
+    ) -> Result<auth::Held> {
         let session = self.session.as_deref();
         let account = auth::held_account(server, &self.profile, session);
-        let _one = auth::renew_lock(Some(&self.profile), &account).await;
+        let _one = auth::renew_lock(Some(&self.profile), &account).await?;
         if let Some(held) = auth::held_get(server, &self.profile, session, grant)
             .await
             .filter(|h| h.fresh(crate::oauth::now()) && refused.as_ref() != Some(&h.token))
         {
-            return make(held);
+            return Ok(held);
         }
         if refused.is_some() {
             auth::held_delete(server, &self.profile, session).await;
         }
-        let held = exchange(self, server, grant).await?;
-        make(held)
+        exchange(self, server, grant).await
     }
 
     async fn session_in(&self, workspace: String) -> Result<Session> {
@@ -1489,6 +1562,9 @@ fn run_main() -> ExitCode {
         if crate::extension::find(name, crate::extension::path_var().as_deref()).is_none() {
             let e = crate::extension::unknown_command_error(name);
             let _ = e.print();
+            if let Some(hint) = crate::extension::hint(name) {
+                eprintln!("\n{hint}");
+            }
             return ExitCode::from(EXIT_USAGE);
         }
     }
@@ -1515,6 +1591,15 @@ fn run_main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(e) => {
+            // The notice goes where the result would have, so whoever reads
+            // the result reads it. carbon never sends the call again and
+            // never closes the notice: that is the caller's, once it has
+            // read it (zaru ITEM-1814).
+            if let Some(notice) = held_notice(&e) {
+                println!("{}", output::json(notice));
+                eprintln!("error: {e:#}");
+                return ExitCode::from(EXIT_HELD);
+            }
             report_error(&e, json_errors);
             if is_verification_failure(&e) {
                 ExitCode::from(EXIT_VERIFY)
@@ -1523,6 +1608,14 @@ fn run_main() -> ExitCode {
             }
         }
     }
+}
+
+/// The notice a held call was answered with, when that is why the run ended.
+fn held_notice(e: &anyhow::Error) -> Option<&Value> {
+    e.chain().find_map(|c| match c.downcast_ref::<McpError>() {
+        Some(McpError::Held { notice, .. }) => Some(notice),
+        _ => None,
+    })
 }
 
 fn is_verification_failure(e: &anyhow::Error) -> bool {
@@ -1547,7 +1640,7 @@ fn report_error(e: &anyhow::Error, as_json: bool) {
         }
         println!("{}", output::json(&v));
     }
-    eprintln!("error: {message}");
+    eprintln!("error: {}", output::printable(&message));
     if e.chain()
         .any(|c| c.downcast_ref::<McpError>().is_some_and(McpError::is_auth))
     {
@@ -2302,9 +2395,15 @@ async fn profiles_cmd(ctx: &Ctx, cmd: ProfilesCmd, path: &std::path::Path) -> Re
             activate,
             grant,
             via,
+            token_store,
         } => {
             let given =
                 |on: bool, v: &Option<String>| v.clone().filter(|v| on && !v.trim().is_empty());
+            let token_store = token_store.or_else(|| {
+                grant.as_ref()?;
+                c.settings(via.as_deref().unwrap_or(auth::DEFAULT_PROFILE))?
+                    .token_store
+            });
             let s = Settings {
                 server: given(ctx.server_from_cli, &ctx.server_flag)
                     .map(|v| mcp::normalize_server(&v)),
@@ -2313,7 +2412,7 @@ async fn profiles_cmd(ctx: &Ctx, cmd: ProfilesCmd, path: &std::path::Path) -> Re
                 via: via.filter(|v| v != auth::DEFAULT_PROFILE),
                 grant,
                 broker: None,
-                token_store: None,
+                token_store,
             };
             let backed = s.grant.clone();
             c.create(&name, s)?;
@@ -2422,7 +2521,9 @@ async fn version_cmd(ctx: &Ctx) -> Result<ExitCode> {
 }
 
 /// `carbon upgrade`: choose the release, download this platform's asset and
-/// `SHA256SUMS`, check the one against the other, and replace the binary.
+/// `SHA256SUMS`, check the one against the other, and replace the binary,
+/// with the extensions the release carries beside it (ADR-0009, Update of
+/// 2026-12-22, U6).
 async fn upgrade_cmd(ctx: &Ctx, a: UpgradeArgs) -> Result<ExitCode> {
     use crate::release;
     let site = release::site();
@@ -2484,7 +2585,27 @@ async fn upgrade_cmd(ctx: &Ctx, a: UpgradeArgs) -> Result<ExitCode> {
         "path": target.display().to_string(),
         "signed": false,
     });
-    if a.path.is_none() && mcp::parse_semver(&chosen.version) == mcp::parse_semver(current) {
+    // The index lists a release only once the site is deployed after its cut,
+    // so its newest may be older than this carbon. While this carbon speaks
+    // the server's MAJOR, only --to goes back to an older one.
+    let api_major = |v: &str| mcp::parse_semver(v).map(|v| v.0);
+    if a.path.is_none()
+        && a.to.is_none()
+        && mcp::parse_semver(&chosen.version) < mcp::parse_semver(current)
+        && server_api.as_deref().and_then(api_major) == api_major(mcp::MCP_API_VERSION)
+    {
+        v["installed"] = json!(false);
+        emit(ctx.json, &v, |v| {
+            let to = field(v, "to");
+            format!(
+                "carbon {current} is newer than {to}, the newest release {} lists for this server; nothing to do (`carbon upgrade --to {to}` installs it)",
+                release::index_url(&site)
+            )
+        });
+        return ok();
+    }
+    let same = a.path.is_none() && mcp::parse_semver(&chosen.version) == mcp::parse_semver(current);
+    if same && crate::extension::missing(&target).is_empty() {
         v["installed"] = json!(false);
         emit(ctx.json, &v, |_| {
             format!("carbon {current} is already this release; nothing to do")
@@ -2513,18 +2634,56 @@ async fn upgrade_cmd(ctx: &Ctx, a: UpgradeArgs) -> Result<ExitCode> {
         &bytes,
         &release::binary_in_asset(&chosen.version, platform),
     )?;
-    release::replace(&target, &binary)?;
-    v["installed"] = json!(true);
+    // The extensions first: if one cannot be written, carbon is still the old
+    // one, and the same command tries again.
+    let mut extensions = Vec::new();
+    for (file, program) in release::extensions_in_asset(&asset, &bytes, &chosen.version, platform)?
+    {
+        let to = target.with_file_name(&file);
+        release::replace(&to, &program)?;
+        let name = file.strip_suffix(".exe").unwrap_or(&file);
+        let name = name.strip_prefix(crate::extension::PREFIX).unwrap_or(name);
+        extensions.push(json!({
+            "name": name,
+            "path": to.display().to_string(),
+            "on_path": crate::extension::runs(name, &to),
+        }));
+    }
+    if !same {
+        release::replace(&target, &binary)?;
+    }
+    v["installed"] = json!(!same || !extensions.is_empty());
+    v["extensions"] = json!(extensions);
     v["asset"] = json!(asset);
     v["sha256"] = json!(digest);
     emit(ctx.json, &v, |v| {
+        let mut done = if same {
+            format!("carbon {current} is already this release")
+        } else {
+            format!(
+                "carbon {current} -> {} (Carbon MCP API {}) installed at {}",
+                field(v, "to"),
+                v["api_version"].as_str().unwrap_or("not recorded"),
+                field(v, "path"),
+            )
+        };
+        for e in &extensions {
+            done.push_str(&format!(
+                "\ncarbon-{} installed at {}",
+                field(e, "name"),
+                field(e, "path")
+            ));
+            if e["on_path"] != json!(true) {
+                done.push_str(", which is not the one PATH finds: put its folder first on PATH");
+            }
+        }
+        if same && extensions.is_empty() {
+            done.push_str(", and it carries no extension");
+        }
         format!(
-            "carbon {current} -> {} (Carbon MCP API {}) installed at {}
+            "{done}
 {} matches SHA256SUMS ({})
 note: {}",
-            field(v, "to"),
-            v["api_version"].as_str().unwrap_or("not recorded"),
-            field(v, "path"),
             field(v, "asset"),
             field(v, "sha256"),
             release::NOT_SIGNED
@@ -2536,7 +2695,7 @@ note: {}",
 async fn tools_cmd(ctx: &Ctx) -> Result<ExitCode> {
     let client = ctx.client().await?;
     let tools = client.list_tools().await?;
-    let v = serde_json::to_value(tools)?;
+    let v = serde_json::to_value(tools.as_slice())?;
     emit(ctx.json, &v, |_| {
         tools
             .iter()
@@ -3502,29 +3661,31 @@ async fn say_why_replaced(
 /// Whether the server's `tool` declares `field` on the items of its
 /// `operations`.
 async fn server_declares_op_field(s: &Session, tool: &str, field: &str) -> bool {
-    let Ok(tools) = s.client.list_tools().await else {
-        return false;
-    };
-    let alt = tool.replace('.', "_");
-    tools
-        .iter()
-        .find(|t| t.name == tool || t.name == alt)
-        .and_then(|t| t.input_schema.as_ref())
-        .and_then(|sch| sch.pointer("/properties/operations/items/properties"))
-        .is_some_and(|props| props.get(field).is_some())
+    server_declares(s, tool, "/properties/operations/items/properties", field).await
 }
 
 async fn server_takes(s: &Session, tool: &str, arg: &str) -> bool {
-    let Ok(tools) = s.client.list_tools().await else {
-        return false;
-    };
-    let alt = tool.replace('.', "_");
-    tools
-        .iter()
-        .find(|t| t.name == tool || t.name == alt)
-        .and_then(|t| t.input_schema.as_ref())
-        .and_then(|sch| sch.get("properties"))
-        .is_some_and(|props| props.get(arg).is_some())
+    server_declares(s, tool, "/properties", arg).await
+}
+
+/// Whether the schema of the server's `tool` declares `name` in the
+/// properties at `pointer`.
+async fn server_declares(s: &Session, tool: &str, pointer: &str, name: &str) -> bool {
+    let declared = s.client.find_in_tools(|tools| {
+        listed_tool(tools, tool)?
+            .input_schema
+            .as_ref()?
+            .pointer(pointer)?
+            .get(name)
+            .map(|_| ())
+    });
+    declared.await.is_ok_and(|found| found.is_some())
+}
+
+/// The listed tool of this name, dotted or underscored.
+fn listed_tool<'a>(tools: &'a [mcp::ToolInfo], name: &str) -> Option<&'a mcp::ToolInfo> {
+    let alt = name.replace('.', "_");
+    tools.iter().find(|t| t.name == name || t.name == alt)
 }
 
 /// What the trunk held at `revision` for each of `paths`: its SHA-256, or
@@ -4094,7 +4255,10 @@ fn carbon_scope_env(ctx: &Ctx, cmd: &mut std::process::Command) {
 /// never answered by acting with the person's credential.
 async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
     let via = ctx.settings.via();
-    let person = auth::resolve(server, Some(via), ctx.token_stdin).await?;
+    // The token never outlives the credential, so one near its end is
+    // renewed before it is exchanged (zaru ITEM-2079).
+    let person =
+        auth::resolve_lasting(server, Some(via), ctx.token_stdin, auth::EXCHANGE_SKEW_SECS).await?;
     let source = person.source;
     let Some(token) = person.for_request(server)? else {
         bail!(
@@ -4115,15 +4279,31 @@ async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
         ignore_version: ctx.ignore_version,
     })?;
     let label = auth::session_label(&ctx.profile, ctx.session.as_deref());
-    let v = client
-        .call_tool(
-            "tokens.exchange",
-            Value::Object(exchange_arguments(grant, &label, |name| {
-                std::env::var(name).ok()
-            })),
-        )
-        .await
-        .map_err(|e| exchange_refusal(&ctx.profile, grant, &label, server, e))?;
+    let before = auth::held_get(server, &ctx.profile, ctx.session.as_deref(), grant).await;
+    let arguments = Value::Object(exchange_arguments(grant, &label, |name| {
+        std::env::var(name).ok()
+    }));
+    let v = match exchanged_by(&client, arguments).await {
+        Ok(v) => v,
+        Err(e) => {
+            // The renewal comes before the held token's end, so a server too
+            // busy to exchange now is asked again in a while.
+            let now = crate::oauth::now();
+            if let Some(h) = before.filter(|h| is_busy(&e) && h.expires_at - now > 30) {
+                if ctx.debug {
+                    eprintln!("# the exchange got no answer ({e}); the held token is still good");
+                }
+                let held = auth::Held {
+                    renew_at: (now + 30).min(h.expires_at - 5),
+                    ..h
+                };
+                let session = ctx.session.as_deref();
+                let _ = auth::held_set(server, &ctx.profile, session, &held).await;
+                return Ok(held);
+            }
+            return Err(exchange_refusal(&ctx.profile, grant, &label, server, e));
+        }
+    };
     let access = v
         .get("access_token")
         .and_then(Value::as_str)
@@ -4151,15 +4331,61 @@ async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
         .and_then(|g| g.get("seat"))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let token = auth::Token::new(access)?;
+    let now = crate::oauth::now();
+    let expires_at = now + expires_in;
     let held = auth::Held {
-        token: auth::Token::new(access)?,
-        expires_at: crate::oauth::now() + expires_in,
+        renew_at: auth::held_renew_at(&token, expires_at, now, before.map(|h| h.expires_at)),
+        token,
+        expires_at,
         grant: grant.to_string(),
         seat,
         session: Some(session.to_string()),
     };
-    auth::held_set(server, &ctx.profile, ctx.session.as_deref(), &held).await;
+    if let Err(e) = auth::held_set(server, &ctx.profile, ctx.session.as_deref(), &held).await {
+        let mend = match auth::store_of(Some(&ctx.profile)) {
+            auth::StoreKind::File => String::new(),
+            _ => format!(
+                " `carbon --profile {} config set token_store file` keeps it in a file instead.",
+                ctx.profile
+            ),
+        };
+        eprintln!(
+            "carbon: The token of the profile `{}` was not kept: {e:#}. This call goes on; until a token can be kept, each call exchanges again and replaces its own session.{mend}",
+            ctx.profile
+        );
+    }
     Ok(held)
+}
+
+/// Call `tokens.exchange` without asking for the tool list first: that is
+/// most of what a server sends for an exchange (zaru ITEM-1787). A server that
+/// does not know the tool by this name is asked for its list then.
+async fn exchanged_by(client: &McpClient, arguments: Value) -> Result<Value, McpError> {
+    const TOOL: &str = "tokens.exchange";
+    client.initialize().await?;
+    let params = json!({"name": TOOL, "arguments": arguments.clone()});
+    match client.request("tools/call", params).await {
+        Ok(result) => mcp::parse_tool_result(TOOL, result),
+        Err(McpError::Rpc {
+            code: -32601 | -32602,
+            ..
+        }) => client.call_tool(TOOL, arguments).await,
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the server was too busy, or not there, to answer.
+fn is_busy(e: &McpError) -> bool {
+    matches!(
+        e,
+        McpError::Transport(_)
+            | McpError::Http {
+                status: 429 | 500..=599,
+                ..
+            }
+            | McpError::Rpc { code: -32005, .. }
+    )
 }
 
 /// The client a session this carbon opens records: `carbon <version>`.
@@ -4290,6 +4516,13 @@ const SPAWN_HEARTBEAT: u64 = 300;
 
 /// The environment variable naming the child's MCP client config.
 pub const MCP_CONFIG_ENV: &str = "CARBON_MCP_CONFIG";
+
+/// The environment variable naming the file a spawned child's harness, or a
+/// hook of it, appends its usage to (Carbon Forge ADR-0234 D7): one JSON
+/// object a line, as `sessions.report_usage` takes it.
+pub const USAGE_FILE_ENV: &str = "CARBON_USAGE_FILE";
+#[cfg(unix)]
+const USAGE_FILE: &str = "usage.jsonl";
 
 /// `<uuid>` or `<uuid>:<tree_path>:<lane>`, as `tokens.spawn` takes a workspace.
 #[cfg(unix)]
@@ -4454,6 +4687,21 @@ async fn parent_token(ctx: &Ctx, server: &str, grant: &str, force: bool) -> Resu
             return Ok(h);
         }
     }
+    let session = ctx.session.as_deref();
+    let account = auth::held_account(server, &ctx.profile, session);
+    let _one = auth::renew_lock(Some(&ctx.profile), &account).await?;
+    if !force {
+        // Another process may have exchanged while this one waited.
+        if let Some(h) = auth::held_get(server, &ctx.profile, session, grant)
+            .await
+            .filter(|h| h.fresh(crate::oauth::now()))
+        {
+            return Ok(h);
+        }
+    } else {
+        // The server refused the held token: it is no longer one to go on with.
+        auth::held_delete(server, &ctx.profile, session).await;
+    }
     exchange(ctx, server, grant).await
 }
 
@@ -4587,9 +4835,11 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
             .to_string();
         eprintln!(
             "carbon spawn: {}",
-            v["message"]
-                .as_str()
-                .unwrap_or("the child seat waits on a person's acceptance")
+            output::printable(
+                v["message"]
+                    .as_str()
+                    .unwrap_or("the child seat waits on a person's acceptance")
+            )
         );
         let resume = format!(
             "carbon spawn --seat {} --proposal {key} -- <command>",
@@ -4657,6 +4907,7 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
                 .env(config::CONFIG_ENV, &config_path)
                 .env(MCP_CONFIG_ENV, &mcp_path)
                 .env("CARBON_SPAWN_DIR", &dir)
+                .env(USAGE_FILE_ENV, dir.join(USAGE_FILE))
                 .env("CARBON_SEAT", &a.seat)
                 .env_remove("CARBON_TREE");
             match &workspace {
@@ -4679,6 +4930,12 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
             let now = crate::oauth::now();
             let mut renew = renew_at(now, expires_in);
             let mut beat = now + SPAWN_HEARTBEAT as i64;
+            let mut usage = UsageFile {
+                path: dir.join(USAGE_FILE),
+                offset: 0,
+                child: token_id.clone(),
+                seat: a.seat.clone(),
+            };
             let status = loop {
                 let next = std::cmp::max(std::cmp::min(renew, beat) - crate::oauth::now(), 0);
                 tokio::select! {
@@ -4696,11 +4953,11 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
                             // R13.21: a refused renewal stops the broker, so
                             // the child fails closed; it is not tried again.
                             broker.stop();
-                            eprintln!("carbon spawn: the server refused to renew the token of child seat {}, so its broker stopped: {}", a.seat, reason(&e));
+                            eprintln!("carbon spawn: the server refused to renew the token of child seat {}, so its broker stopped: {}", a.seat, output::printable(&reason(&e)));
                             i64::MAX
                         }
                         Err(e) => {
-                            eprintln!("carbon spawn: could not renew the token of child seat {}: {e:#}; retrying in a minute", a.seat);
+                            eprintln!("carbon spawn: could not renew the token of child seat {}: {}; retrying in a minute", a.seat, output::printable(&format!("{e:#}")));
                             now + 60
                         }
                     };
@@ -4716,9 +4973,12 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
                     if renew != i64::MAX {
                         child_beat(ctx, &server, &held, &beat_args).await;
                     }
+                    usage.drain(ctx, &server, &held, ws, false).await;
                     beat = now + SPAWN_HEARTBEAT as i64;
                 }
             };
+            // What the child used last, before its token goes.
+            usage.drain(ctx, &server, &held, ws, true).await;
             broker.stop();
             Ok::<_, anyhow::Error>(status)
         }
@@ -4745,7 +5005,7 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
         // R8.17a, R13.20a: its retirement waits on a person.
         Ok(e) if e["proposal"]["key"].is_string() && e["ended"].as_bool() != Some(true) => {
             match e["message"].as_str() {
-                Some(m) => eprintln!("carbon spawn: {m}"),
+                Some(m) => eprintln!("carbon spawn: {}", output::printable(m)),
                 None => eprintln!(
                     "carbon spawn: retiring child seat {} is proposed as {} and waits on a person's acceptance",
                     a.seat,
@@ -4758,8 +5018,9 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
             a.seat
         ),
         Err(e) => eprintln!(
-            "carbon spawn: could not end child seat {} ({seat_key}): {e:#}. Its token is no longer served; end it with `carbon call tokens.end_spawn '{{\"token_id\":\"{token_id}\"}}'`.",
-            a.seat
+            "carbon spawn: could not end child seat {} ({seat_key}): {}. Its token is no longer served; end it with `carbon call tokens.end_spawn '{{\"token_id\":\"{token_id}\"}}'`.",
+            a.seat,
+            output::printable(&format!("{e:#}"))
         ),
     }
     let status = run?;
@@ -4776,6 +5037,138 @@ async fn spawn_cmd(_ctx: &Ctx, _a: SpawnArgs) -> Result<ExitCode> {
     bail!(
         "carbon spawn needs a Unix socket for the child's token broker, which this platform has not"
     )
+}
+
+/// One complete line of a child's usage file: where it starts, and the
+/// report it holds or why it holds none.
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+struct UsageLine {
+    at: u64,
+    report: std::result::Result<Map<String, Value>, String>,
+}
+
+/// The complete lines of `bytes` from `offset` on, and the offset after them.
+/// A line still being written waits for the next read.
+#[cfg(unix)]
+fn usage_lines(bytes: &[u8], offset: u64) -> (Vec<UsageLine>, u64) {
+    let start = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    let new = &bytes[start..];
+    let Some(end) = new.iter().rposition(|b| *b == b'\n') else {
+        return (Vec::new(), offset);
+    };
+    let mut at = offset;
+    let mut lines = Vec::new();
+    for line in new[..end].split(|b| *b == b'\n') {
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            let report = match serde_json::from_slice::<Value>(line) {
+                Ok(Value::Object(m)) => Ok(m),
+                Ok(_) => Err("is not a JSON object".to_string()),
+                Err(e) => Err(format!("is not JSON: {e}")),
+            };
+            lines.push(UsageLine { at, report });
+        }
+        at += line.len() as u64 + 1;
+    }
+    (lines, at)
+}
+
+/// A child's usage file, and how far it was reported.
+#[cfg(unix)]
+struct UsageFile {
+    path: PathBuf,
+    offset: u64,
+    /// The child's first token id, which names its reports' retry keys.
+    child: String,
+    seat: String,
+}
+
+#[cfg(unix)]
+impl UsageFile {
+    /// Report what the child appended since the last call, as the child's own
+    /// session (Carbon Forge ADR-0234 D7). Each report's idempotency key is
+    /// the line's place in the file, so a retry counts once. A line the
+    /// server refuses is skipped and said; one that got no answer waits for
+    /// the next heartbeat. `ended`: the command is over, so its last line
+    /// needs no newline, and there is no next time.
+    async fn drain(
+        &mut self,
+        ctx: &Ctx,
+        server: &str,
+        held: &tokio::sync::Mutex<(auth::Token, String)>,
+        workspace: Option<&str>,
+        ended: bool,
+    ) {
+        if !std::fs::metadata(&self.path).is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        let Ok(mut bytes) = std::fs::read(&self.path) else {
+            return;
+        };
+        if ended {
+            bytes.push(b'\n');
+        }
+        let (lines, end) = usage_lines(&bytes, self.offset);
+        let token = held.lock().await.0.clone();
+        let Ok(client) = quiet_client(ctx, server, token) else {
+            return;
+        };
+        for line in lines {
+            let mut report = match line.report {
+                Ok(m) => m,
+                Err(why) => {
+                    eprintln!(
+                        "carbon spawn: the usage line at byte {} of child seat {} {why}; skipped",
+                        line.at, self.seat
+                    );
+                    continue;
+                }
+            };
+            if let Some(w) = workspace {
+                report.entry("workspace").or_insert_with(|| Value::from(w));
+            }
+            report.insert(
+                "idempotency_key".into(),
+                json!(format!("spawn-{}-{}", self.child, line.at)),
+            );
+            match client
+                .call_tool("sessions.report_usage", Value::Object(report))
+                .await
+            {
+                Ok(_) => {}
+                // A write that got no answer arrives as `Unanswered`; its key makes
+                // sending it again safe.
+                Err(
+                    e @ (McpError::Transport(_)
+                    | McpError::Http { .. }
+                    | McpError::Unanswered { .. }),
+                ) => {
+                    let then = if ended {
+                        "it is not reported"
+                    } else {
+                        "retrying at the next heartbeat"
+                    };
+                    eprintln!(
+                        "carbon spawn: could not report the usage of child seat {} from byte {} on: {}; {then}",
+                        self.seat,
+                        line.at,
+                        output::printable(&e.to_string())
+                    );
+                    self.offset = line.at;
+                    return;
+                }
+                Err(e) => eprintln!(
+                    "carbon spawn: the usage line at byte {} of child seat {} was refused, and is skipped: {}",
+                    line.at,
+                    self.seat,
+                    output::printable(&e.to_string())
+                ),
+            }
+        }
+        self.offset = end;
+    }
 }
 
 /// Renew the child's token (`tokens.renew`, R8.18, R13.21) with the child's
@@ -4831,6 +5224,11 @@ async fn child_beat(
 fn refused(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<McpError>().is_some_and(|m| {
+            // A write's HTTP error arrives as `Unanswered`.
+            let m = match m {
+                McpError::Unanswered { cause, .. } => &**cause,
+                m => m,
+            };
             matches!(
                 m,
                 McpError::Rpc { .. } | McpError::Tool { .. } | McpError::Http { .. }
@@ -5043,7 +5441,7 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
                 emit(ctx.json, &v, output::summary);
                 return ok();
             }
-            eprintln!("{tree}: {}", queued_push(&v));
+            eprintln!("{tree}: {}", output::printable(&queued_push(&v)));
             let (cut, first) = resolve_cut(&s, &tree, cut).await?;
             return watch_deploys(ctx, &s, vec![Target::new(tree, cut, Some(first))], &wait).await;
         }
@@ -5180,7 +5578,7 @@ async fn watch_deploys(
     for t in &mut targets {
         if let Some(v) = t.last.clone() {
             for line in deploy::changes(&t.label(), None, &v) {
-                eprintln!("{line}");
+                eprintln!("{}", output::printable(&line));
             }
             if Phase::of(&v).finished() {
                 t.outcome = Some(outcome_of(&v));
@@ -5210,12 +5608,16 @@ async fn watch_deploys(
                     if t.errors >= 3 {
                         return Err(e.context(format!("reading the deploy of {}", t.label())));
                     }
-                    eprintln!("{}: could not read the deploy ({e:#}); retrying", t.label());
+                    eprintln!(
+                        "{}: could not read the deploy ({}); retrying",
+                        t.label(),
+                        output::printable(&format!("{e:#}"))
+                    );
                     continue;
                 }
             };
             for line in deploy::changes(&t.label(), t.last.as_ref(), &v) {
-                eprintln!("{line}");
+                eprintln!("{}", output::printable(&line));
             }
             let phase = Phase::of(&v);
             if phase.finished() {
@@ -5264,7 +5666,7 @@ async fn watch_deploys(
             let empty = json!({"cut": t.cut});
             println!(
                 "{}",
-                deploy::render(&t.tree, t.last.as_ref().unwrap_or(&empty))
+                output::printable(&deploy::render(&t.tree, t.last.as_ref().unwrap_or(&empty)))
             );
             match t.outcome {
                 Some(Outcome::NoRuns) => println!(
@@ -5507,7 +5909,10 @@ async fn publish_cmd(
     for t in &plan {
         let pins = pins_of(&read, t);
         if !pins.is_empty() {
-            eprintln!("{t} pins {}: published first", pins.join(", "));
+            eprintln!(
+                "{}",
+                output::printable(&format!("{t} pins {}: published first", pins.join(", ")))
+            );
         }
     }
     let mut published = Vec::new();
@@ -5573,7 +5978,7 @@ async fn publish_cmd(
             .await
             .map_err(|e| anyhow!(e).context(format!("pushing {tree}")))?;
         let words = queued_push(&p);
-        eprintln!("{tree}: {words}");
+        eprintln!("{tree}: {}", output::printable(&words));
         pushes.push(words);
         published.push(json!({"tree": tree, "cut": cut, "render": r, "push": p}));
         pushed.push(tree.clone());
@@ -5862,17 +6267,41 @@ async fn call_cmd(ctx: &Ctx, a: CallArgs) -> Result<ExitCode> {
         ctx.settings.workspace.as_deref(),
     )?;
     let client = ctx.client().await?;
-    let schema = client
-        .list_tools()
-        .await?
-        .iter()
-        .find(|t| t.name == a.tool || t.name == a.tool.replace('.', "_"))
-        .and_then(|t| t.input_schema.clone());
-    let args = call_arguments(map, schema.as_ref(), workspace, ctx.instance())?;
+    let compose = async || -> Result<Map<String, Value>> {
+        let schema = client
+            .find_in_tools(|tools| listed_tool(tools, &a.tool).map(|t| t.input_schema.clone()))
+            .await?
+            .flatten();
+        call_arguments(
+            map.clone(),
+            schema.as_ref(),
+            workspace.clone(),
+            ctx.instance(),
+        )
+    };
+    // A kept tool list decides nothing on its own: arguments that cannot be
+    // composed by it, or that the server refuses, are composed again by the
+    // list the server answers now.
+    let mut args = compose().await;
+    if args.is_err() && !client.lists_live() {
+        client.list_tools().await?;
+        args = compose().await;
+    }
+    let args = args?;
     if let Some(w) = args.get("workspace").and_then(Value::as_str) {
         note_workspace(w);
     }
-    let v = client.call_tool(&a.tool, Value::Object(args)).await?;
+    let by_kept_list = !client.lists_live();
+    let v = match client.call_tool(&a.tool, Value::Object(args.clone())).await {
+        Err(e) if by_kept_list && e.refuses_arguments() => {
+            let now = compose().await?;
+            if now == args {
+                return Err(e.into());
+            }
+            client.call_tool(&a.tool, Value::Object(now)).await?
+        }
+        answer => answer?,
+    };
     println!("{}", output::json(&v));
     ok()
 }
@@ -5942,6 +6371,30 @@ mod tests {
     fn parse(args: &[&str]) -> (Cli, ArgMatches) {
         let m = Cli::command().try_get_matches_from(args).unwrap();
         (Cli::from_arg_matches(&m).unwrap(), m)
+    }
+
+    // Carbon Forge ADR-0234 D7: a child's usage file is read a complete line at
+    // a time, from where the last read stopped.
+    #[cfg(unix)]
+    #[test]
+    fn usage_lines_reads_complete_lines_past_the_offset() {
+        let file = b"{\"input_tokens\":10}\n\n[1]\nnot json\n{\"output_tokens\":5}\n{\"input_t";
+        let (lines, end) = usage_lines(file, 0);
+        assert_eq!(end, 54);
+        assert_eq!(
+            lines.iter().map(|l| l.at).collect::<Vec<_>>(),
+            [0, 21, 25, 34]
+        );
+        assert_eq!(lines[0].report.as_ref().unwrap()["input_tokens"], json!(10));
+        assert_eq!(lines[1].report, Err("is not a JSON object".to_string()));
+        let why = lines[2].report.as_ref().unwrap_err();
+        assert!(why.starts_with("is not JSON"), "{why}");
+        assert_eq!(lines[3].report.as_ref().unwrap()["output_tokens"], json!(5));
+        // The line still being written waits; nothing is read twice.
+        assert_eq!(usage_lines(file, end), (Vec::new(), end));
+        assert_eq!(usage_lines(b"partial", 0), (Vec::new(), 0));
+        // A file cut short behind the offset is no panic.
+        assert_eq!(usage_lines(b"x\n", 9), (Vec::new(), 9));
     }
 
     // ITEM-955: `carbon call` acts where its arguments say. The profile's

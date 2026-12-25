@@ -24,6 +24,12 @@ pub enum Reply {
     /// A JSON-RPC error: code, message and `data`, as a server's refusal
     /// travels (Carbon Forge maps `forbidden` to -32002, `not_found` to -32003).
     Rpc(i64, String, Value),
+    /// An HTTP status and body in place of a JSON-RPC answer, as a proxy in
+    /// front of the server gives one when the server does not answer.
+    Http(u16, String),
+    /// An answer with a rider beside it: a second text item, as Carbon Forge
+    /// adds `_working_on` or `schema_changed`.
+    Rider(Value, Value),
 }
 
 pub type Handler = Arc<dyn Fn(&str, &Value) -> Reply + Send + Sync>;
@@ -52,6 +58,50 @@ struct St {
     limit: Arc<Mutex<usize>>,
     limited: Arc<Mutex<usize>>,
     read_only: Arc<Vec<String>>,
+    changes: Changes,
+}
+
+/// What a test changes while the server runs, as a deploy or a restart does.
+#[derive(Clone, Default)]
+pub struct Changes {
+    /// Schemas `tools/list` answers in place of the builder's.
+    pub schemas: Arc<Mutex<HashMap<String, Value>>>,
+    /// Tools listed beside the builder's.
+    pub tools: Arc<Mutex<Vec<String>>>,
+    /// Sessions the server no longer has; `initialize` opens another.
+    pub ended: Arc<Mutex<Vec<String>>>,
+    /// The MCP protocol revision the server speaks in place of 2025-06-18.
+    pub protocol: Arc<Mutex<Option<String>>>,
+}
+
+impl Changes {
+    pub fn set_schema(&self, tool: &str, schema: Value) {
+        self.schemas
+            .lock()
+            .unwrap()
+            .insert(tool.to_string(), schema);
+    }
+
+    pub fn add_tool(&self, tool: &str) {
+        self.tools.lock().unwrap().push(tool.to_string());
+    }
+
+    pub fn end_session(&self, session: &str) {
+        self.ended.lock().unwrap().push(session.to_string());
+    }
+
+    fn protocol(&self) -> String {
+        let now = self.protocol.lock().unwrap().clone();
+        now.unwrap_or_else(|| "2025-06-18".to_string())
+    }
+
+    /// The session `initialize` opens now: [`SESSION`] until one is ended.
+    fn session(&self) -> String {
+        match self.ended.lock().unwrap().len() {
+            0 => SESSION.to_string(),
+            n => format!("{SESSION}-{n}"),
+        }
+    }
 }
 
 pub struct Mock {
@@ -60,6 +110,7 @@ pub struct Mock {
     seen: Arc<Mutex<Vec<Seen>>>,
     limited: Arc<Mutex<usize>>,
     blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    pub changes: Changes,
 }
 
 pub struct Builder {
@@ -170,6 +221,7 @@ impl Builder {
         let blobs = Arc::new(Mutex::new(HashMap::new()));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let limited = Arc::new(Mutex::new(0));
+        let changes = Changes::default();
         let st = St {
             seen: seen.clone(),
             tools: Arc::new(self.tools),
@@ -185,6 +237,7 @@ impl Builder {
             limit: Arc::new(Mutex::new(self.limit)),
             limited: limited.clone(),
             read_only: Arc::new(self.read_only),
+            changes: changes.clone(),
         };
         let app = Router::new()
             .route("/api/mcp", post(mcp))
@@ -199,6 +252,7 @@ impl Builder {
             seen,
             limited,
             blobs,
+            changes,
         }
     }
 }
@@ -333,7 +387,7 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
             server_info["version"] = json!(v);
         }
         let mut result = json!({
-            "protocolVersion": "2025-06-18",
+            "protocolVersion": st.changes.protocol(),
             "capabilities": {"tools": {}},
             "serverInfo": server_info,
         });
@@ -341,27 +395,50 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
             result["_meta"] = json!({carbon_cli::catalog::API_META_KEY: v});
         }
         let res = json!({"jsonrpc": "2.0", "id": id, "result": result});
-        return reply(&st, res, Some(("mcp-session-id", SESSION)));
+        let session = st.changes.session();
+        return reply(&st, res, Some(("mcp-session-id", session.as_str())));
     }
-    if hdrs.get("mcp-session-id").map(String::as_str) != Some(SESSION) {
+    let session = hdrs.get("mcp-session-id").cloned().unwrap_or_default();
+    if st.changes.ended.lock().unwrap().contains(&session) {
+        // As Carbon Forge answers a session it no longer has.
+        return reply(
+            &st,
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32001, "message": "Session expired."}}),
+            None,
+        );
+    }
+    if hdrs
+        .get("mcp-protocol-version")
+        .is_some_and(|v| *v != st.changes.protocol())
+    {
+        return reply(
+            &st,
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "Unsupported protocol version."}}),
+            None,
+        );
+    }
+    if session != st.changes.session() {
         return (StatusCode::BAD_REQUEST, "missing session").into_response();
     }
     match method.as_str() {
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         "tools/list" => {
-            let half = st.tools.len() / 2;
+            let mut offered = st.tools.to_vec();
+            offered.extend(st.changes.tools.lock().unwrap().iter().cloned());
+            let half = offered.len() / 2;
             let page2 = msg["params"]["cursor"].as_str() == Some("page-2");
             let (slice, next) = if page2 {
-                (&st.tools[half..], Value::Null)
+                (&offered[half..], Value::Null)
             } else {
-                (&st.tools[..half], json!("page-2"))
+                (&offered[..half], json!("page-2"))
             };
+            let changed = st.changes.schemas.lock().unwrap().clone();
             let tools: Vec<Value> = slice
                 .iter()
                 .map(|t| {
-                    let schema = st
-                        .schemas
+                    let schema = changed
                         .get(t)
+                        .or_else(|| st.schemas.get(t))
                         .cloned()
                         .unwrap_or_else(|| json!({"type": "object"}));
                     let mut tool = json!({"name": t, "description": format!("{t} tool"), "inputSchema": schema});
@@ -391,6 +468,10 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
             let args = &msg["params"]["arguments"];
             let result = match (st.handler)(name, args) {
                 Reply::Json(v) => json!({"content": [{"type": "text", "text": v.to_string()}]}),
+                Reply::Rider(v, rider) => json!({"content": [
+                    {"type": "text", "text": v.to_string()},
+                    {"type": "text", "text": rider.to_string()},
+                ]}),
                 Reply::Error(m) => {
                     json!({"content": [{"type": "text", "text": m}], "isError": true})
                 }
@@ -400,6 +481,9 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
                         json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": data}}),
                         None,
                     );
+                }
+                Reply::Http(status, body) => {
+                    return (StatusCode::from_u16(status).unwrap(), body).into_response();
                 }
             };
             reply(

@@ -4,11 +4,16 @@
 //! is either `application/json` or a `text/event-stream` carrying the response
 //! among any number of other server messages. The session runs
 //! `initialize` -> `notifications/initialized` -> `tools/list` / `tools/call`,
-//! carrying the `Mcp-Session-Id` the server returns, if any.
+//! carrying the `Mcp-Session-Id` the server returns, if any. A client that
+//! keeps its session ([`McpClient::keeping`]) resumes the one its token opened
+//! in an earlier run, and a call is then the `tools/call` alone.
 
 use std::fmt::Write as _;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -20,6 +25,7 @@ use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
 use crate::auth::Token;
+use crate::kept::{self, Kept, Store};
 
 /// The MCP protocol revision this client asks for.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -59,13 +65,8 @@ mod notices {
     use std::io::Write as _;
     use std::path::PathBuf;
 
-    pub const CACHE_ENV: &str = "CARBON_CACHE_DIR";
-
     fn path() -> Option<PathBuf> {
-        match std::env::var(CACHE_ENV) {
-            Ok(p) if !p.is_empty() => Some(PathBuf::from(p).join("version-notices")),
-            _ => dirs::cache_dir().map(|d| d.join("carbon").join("version-notices")),
-        }
+        crate::kept::cache_dir().map(|d| d.join("version-notices"))
     }
 
     /// True the first time `endpoint` is seen advertising `version`.
@@ -139,6 +140,13 @@ fn jitter() -> Duration {
     Duration::from_millis(u64::from(n % 250))
 }
 
+/// Whether a call's arguments carry an `idempotency_key`.
+fn has_idempotency_key(arguments: &Value) -> bool {
+    arguments["idempotency_key"]
+        .as_str()
+        .is_some_and(|k| !k.is_empty())
+}
+
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 
@@ -148,6 +156,19 @@ pub enum McpError {
     Http { status: u16, body: String },
     #[error("could not reach the server: {0}")]
     Transport(String),
+    /// The request was sent, and the connection ended before an answer came.
+    #[error("no answer came from the server: {0}")]
+    NoAnswer(String),
+    /// A write that got no answer. The server may have done it, so carbon does
+    /// not send it again; `next` says how to find out.
+    #[error(
+        "{tool}: {cause}. The server may have done it all the same, so carbon did not send it again. {next}"
+    )]
+    Unanswered {
+        tool: String,
+        cause: Box<McpError>,
+        next: String,
+    },
     #[error("the server answered something that is not MCP: {0}")]
     Protocol(String),
     #[error("JSON-RPC error {code}: {message}")]
@@ -162,6 +183,12 @@ pub enum McpError {
         message: String,
         result: Value,
     },
+    /// The server answered a notice to every caller in place of the tool's
+    /// result, marked `notice_instead_of_result: true`, and ran nothing
+    /// (Carbon Forge, zaru ITEM-1814). It is no answer of the tool's, so no
+    /// command reads it as one.
+    #[error("{tool} was not carried out: the server answered a notice in place of its result")]
+    Held { tool: String, notice: Value },
     #[error(
         "the server does not offer the tool `{0}` (checked against its tools/list); `carbon tools` lists what it offers"
     )]
@@ -173,6 +200,10 @@ pub enum McpError {
         "the server speaks Carbon MCP API {server}, a different major version from this carbon ({client}); `carbon upgrade` installs a carbon that speaks it. At your own risk, --ignore-version proceeds anyway"
     )]
     Incompatible { server: String, client: String },
+    /// The server refused the token of a kept session, and no other could be
+    /// had: the sentence that says why.
+    #[error("{0}")]
+    NotRenewed(String),
 }
 
 /// The server's refusal of a workspace the caller cannot act in. It is the
@@ -192,6 +223,20 @@ impl McpError {
         }
     }
 
+    /// True when a request that was sent got no answer of the server's own,
+    /// so that whether it was done is not known.
+    fn is_no_answer(&self) -> bool {
+        matches!(
+            self,
+            McpError::NoAnswer(_)
+                | McpError::Protocol(_)
+                | McpError::Http {
+                    status: 408 | 500..=599,
+                    ..
+                }
+        )
+    }
+
     /// True when the server refused the credentials.
     pub fn is_auth(&self) -> bool {
         matches!(
@@ -201,6 +246,53 @@ impl McpError {
                 ..
             }
         )
+    }
+
+    /// True when the server no longer knows the session the request named, or
+    /// no longer speaks the protocol revision it was opened in. It says so
+    /// before it reads the request, so the request may be sent again.
+    pub fn is_session_gone(&self) -> bool {
+        match self {
+            McpError::Http { status, .. } => *status == 404,
+            McpError::Rpc { message, .. } => {
+                message.starts_with(SESSION_EXPIRED) || message.starts_with(PROTOCOL_CHANGED)
+            }
+            _ => false,
+        }
+    }
+
+    /// True when the server refused a call's arguments, so that nothing ran.
+    pub fn refuses_arguments(&self) -> bool {
+        matches!(
+            self,
+            McpError::Rpc {
+                code: INVALID_PARAMS,
+                ..
+            }
+        )
+    }
+}
+
+/// The JSON-RPC code of arguments the tool's schema does not take.
+const INVALID_PARAMS: i64 = -32602;
+/// How Carbon Forge answers a session it no longer has.
+const SESSION_EXPIRED: &str = "Session expired";
+/// How Carbon Forge answers a protocol revision it no longer speaks.
+const PROTOCOL_CHANGED: &str = "Unsupported protocol version";
+
+/// True when the answer to a call says the tool's schema is not the one this
+/// session was shown (`schema_changed`, Carbon Forge ADR-0241 D4), or refuses
+/// the arguments, which may be the same thing said another way.
+fn says_schema_changed(answer: &Result<Value, McpError>) -> bool {
+    let named = |v: &Value| v.get("schema_changed").is_some();
+    match answer {
+        Ok(result) => tool_result_riders(result)
+            .iter()
+            .any(|text| serde_json::from_str::<Value>(text).is_ok_and(|v| named(&v))),
+        Err(e @ McpError::Rpc { data, .. }) => {
+            e.refuses_arguments() || data.as_ref().is_some_and(named)
+        }
+        Err(_) => false,
     }
 }
 
@@ -216,6 +308,32 @@ pub struct ToolInfo {
     #[serde(skip)]
     pub annotations: Option<Value>,
 }
+
+impl ToolInfo {
+    /// One item of `tools/list`; None for one with no name.
+    fn of(t: &Value) -> Option<Self> {
+        Some(Self {
+            name: t.get("name").and_then(Value::as_str)?.to_string(),
+            description: t
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            input_schema: t.get("inputSchema").cloned(),
+            annotations: t.get("annotations").cloned(),
+        })
+    }
+}
+
+/// The tools a client goes by, and whether it asked the server for them in
+/// this run or read the list its session was shown in an earlier one.
+#[derive(Clone)]
+struct Listed {
+    tools: Arc<Vec<ToolInfo>>,
+    live: bool,
+}
+
+/// Gets a token in place of the one the server refused.
+pub type Renew = Box<dyn Fn(Token) -> Pin<Box<dyn Future<Output = Result<Token, McpError>>>>>;
 
 /// How this client's Carbon MCP API version relates to the server's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -306,13 +424,45 @@ pub struct ClientOptions {
 pub struct McpClient {
     http: reqwest::Client,
     opts: ClientOptions,
+    /// The token requests carry: `opts.token`, or the one got in its place.
+    token: Mutex<Option<Token>>,
     session_id: Mutex<Option<String>>,
     protocol_version: Mutex<Option<String>>,
     next_id: AtomicU64,
     init: OnceCell<Value>,
-    tools: OnceCell<Vec<ToolInfo>>,
+    tools: Mutex<Option<Listed>>,
+    /// Held while the server is asked for its tools, so it is asked once.
+    listing: tokio::sync::Mutex<()>,
+    /// The cache directory and the caller the session is kept for.
+    keep: Option<(PathBuf, String)>,
+    /// What is kept of the session in use.
+    kept: Mutex<Option<Kept>>,
+    /// The session in use was opened by an earlier run.
+    resumed: AtomicBool,
+    renew: Option<Renew>,
     /// The last rider shown on stderr, so a paged read shows it once.
     last_rider: Mutex<Option<String>>,
+}
+
+/// zaru ITEM-1875: a redirect is followed only within the origin the person
+/// named. On a 307 or 308 the body (a tool call's arguments) is sent again,
+/// so a hop to another host is answered as the server's failure rather than
+/// followed (as zaru ITEM-1692 for zaru-cli). Every client that sends a
+/// server a call or a sign-in follows this one rule.
+pub(crate) fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        if attempt.previous().len() >= 10 {
+            attempt.error("too many redirects")
+        } else if same_origin {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 impl McpClient {
@@ -321,18 +471,62 @@ impl McpClient {
             .user_agent(concat!("carbon/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(600))
+            .redirect(same_origin_redirects())
             .build()
             .map_err(|e| McpError::Transport(e.to_string()))?;
         Ok(Self {
             http,
+            token: Mutex::new(opts.token.clone()),
             opts,
             session_id: Mutex::new(None),
             protocol_version: Mutex::new(None),
             next_id: AtomicU64::new(1),
             init: OnceCell::new(),
-            tools: OnceCell::new(),
+            tools: Mutex::new(None),
+            listing: tokio::sync::Mutex::new(()),
+            keep: None,
+            kept: Mutex::new(None),
+            resumed: AtomicBool::new(false),
+            renew: None,
             last_rider: Mutex::new(None),
         })
+    }
+
+    /// Keep this client's session under `dir` for the next run of the same
+    /// token, and resume the one it opened before. `caller` names who presents
+    /// the token (a profile and its session): another caller resumes nothing.
+    /// A client without a token keeps nothing.
+    pub fn keeping(mut self, dir: PathBuf, caller: String) -> Self {
+        self.keep = Some((dir, caller));
+        self
+    }
+
+    /// Get a token with `renew` when the server refuses the one a resumed
+    /// session was opened with. A new session's `initialize` finds that out
+    /// before any call; a resumed one learns it from the call itself, which
+    /// the server refused before it ran.
+    pub fn renewing(mut self, renew: Renew) -> Self {
+        self.renew = Some(renew);
+        self
+    }
+
+    /// Whether an earlier run left this token a session to resume.
+    pub fn has_kept_session(&self) -> bool {
+        self.store().is_some_and(|s| s.load().is_some())
+    }
+
+    fn token(&self) -> Option<Token> {
+        self.token.lock().expect("token lock").clone()
+    }
+
+    fn store(&self) -> Option<Store> {
+        let (dir, caller) = self.keep.as_ref()?;
+        let token = self.token()?;
+        Some(Store::new(dir, &self.opts.endpoint, caller, &token))
+    }
+
+    fn is_resumed(&self) -> bool {
+        self.resumed.load(Ordering::Relaxed)
     }
 
     pub fn endpoint(&self) -> &str {
@@ -344,42 +538,161 @@ impl McpClient {
     }
 
     /// The `initialize` result: protocol version, capabilities, serverInfo.
-    /// Runs once; checks the server's Carbon MCP API version.
+    /// Always the server's own answer, asked once in a run: it opens a new
+    /// session even where one is kept. Checks the server's Carbon MCP API
+    /// version.
     pub async fn initialize(&self) -> Result<&Value, McpError> {
-        self.init
-            .get_or_try_init(|| async {
-                let params = json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name": "carbon", "version": env!("CARGO_PKG_VERSION")},
+        self.init.get_or_try_init(|| self.handshake()).await
+    }
+
+    /// Open a session: `initialize`, the version check, `initialized`.
+    async fn handshake(&self) -> Result<Value, McpError> {
+        self.resumed.store(false, Ordering::Relaxed);
+        *self.session_id.lock().expect("session lock") = None;
+        *self.protocol_version.lock().expect("protocol lock") = None;
+        let params = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "carbon", "version": env!("CARGO_PKG_VERSION")},
+        });
+        let result = self.send("initialize", &params).await?;
+        if let Some(v) = result.get("protocolVersion").and_then(Value::as_str) {
+            *self.protocol_version.lock().expect("protocol lock") = Some(v.to_string());
+        }
+        let api = server_api_version(&result).map(str::to_owned);
+        self.check_version(api.as_deref())?;
+        self.notify("notifications/initialized", None).await?;
+        self.keep_session(api);
+        Ok(result)
+    }
+
+    /// Refuse a server of another MAJOR unless `--ignore-version`, and warn of
+    /// any other difference (ADR-0004 D4).
+    fn check_version(&self, server: Option<&str>) -> Result<(), McpError> {
+        let verdict = compat(MCP_API_VERSION, server);
+        if let Compat::MajorMismatch { server } = &verdict {
+            if !self.opts.ignore_version {
+                return Err(McpError::Incompatible {
+                    server: server.clone(),
+                    client: MCP_API_VERSION.to_string(),
                 });
-                let result = self.request("initialize", params).await?;
-                if let Some(v) = result.get("protocolVersion").and_then(Value::as_str) {
-                    *self.protocol_version.lock().expect("protocol lock") = Some(v.to_string());
-                }
-                let verdict = compat(MCP_API_VERSION, server_api_version(&result));
-                if let Compat::MajorMismatch { server } = &verdict {
-                    if !self.opts.ignore_version {
-                        return Err(McpError::Incompatible {
-                            server: server.clone(),
-                            client: MCP_API_VERSION.to_string(),
-                        });
-                    }
-                    eprintln!(
-                        "warning: the server speaks Carbon MCP API {server}, a different major version from this carbon ({MCP_API_VERSION}); proceeding because of --ignore-version"
-                    );
-                } else if let Some(w) = compat_warning(&verdict, MCP_API_VERSION) {
-                    // ADR-0004 D4 "warn once": once per server and advertised
-                    // version, not on every invocation; --debug always shows it.
-                    let key = server_api_version(&result).unwrap_or("-");
-                    if self.opts.debug || notices::first_time(&self.opts.endpoint, key) {
-                        eprintln!("{w}");
-                    }
-                }
-                self.notify("notifications/initialized", None).await?;
-                Ok(result)
-            })
-            .await
+            }
+            eprintln!(
+                "warning: the server speaks Carbon MCP API {server}, a different major version from this carbon ({MCP_API_VERSION}); proceeding because of --ignore-version"
+            );
+        } else if let Some(w) = compat_warning(&verdict, MCP_API_VERSION) {
+            // ADR-0004 D4 "warn once": once per server and advertised
+            // version, not on every invocation; --debug always shows it.
+            let key = server.unwrap_or("-");
+            if self.opts.debug || notices::first_time(&self.opts.endpoint, key) {
+                eprintln!("{}", crate::output::printable(&w));
+            }
+        }
+        Ok(())
+    }
+
+    /// A session to call in: the one in use, else the kept one, else a new one.
+    async fn ready(&self) -> Result<(), McpError> {
+        if self.init.initialized() || self.is_resumed() || self.resume()? {
+            return Ok(());
+        }
+        self.initialize().await.map(|_| ())
+    }
+
+    /// Take up the session an earlier run of this token kept, with the tool
+    /// list it was shown while that is fresh; answers whether there was one.
+    fn resume(&self) -> Result<bool, McpError> {
+        let Some((store, kept)) = self.store().and_then(|s| s.load().map(|k| (s, k))) else {
+            return Ok(false);
+        };
+        self.check_version(kept.api.as_deref())?;
+        let age = crate::oauth::now() - kept.listed_at;
+        let tools = kept
+            .tools
+            .as_deref()
+            .filter(|_| (0..kept::TOOLS_FRESH_SECS).contains(&age))
+            .and_then(|sha256| store.load_tools(sha256));
+        if let Some(tools) = tools {
+            *self.tools.lock().expect("tools lock") = Some(Listed {
+                tools: Arc::new(tools.iter().filter_map(ToolInfo::of).collect()),
+                live: false,
+            });
+        }
+        *self.session_id.lock().expect("session lock") = Some(kept.session.clone());
+        *self.protocol_version.lock().expect("protocol lock") = kept.protocol.clone();
+        *self.kept.lock().expect("kept lock") = Some(kept);
+        self.resumed.store(true, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Leave the session in use for a new one.
+    async fn start_over(&self) -> Result<(), McpError> {
+        let result = self.handshake().await?;
+        let _ = self.init.set(result);
+        Ok(())
+    }
+
+    /// Keep the session just opened. One of another MAJOR, used at the
+    /// caller's own risk, is not kept: every run says so again.
+    fn keep_session(&self, api: Option<String>) {
+        let mismatch = matches!(
+            compat(MCP_API_VERSION, api.as_deref()),
+            Compat::MajorMismatch { .. }
+        );
+        let kept = match self.session_id() {
+            Some(session) if !mismatch => Some(Kept {
+                session,
+                protocol: self.protocol_version.lock().expect("protocol lock").clone(),
+                api,
+                tools: None,
+                listed_at: 0,
+            }),
+            _ => None,
+        };
+        if let (Some(store), Some(kept)) = (self.store(), &kept) {
+            store.save(kept);
+        }
+        *self.kept.lock().expect("kept lock") = kept;
+    }
+
+    /// Record what the session was last shown: `tools`, or nothing known.
+    fn keep_tools(&self, tools: Option<&[Value]>) {
+        let Some(store) = self.store() else { return };
+        let mut kept = self.kept.lock().expect("kept lock");
+        let Some(kept) = kept.as_mut() else { return };
+        kept.tools = tools.and_then(|t| store.save_tools(t));
+        kept.listed_at = crate::oauth::now();
+        store.save(kept);
+    }
+
+    /// The tool list may be out of date: the next one to need it asks.
+    fn drop_tools(&self) {
+        *self.tools.lock().expect("tools lock") = None;
+        self.keep_tools(None);
+    }
+
+    /// What an error of a request leaves to do. A session the server no
+    /// longer has is replaced by a new one, and a token it refuses in a
+    /// resumed session by the one [`Renew`] gets. Answers whether to send the
+    /// request again; the server refused it unread in both cases.
+    async fn recover(&self, e: &McpError) -> Result<bool, McpError> {
+        let gone = e.is_session_gone() && self.session_id().is_some();
+        let refused = e.is_auth() && self.is_resumed();
+        if !gone && !refused {
+            return Ok(false);
+        }
+        if let Some(store) = self.store() {
+            store.forget();
+        }
+        if refused {
+            let (Some(renew), Some(token)) = (&self.renew, self.token()) else {
+                return Ok(false);
+            };
+            let fresh = renew(token).await?;
+            *self.token.lock().expect("token lock") = Some(fresh);
+        }
+        self.start_over().await?;
+        Ok(true)
     }
 
     /// The Carbon MCP API version the server implements (`server_api_version`) and the verdict.
@@ -390,52 +703,65 @@ impl McpClient {
         Ok((server, verdict))
     }
 
-    /// Every tool the server lists, following `nextCursor`.
-    pub async fn list_tools(&self) -> Result<&[ToolInfo], McpError> {
-        self.initialize().await?;
-        let tools = self
-            .tools
-            .get_or_try_init(|| async {
-                let mut out = Vec::new();
-                let mut cursor: Option<String> = None;
-                for _ in 0..1000 {
-                    let params = match &cursor {
-                        Some(c) => json!({ "cursor": c }),
-                        None => json!({}),
-                    };
-                    let result = self.request("tools/list", params).await?;
-                    let list = result
-                        .get("tools")
-                        .and_then(Value::as_array)
-                        .ok_or_else(|| {
-                            McpError::Protocol("tools/list answered no `tools` array".into())
-                        })?;
-                    for t in list {
-                        if let Some(name) = t.get("name").and_then(Value::as_str) {
-                            out.push(ToolInfo {
-                                name: name.to_string(),
-                                description: t
-                                    .get("description")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
-                                input_schema: t.get("inputSchema").cloned(),
-                                annotations: t.get("annotations").cloned(),
-                            });
-                        }
-                    }
-                    cursor = result
-                        .get("nextCursor")
-                        .and_then(Value::as_str)
-                        .filter(|c| !c.is_empty())
-                        .map(str::to_owned);
-                    if cursor.is_none() {
-                        break;
-                    }
-                }
-                Ok::<_, McpError>(out)
-            })
-            .await?;
-        Ok(tools.as_slice())
+    /// Every tool the server lists now, following `nextCursor`; asked once in
+    /// a run, and never answered from what an earlier run kept.
+    pub async fn list_tools(&self) -> Result<Arc<Vec<ToolInfo>>, McpError> {
+        let _one = self.listing.lock().await;
+        if let Some(l) = self.listed().filter(|l| l.live) {
+            return Ok(l.tools);
+        }
+        self.ready().await?;
+        // From here the server holds this session to the list it answers now,
+        // so an older one is not kept for it, whatever becomes of this run.
+        self.keep_tools(None);
+        let mut raw = self.pages("tools/list", "tools").await?;
+        if self.is_resumed() && self.serves_another_api(&raw) {
+            // The server took up another Carbon MCP API version after the
+            // session was opened: check it as a new session does.
+            self.start_over().await?;
+            raw = self.pages("tools/list", "tools").await?;
+        }
+        self.keep_tools(Some(&raw));
+        let tools = Arc::new(raw.iter().filter_map(ToolInfo::of).collect::<Vec<_>>());
+        *self.tools.lock().expect("tools lock") = Some(Listed {
+            tools: tools.clone(),
+            live: true,
+        });
+        Ok(tools)
+    }
+
+    fn listed(&self) -> Option<Listed> {
+        self.tools.lock().expect("tools lock").clone()
+    }
+
+    /// Whether the tools this client goes by were asked for in this run.
+    pub fn lists_live(&self) -> bool {
+        self.listed().is_some_and(|l| l.live)
+    }
+
+    /// Whether a listed tool is marked with another Carbon MCP API version
+    /// than the session's `initialize` advertised.
+    fn serves_another_api(&self, tools: &[Value]) -> bool {
+        let kept = self.kept.lock().expect("kept lock");
+        let opened = kept.as_ref().and_then(|k| k.api.as_deref());
+        tools
+            .iter()
+            .filter_map(server_api_version)
+            .any(|v| Some(v) != opened)
+    }
+
+    /// What `find` finds in the tool list. A kept list answers only what it
+    /// holds: where it finds nothing the server is asked, so a tool or an
+    /// argument that is new is never reported missing.
+    pub async fn find_in_tools<T>(
+        &self,
+        find: impl Fn(&[ToolInfo]) -> Option<T>,
+    ) -> Result<Option<T>, McpError> {
+        self.ready().await?;
+        if let Some(found) = self.listed().and_then(|l| find(&l.tools)) {
+            return Ok(Some(found));
+        }
+        Ok(find(&self.list_tools().await?))
     }
 
     /// Every item a paginated list method answers (`tools/list`,
@@ -443,6 +769,10 @@ impl McpClient {
     /// following `nextCursor`, exactly as the server sent each item.
     pub async fn list_all(&self, method: &str, key: &str) -> Result<Vec<Value>, McpError> {
         self.initialize().await?;
+        self.pages(method, key).await
+    }
+
+    async fn pages(&self, method: &str, key: &str) -> Result<Vec<Value>, McpError> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..1000 {
@@ -480,34 +810,101 @@ impl McpClient {
     /// The name the server lists for a tool: the dotted name itself, or its
     /// underscored form (`trees.get` / `trees_get`), whichever the server offers.
     pub async fn resolve_tool(&self, name: &str) -> Result<String, McpError> {
-        let tools = self.list_tools().await?;
         let candidates = [
             name.to_string(),
             name.replace('.', "_"),
             name.replacen('_', ".", 1),
         ];
-        for c in candidates {
-            if tools.iter().any(|t| t.name == c) {
-                return Ok(c);
-            }
-        }
-        Err(McpError::UnknownTool(name.to_string()))
+        self.find_in_tools(|tools| {
+            candidates
+                .iter()
+                .find(|c| tools.iter().any(|t| t.name == **c))
+                .cloned()
+        })
+        .await?
+        .ok_or_else(|| McpError::UnknownTool(name.to_string()))
     }
 
     /// Call a tool by name, after checking that the server offers it.
     /// Answers the tool's result as JSON.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
         let wire = self.resolve_tool(name).await?;
+        let keyed = has_idempotency_key(&arguments);
         let result = self
             .request(
                 "tools/call",
                 json!({ "name": wire, "arguments": arguments }),
             )
-            .await?;
+            .await;
+        if says_schema_changed(&result) {
+            self.drop_tools();
+        }
+        let result = result.map_err(|e| {
+            if e.is_no_answer() && !self.reads_only(&wire) {
+                self.unanswered(name, keyed, e)
+            } else {
+                e
+            }
+        })?;
         for rider in tool_result_riders(&result) {
             self.show_rider(rider);
         }
         parse_tool_result(name, result)
+    }
+
+    /// Whether the server lists the tool `readOnlyHint`.
+    fn reads_only(&self, wire: &str) -> bool {
+        self.listed().is_some_and(|l| {
+            l.tools.iter().any(|t| {
+                t.name == wire
+                    && t.annotations
+                        .as_ref()
+                        .is_some_and(|a| a["readOnlyHint"].as_bool() == Some(true))
+            })
+        })
+    }
+
+    /// The error of a write that got no answer, with what to do next.
+    fn unanswered(&self, name: &str, keyed: bool, cause: McpError) -> McpError {
+        let next = if keyed {
+            "Send it again with the same idempotency_key: if it was done, that answers its result and does nothing twice.".to_string()
+        } else {
+            match self.look_with(name) {
+                Some(tool) => format!("Look with `carbon call {tool}` before you send it again."),
+                None => "Find out on the server whether it was done before you send it again."
+                    .to_string(),
+            }
+        };
+        McpError::Unanswered {
+            tool: name.to_string(),
+            cause: Box::new(cause),
+            next,
+        }
+    }
+
+    /// A reading tool the server offers that shows whether the write `name`
+    /// was done: its family's `get`, or `list` for what a write creates.
+    fn look_with(&self, name: &str) -> Option<String> {
+        let dotted = if name.contains('.') {
+            name.to_string()
+        } else {
+            name.replacen('_', ".", 1)
+        };
+        let (family, act) = dotted.split_once('.')?;
+        let get = format!("{family}.get");
+        let list = format!("{family}.list");
+        let candidates = match (family, act) {
+            ("snapshots", "cut") => vec!["cuts.list".to_string()],
+            ("archives", _) => vec!["archives.deploy_status".to_string()],
+            (_, "create") => vec![list, get],
+            _ => vec![get, list],
+        };
+        let tools = self.listed()?.tools;
+        candidates.into_iter().find(|c| {
+            tools
+                .iter()
+                .any(|t| t.name == *c || t.name == c.replace('.', "_"))
+        })
     }
 
     /// A rider on a reply, such as a seat's working set (Carbon Forge
@@ -517,13 +914,24 @@ impl McpClient {
     fn show_rider(&self, rider: &str) {
         let mut last = self.last_rider.lock().expect("rider lock");
         if last.as_deref() != Some(rider) {
-            eprintln!("carbon: {rider}");
+            eprintln!("carbon: {}", crate::output::printable(rider));
             *last = Some(rider.to_string());
         }
     }
 
-    /// One JSON-RPC request; answers its `result`.
+    /// One JSON-RPC request; answers its `result`. One the server refused
+    /// because it no longer has the session is sent again in a new one.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
+        let answer = self.send(method, &params).await;
+        if let Err(e) = &answer {
+            if self.recover(e).await? {
+                return self.send(method, &params).await;
+            }
+        }
+        answer
+    }
+
+    async fn send(&self, method: &str, params: &Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let repeatable = self.repeatable(method, &body["params"]);
@@ -552,17 +960,14 @@ impl McpClient {
         if method != "tools/call" {
             return true;
         }
-        if params["arguments"]["idempotency_key"]
-            .as_str()
-            .is_some_and(|k| !k.is_empty())
-        {
+        if has_idempotency_key(&params["arguments"]) {
             return true;
         }
         let Some(name) = params["name"].as_str() else {
             return false;
         };
-        self.tools.get().is_some_and(|tools| {
-            tools.iter().any(|t| {
+        self.listed().is_some_and(|l| {
+            l.tools.iter().any(|t| {
                 t.name == name
                     && t.annotations.as_ref().is_some_and(|a| {
                         a["readOnlyHint"].as_bool() == Some(true)
@@ -579,7 +984,7 @@ impl McpClient {
             ACCEPT,
             HeaderValue::from_static("application/json, text/event-stream"),
         );
-        if let Some(t) = &self.opts.token {
+        if let Some(t) = self.token() {
             let mut v = HeaderValue::from_str(&format!("Bearer {}", t.expose())).map_err(|_| {
                 McpError::Transport("the token holds characters an HTTP header cannot carry".into())
             })?;
@@ -628,7 +1033,15 @@ impl McpClient {
                 .body(body.to_string())
                 .send()
                 .await
-                .map_err(|e| McpError::Transport(e.to_string()))?;
+                .map_err(|e| {
+                    // Without a connection nothing was sent; past that, the
+                    // server may have the request.
+                    if e.is_connect() || e.is_builder() {
+                        McpError::Transport(e.to_string())
+                    } else {
+                        McpError::NoAnswer(e.to_string())
+                    }
+                })?;
             if resp.status() != StatusCode::TOO_MANY_REQUESTS {
                 break resp;
             }
@@ -703,7 +1116,7 @@ impl McpClient {
                 let chunk = resp
                     .chunk()
                     .await
-                    .map_err(|e| McpError::Transport(e.to_string()))?;
+                    .map_err(|e| McpError::NoAnswer(e.to_string()))?;
                 let done = chunk.is_none();
                 let events = match chunk {
                     Some(c) => parser.feed(&c),
@@ -728,7 +1141,7 @@ impl McpClient {
             let text = resp
                 .text()
                 .await
-                .map_err(|e| McpError::Transport(e.to_string()))?;
+                .map_err(|e| McpError::NoAnswer(e.to_string()))?;
             if self.opts.debug {
                 eprintln!("< {text}");
             }
@@ -843,6 +1256,12 @@ pub fn parse_tool_result(tool: &str, result: Value) -> Result<Value, McpError> {
             tool: tool.to_string(),
             message,
             result: payload,
+        });
+    }
+    if payload.get("notice_instead_of_result") == Some(&Value::Bool(true)) {
+        return Err(McpError::Held {
+            tool: tool.to_string(),
+            notice: payload,
         });
     }
     Ok(payload)
@@ -988,6 +1407,68 @@ impl SseParser {
 
 #[cfg(test)]
 mod tests {
+    /// zaru ITEM-1875: a redirect to another origin is not followed, so a
+    /// tool call's JSON-RPC body (patches, page bodies) never goes to a host
+    /// the person did not name. The answer is a failure, and the other origin
+    /// (here another port) receives nothing.
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_is_not_followed() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        let elsewhere = axum::Router::new().route(
+            "/api/mcp",
+            axum::routing::post(move || {
+                let counted = counted.clone();
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    "{}"
+                }
+            }),
+        );
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/api/mcp", other.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(other, elsewhere).await.unwrap() });
+
+        let origin = axum::Router::new().route(
+            "/api/mcp",
+            axum::routing::post(move || {
+                let target = target.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, target)],
+                    )
+                }
+            }),
+        );
+        let named = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/api/mcp", named.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(named, origin).await.unwrap() });
+
+        let client = super::McpClient::new(super::ClientOptions {
+            endpoint,
+            token: None,
+            debug: false,
+            ignore_version: true,
+        })
+        .unwrap();
+        assert!(
+            client
+                .request("tools/list", serde_json::json!({}))
+                .await
+                .is_err(),
+            "a cross-origin redirect was answered as a success"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "the other origin was sent the body"
+        );
+    }
+
     /// zaru ITEM-1071: a 429 waits what the server asks, at least a second,
     /// doubling on each retry up to 30 seconds.
     #[test]

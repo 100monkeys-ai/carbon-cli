@@ -790,6 +790,8 @@ pub async fn keychain_delete(server: &str, profile: Option<&str>) -> Result<bool
 pub struct Held {
     pub token: Token,
     pub expires_at: i64,
+    /// When the profile exchanges again ([`held_renew_at`]).
+    pub renew_at: i64,
     /// The seat grant it was exchanged under (zaru ITEM-1041).
     pub grant: String,
     /// The seat the exchange answered (zaru ITEM-1064).
@@ -799,10 +801,36 @@ pub struct Held {
 }
 
 impl Held {
-    /// Still good for a call: more than a minute left.
+    /// Still good for a call: not yet time to exchange again.
     pub fn fresh(&self, now: i64) -> bool {
-        self.expires_at - now > 60
+        now < self.renew_at
     }
+}
+
+/// The longest a held token's renewal is brought forward past its last
+/// minute, in seconds.
+const RENEW_SPREAD_SECS: i64 = 240;
+
+/// How long a credential must still last to be exchanged as it is; one that
+/// ends sooner is renewed first. The exchanged token ends with it, so this is
+/// more than the earliest a held token is renewed (zaru ITEM-2079).
+pub const EXCHANGE_SKEW_SECS: i64 = 60 + RENEW_SPREAD_SECS + 60;
+
+/// When a token exchanged at `now` is exchanged again (zaru ITEM-2079): a
+/// minute before its end, brought forward by a part of [`RENEW_SPREAD_SECS`]
+/// that its own digest draws, so profiles whose tokens end together do not
+/// renew together. A token that lives two minutes or less, or no longer than
+/// the one it replaces (`before`, its end), ended early because its credential
+/// ends then: exchanging again would answer the same end, so it is used until
+/// its last seconds.
+pub fn held_renew_at(token: &Token, expires_at: i64, now: i64, before: Option<i64>) -> i64 {
+    const LAST_SECS: i64 = 5;
+    let life = expires_at - now;
+    if life <= 120 || before.is_some_and(|b| expires_at <= b + LAST_SECS) {
+        return expires_at - LAST_SECS;
+    }
+    let draw = i64::from_str_radix(&sha256_hex(token.expose())[..4], 16).unwrap_or(0);
+    expires_at - 60 - draw % (RENEW_SPREAD_SECS.min(life / 10) + 1)
 }
 
 /// The keychain account a grant-backed profile keeps its held token under,
@@ -899,6 +927,7 @@ pub fn held_secret(held: &Held) -> String {
     serde_json::json!({
         "access_token": held.token.expose(),
         "expires_at": held.expires_at,
+        "renew_at": held.renew_at,
         "grant": held.grant,
         "seat": held.seat,
         "session": held.session,
@@ -916,9 +945,14 @@ pub fn held_from(raw: &str, grant: &str) -> Option<Held> {
         return None;
     }
     let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    let expires_at = v.get("expires_at")?.as_i64()?;
     Some(Held {
         token: Token::new(v.get("access_token")?.as_str()?).ok()?,
-        expires_at: v.get("expires_at")?.as_i64()?,
+        expires_at,
+        renew_at: v
+            .get("renew_at")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(expires_at - 60),
         grant: kept.to_string(),
         seat: text("seat"),
         session: text("session"),
@@ -955,19 +989,30 @@ fn owned(a: &str, b: &str, c: Option<&str>, d: &str) -> (String, String, Option<
     )
 }
 
-/// Keep a grant-backed profile's exchanged token; a keychain that is off or
-/// refuses it keeps nothing, and the next invocation exchanges again.
-pub async fn held_set(server: &str, profile: &str, session: Option<&str>, held: &Held) {
+/// Keep a grant-backed profile's exchanged token, and read it back. A store
+/// that is off keeps nothing, as asked; one that refuses the token, or does
+/// not answer it, is an error the caller says: the next invocation exchanges
+/// again.
+pub async fn held_set(
+    server: &str,
+    profile: &str,
+    session: Option<&str>,
+    held: &Held,
+) -> Result<()> {
     let kind = store_of(Some(profile));
     if kind == StoreKind::Off {
-        return;
+        return Ok(());
     }
-    let (server, profile, session, _) = owned(server, profile, session, "");
+    let (server, profile, session, grant) = owned(server, profile, session, &held.grant);
     let held = held.clone();
-    let _ = in_store(kind, move |store| {
-        held_set_in(store, &server, &profile, session.as_deref(), &held)
+    in_store(kind, move |store| {
+        held_set_in(store, &server, &profile, session.as_deref(), &held)?;
+        match held_get_in(store, &server, &profile, session.as_deref(), &grant)? {
+            Some(back) if back.token == held.token => Ok(()),
+            _ => bail!("it was written, and reading it back did not answer it"),
+        }
     })
-    .await;
+    .await
 }
 
 /// Drop the token a grant-backed profile holds for one session (its own,
@@ -1004,8 +1049,9 @@ pub async fn held_delete_all(server: &str, profile: &str) -> bool {
     )
 }
 
-/// How long a process waits for another to renew a credential they share.
-const RENEW_WAIT: Duration = Duration::from_secs(60);
+/// How long a process waits for another to renew a credential they share:
+/// longer than a slow server takes to answer.
+const RENEW_WAIT: Duration = Duration::from_secs(180);
 
 /// Held while this process renews the credential an account keeps, so the
 /// processes sharing it renew it once (zaru ITEM-1746). The operating system
@@ -1016,12 +1062,21 @@ pub struct RenewLock {
 
 /// Wait to be the one process renewing `account`'s credential. Whoever holds
 /// the lock reads the store again before renewing: another process may have
-/// done it. None where nothing is stored, where the lock cannot be kept, or
-/// after [`RENEW_WAIT`]: the renewal then goes ahead without it.
-pub async fn renew_lock(profile: Option<&str>, account: &str) -> Option<RenewLock> {
+/// done it. None where nothing is stored or the lock cannot be kept: the
+/// renewal then goes ahead without it. After [`RENEW_WAIT`] it is an error:
+/// going ahead would renew beside the process that still does, and each
+/// renewal ends the one before (zaru ITEM-2079).
+pub async fn renew_lock(profile: Option<&str>, account: &str) -> Result<Option<RenewLock>> {
     if store_of(profile) == StoreKind::Off {
-        return None;
+        return Ok(None);
     }
+    match lock_file(account) {
+        Some(file) => lock_within(file, RENEW_WAIT).await,
+        None => Ok(None),
+    }
+}
+
+fn lock_file(account: &str) -> Option<std::fs::File> {
     let store = FileStore::from_env().ok()?;
     store.ensure_dir().ok()?;
     let mut o = std::fs::OpenOptions::new();
@@ -1031,33 +1086,41 @@ pub async fn renew_lock(profile: Option<&str>, account: &str) -> Option<RenewLoc
         use std::os::unix::fs::OpenOptionsExt as _;
         o.mode(0o600);
     }
-    let file = o.open(store.path(account, "lock")).ok()?;
-    let until = std::time::Instant::now() + RENEW_WAIT;
+    o.open(store.path(account, "lock")).ok()
+}
+
+async fn lock_within(file: std::fs::File, wait: Duration) -> Result<Option<RenewLock>> {
+    let until = std::time::Instant::now() + wait;
     loop {
         match file.try_lock() {
-            Ok(()) => return Some(RenewLock { _file: file }),
+            Ok(()) => return Ok(Some(RenewLock { _file: file })),
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(_) => return None,
+            Err(std::fs::TryLockError::WouldBlock) => bail!(
+                "another carbon process has been renewing the credential this call needs for {} seconds; the call was not sent. Try again.",
+                wait.as_secs()
+            ),
+            Err(_) => return Ok(None),
         }
     }
 }
 
-/// Refresh the profile's sign-in, unless another process just has. Its
-/// refresh token works once: two processes presenting it are a replay, which
-/// ends the whole sign-in.
+/// Refresh the profile's sign-in, unless another process just has: it then
+/// has more than `left` seconds. Its refresh token works once: two processes
+/// presenting it are a replay, which ends the whole sign-in.
 async fn refresh_shared(
     server: &str,
     profile: Option<&str>,
     held: crate::oauth::Grant,
+    left: i64,
 ) -> Result<crate::oauth::Grant> {
-    let _one = renew_lock(profile, &account(server, profile)).await;
+    let _one = renew_lock(profile, &account(server, profile)).await?;
     let grant = match keychain_get(server, profile).await? {
         Some(Stored::Oauth(now_kept)) => now_kept,
         _ => held,
     };
-    if !grant.needs_refresh(crate::oauth::now()) {
+    if !grant.ends_within(left, crate::oauth::now()) {
         return Ok(grant);
     }
     let http = crate::oauth::http()?;
@@ -1071,6 +1134,23 @@ async fn refresh_shared(
 /// Resolve the token for one invocation: `--token-stdin`, then
 /// `CARBON_TOKEN`, then the keychain.
 pub async fn resolve(server: &str, profile: Option<&str>, token_stdin: bool) -> Result<Resolved> {
+    resolve_lasting(
+        server,
+        profile,
+        token_stdin,
+        crate::oauth::REFRESH_SKEW_SECS,
+    )
+    .await
+}
+
+/// [`resolve`], with a sign-in that has `left` seconds or less renewed first.
+/// A renewal that fails before the sign-in's last minute leaves it in use.
+pub async fn resolve_lasting(
+    server: &str,
+    profile: Option<&str>,
+    token_stdin: bool,
+    left: i64,
+) -> Result<Resolved> {
     if token_stdin {
         let token = read_token(&mut std::io::stdin().lock())?;
         return Ok(Resolved {
@@ -1107,8 +1187,17 @@ pub async fn resolve(server: &str, profile: Option<&str>, token_stdin: bool) -> 
             oauth_expires_at: None,
         },
         Ok(Some(Stored::Oauth(grant))) => {
-            let grant = if grant.needs_refresh(crate::oauth::now()) {
-                refresh_shared(server, profile, grant).await?
+            let grant = if grant.ends_within(left, crate::oauth::now()) {
+                match refresh_shared(server, profile, grant.clone(), left).await {
+                    Ok(renewed) => renewed,
+                    Err(_)
+                        if !grant
+                            .ends_within(crate::oauth::REFRESH_SKEW_SECS, crate::oauth::now()) =>
+                    {
+                        grant
+                    }
+                    Err(e) => return Err(e),
+                }
             } else {
                 grant
             };
@@ -1158,15 +1247,56 @@ mod tests {
             super::held_account("https://h.example/api/mcp/", "worker-5", Some("w-renew")),
             "https://h.example/api/mcp#profile=worker-5#session=w-renew#exchanged"
         );
-        let held = super::Held {
-            token: super::Token::new("t").unwrap(),
-            expires_at: 1000,
-            grant: "g".to_string(),
-            seat: None,
-            session: None,
-        };
+        // A token kept before its renewal time was: a minute of margin.
+        let kept = r#"{"access_token":"t","expires_at":1000,"grant":"g"}"#;
+        let held = super::held_from(kept, "g").unwrap();
         assert!(held.fresh(939));
         assert!(!held.fresh(940));
+    }
+
+    // zaru ITEM-2079: tokens that end together renew apart, each before the
+    // credential's own renewal margin; one that cannot be made longer is used
+    // to its end.
+    #[test]
+    fn held_tokens_renew_apart_and_only_when_that_gains_time() {
+        let at = |t: &str, end: i64, before: Option<i64>| {
+            super::held_renew_at(&super::Token::new(t).unwrap(), end, 0, before)
+        };
+        let drawn: std::collections::BTreeSet<i64> =
+            (0..50).map(|n| at(&format!("t-{n}"), 3600, None)).collect();
+        assert!(drawn.len() > 10, "{drawn:?}");
+        assert!(drawn.iter().all(|r| (3300..=3540).contains(r)), "{drawn:?}");
+        assert!(*drawn.first().unwrap() > 3600 - super::EXCHANGE_SKEW_SECS);
+        assert_eq!(at("t", 3600, None), at("t", 3600, None));
+        assert_eq!(at("t", 90, None), 85);
+        assert_eq!(at("t", 250, Some(250)), 245);
+        assert!(at("t", 3600, Some(250)) < 3595);
+    }
+
+    // zaru ITEM-2079: a process that cannot get the lock in time does not
+    // renew beside the one that holds it.
+    #[tokio::test]
+    async fn a_lock_that_stays_held_stops_the_renewal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.lock");
+        let open = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap()
+        };
+        let wait = std::time::Duration::from_millis(120);
+        let first = super::lock_within(open(), wait).await.unwrap();
+        assert!(first.is_some());
+        let e = match super::lock_within(open(), wait).await {
+            Ok(_) => panic!("the lock was taken twice"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("the call was not sent"), "{e}");
+        drop(first);
+        assert!(super::lock_within(open(), wait).await.unwrap().is_some());
     }
 
     /// zaru ITEM-1041: a held token is taken only under the grant it was
@@ -1180,6 +1310,7 @@ mod tests {
         let held = super::Held {
             token: super::Token::new("t").unwrap(),
             expires_at: 1000,
+            renew_at: 900,
             grant: OLD.to_string(),
             seat: Some("worker-5".to_string()),
             session: Some("6f1c2a3b-0000-4000-8000-0000000000d4".to_string()),
@@ -1188,6 +1319,7 @@ mod tests {
         let back = super::held_from(&raw, OLD).expect("taken under its own grant");
         assert_eq!(back.token.expose(), "t");
         assert_eq!(back.expires_at, 1000);
+        assert_eq!(back.renew_at, 900);
         assert_eq!(back.seat.as_deref(), Some("worker-5"));
         assert_eq!(
             back.session.as_deref(),
@@ -1448,6 +1580,7 @@ if [ "$out" = - ]; then printf %s "$r"; else printf %s "$r" >"$out"; fi
         let held = |t: &str| Held {
             token: Token::new(t).unwrap(),
             expires_at: 1000,
+            renew_at: 940,
             grant: "g".to_string(),
             seat: None,
             session: None,

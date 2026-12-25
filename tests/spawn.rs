@@ -53,6 +53,7 @@ async fn spawn_server_with(
         "tokens.end_spawn",
         "tokens.renew",
         "seats.whoami",
+        "sessions.report_usage",
         "items.create",
     ]);
     let revoked = Arc::new(Mutex::new(Vec::new()));
@@ -507,6 +508,69 @@ async fn spawn_ends_the_child_when_the_command_fails_and_answers_its_code() {
         names.iter().filter(|n| *n == "tokens.spawn").count(),
         1,
         "{names:?}"
+    );
+}
+
+/// Carbon Forge ADR-0234 D7 (zaru ITEM-894): the child's harness appends its
+/// usage to the file `CARBON_USAGE_FILE` names, and each line is reported as
+/// the child's own session, with the child's own token. A line that is no
+/// report is skipped by name, and the last line needs no newline once the
+/// command has ended.
+#[tokio::test]
+async fn the_usage_a_child_leaves_is_reported_as_the_child() {
+    let mock = spawn_server(None, 3600).await;
+    let work = tempfile::tempdir().unwrap();
+    let script = work.path().join("usage.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+echo '{"input_tokens":10,"output_tokens":2}' >> "$CARBON_USAGE_FILE"
+echo 'not json' >> "$CARBON_USAGE_FILE"
+printf '%s' '{"input_tokens":3,"output_tokens":1}' >> "$CARBON_USAGE_FILE"
+exit 0
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = script.display().to_string();
+    let (r, _cfg) = carbon(&mock.url, &["spawn", "--seat", "worker-a", "--", &script]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let reports: Vec<Value> = mock
+        .tool_calls()
+        .into_iter()
+        .filter(|(n, _)| n == "sessions.report_usage")
+        .map(|(_, args)| args)
+        .collect();
+    assert_eq!(
+        reports,
+        [
+            json!({"input_tokens": 10, "output_tokens": 2, "workspace": "w-5",
+                   "idempotency_key": format!("spawn-{CHILD_ID}-0")}),
+            json!({"input_tokens": 3, "output_tokens": 1, "workspace": "w-5",
+                   "idempotency_key": format!("spawn-{CHILD_ID}-47")}),
+        ],
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains("usage line at byte 38"),
+        "the skipped line is named: {}",
+        r.stderr
+    );
+    // As the child, and before its token goes.
+    let b = bearers(&mock);
+    let child = format!("Bearer {CHILD}");
+    assert!(
+        b.iter()
+            .filter(|(n, _)| n == "sessions.report_usage")
+            .all(|(_, t)| *t == child),
+        "{b:?}"
+    );
+    assert_eq!(
+        b.last().map(|(n, _)| n.as_str()),
+        Some("tokens.end_spawn"),
+        "{b:?}"
     );
 }
 

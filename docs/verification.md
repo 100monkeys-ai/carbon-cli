@@ -24,8 +24,8 @@ crate's test suite:
 - a commit's object id, its four `Carbon-*` trailers, `Carbon-Manifest` against
   the directory's manifest digest, and its `tree` against the directory's git
   tree id (R7.1–R7.6);
-- a revision (`nn-seal/1`, `nn-seal/2`), changeset or snapshot seal's canonical
-  bytes and seal hash (R2.1, R2.11, R2.12, R2.20, R2.21, R2.23), a tree seal's
+- a revision or changeset (`nn-seal/1`, `nn-seal/2`) or snapshot seal's canonical
+  bytes and seal hash (R2.1, R2.11, R2.12, R2.20 to R2.22b, R2.23), a tree seal's
   `content_hash` against the manifest, `Carbon-Seal` against the seal hash, and
   an Ed25519 signature over the seal bytes with the key id rule (R2.18).
 

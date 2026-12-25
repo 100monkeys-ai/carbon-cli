@@ -197,11 +197,30 @@ impl Marker {
 /// earlier is taken back).
 pub fn write(root: &Path, marker: &Marker) -> Result<()> {
     let dir = root.join(DIR);
+    // zaru ITEM-1868: never through a link, which a tree may hold at
+    // `.carbon` or at the marker's files, so nothing lands outside the copy.
+    if !folder_is_ours(root) {
+        anyhow::bail!(
+            "{} is not a directory of this copy (a link or a file), so no marker is written there",
+            dir.display()
+        );
+    }
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let ignore = dir.join(".gitignore");
+    let file = dir.join(FILE);
+    // A link is refused only where the marker writes: its own file always,
+    // `.gitignore` when the folder is the marker's alone. A `.gitignore`
+    // link beside the tree's own files there is left as it is.
+    if is_link(&file) || (marker.owns_folder() && is_link(&ignore)) {
+        anyhow::bail!(
+            "{} holds a link where the marker writes, so the marker does not write through it",
+            dir.display()
+        );
+    }
     if marker.owns_folder() {
         std::fs::write(&ignore, OWN_GITIGNORE)?;
     } else if !marker.entries.contains_key(&format!("{DIR}/.gitignore"))
+        && !is_link(&ignore)
         && std::fs::read_to_string(&ignore).is_ok_and(|t| t == OWN_GITIGNORE)
     {
         std::fs::remove_file(&ignore)
@@ -209,7 +228,6 @@ pub fn write(root: &Path, marker: &Marker) -> Result<()> {
     }
     let mut text = serde_json::to_string_pretty(marker)?;
     text.push('\n');
-    let file = dir.join(FILE);
     // Written over a read-only copy too: the marker is this CLI's, not the tree's.
     if file.exists() {
         let mut perm = std::fs::metadata(&file)?.permissions();
@@ -219,6 +237,21 @@ pub fn write(root: &Path, marker: &Marker) -> Result<()> {
     }
     std::fs::write(&file, text).with_context(|| format!("cannot write {}", file.display()))?;
     Ok(())
+}
+
+/// Whether `path` is a symbolic link (not followed).
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Whether the marker may be written in `root`: its `.carbon` is a real
+/// directory, or not there yet. A link or a file there is the tree's, and
+/// writing through it would land outside the copy (zaru ITEM-1868).
+pub fn folder_is_ours(root: &Path) -> bool {
+    match std::fs::symlink_metadata(root.join(DIR)) {
+        Ok(meta) => meta.file_type().is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// The nearest marker at or above `start` (a file or a directory): its root
@@ -285,6 +318,82 @@ mod tests {
         assert_eq!(p.expected("docs/x.md"), Expected::Unknown);
         assert!(m.describes("ws", "repos/app") && m.describes("ws", "t1"));
         assert!(!m.describes("other", "repos/app"));
+    }
+
+    /// zaru ITEM-1868: a tree may hold a symlink at `.carbon`; the marker
+    /// is never written through it, so nothing lands outside the copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_is_never_written_through_a_link_at_carbon() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join(".gitignore"), "keep\n").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join(DIR)).unwrap();
+        assert!(!folder_is_ours(root.path()));
+        assert!(write(root.path(), &marker(false, None)).is_err());
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.path().join(".gitignore")).unwrap(),
+            "keep\n"
+        );
+        assert!(!elsewhere.path().join(FILE).exists());
+
+        // A real folder, and none yet, are the marker's.
+        let fresh = tempfile::tempdir().unwrap();
+        assert!(folder_is_ours(fresh.path()));
+        std::fs::create_dir(fresh.path().join(DIR)).unwrap();
+        assert!(folder_is_ours(fresh.path()));
+
+        // A link at the marker's own file is refused too.
+        let linked = tempfile::tempdir().unwrap();
+        std::fs::create_dir(linked.path().join(DIR)).unwrap();
+        let target = elsewhere.path().join("target.txt");
+        std::fs::write(&target, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&target, linked.path().join(DIR).join(FILE)).unwrap();
+        assert!(write(linked.path(), &marker(false, None)).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+    }
+
+    /// A `.gitignore` link the tree holds under `.carbon` beside its own
+    /// files is left as it is, and the marker is written beside it. Where
+    /// the folder is the marker's alone, a link there is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_gitignore_link_of_the_tree_is_left_and_the_marker_written() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("ignore.txt");
+        std::fs::write(&target, "keep\n").unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join(DIR).join(".gitignore");
+        std::fs::create_dir(root.path().join(DIR)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut m = marker(false, None);
+        m.record(&format!("{DIR}/.gitignore"), Some(&"bb".repeat(32)));
+        write(root.path(), &m).unwrap();
+        assert!(root.path().join(DIR).join(FILE).is_file());
+        assert!(is_link(&link));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+
+        // A link the tree does not name is not taken back as the marker's own.
+        let other = tempfile::tempdir().unwrap();
+        let star = elsewhere.path().join("star.txt");
+        std::fs::write(&star, "*\n").unwrap();
+        std::fs::create_dir(other.path().join(DIR)).unwrap();
+        let kept = other.path().join(DIR).join(".gitignore");
+        std::os::unix::fs::symlink(&star, &kept).unwrap();
+        let mut n = marker(false, None);
+        n.record(&format!("{DIR}/pipelines/ci.yaml"), Some(&"cc".repeat(32)));
+        write(other.path(), &n).unwrap();
+        assert!(is_link(&kept));
+        assert!(other.path().join(DIR).join(FILE).is_file());
+
+        // The folder is the marker's alone: a link at its `.gitignore` is refused.
+        let own = tempfile::tempdir().unwrap();
+        std::fs::create_dir(own.path().join(DIR)).unwrap();
+        std::os::unix::fs::symlink(&target, own.path().join(DIR).join(".gitignore")).unwrap();
+        assert!(write(own.path(), &marker(false, None)).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+        assert!(!own.path().join(DIR).join(FILE).exists());
     }
 
     #[test]

@@ -65,6 +65,8 @@ jobs:
           - { target: x86_64-pc-windows-msvc, os: windows-latest, cross: false, exe: carbon.exe }
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -141,13 +143,32 @@ jobs:
           path: out/
           if-no-files-found: error
 
-  crates:
-    name: publish carbon-scm-cli to crates.io
-    # After every target built: a crates.io version can be yanked, never replaced.
-    needs: [version, build]
+  package:
+    name: build the crate as crates.io receives it
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      # The check of ci.yml's package job, on the tagged commit. The crates
+      # job then uploads without building.
+      - name: Build the crate exactly as crates.io would receive it
+        run: |
+          set -euo pipefail
+          cargo package --locked --list
+          cargo package --locked
+
+  crates:
+    name: publish carbon-scm-cli to crates.io
+    # After every target built: a crates.io version can be yanked, never replaced.
+    needs: [version, build, package]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Is this version already on crates.io?
         id: crates
@@ -172,7 +193,8 @@ jobs:
         if: steps.crates.outputs.publish == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
-        run: cargo publish --locked
+        # The package job has built the crate: this step uploads it as it is.
+        run: cargo publish --locked --no-verify
 
   publish:
     name: publish the GitHub Release

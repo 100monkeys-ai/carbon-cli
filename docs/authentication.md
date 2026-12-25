@@ -107,9 +107,15 @@ the server's sentence naming the cap. `auth status` names the label.
 
 The exchanged token is kept in the OS keychain, under the profile's account
 followed by `#exchanged`, or by `#session=<name>#exchanged` for a named session, with its expiry and the grant it was exchanged
-under; it is used while more than a minute is left and the profile still
-names that grant, and exchanged again otherwise. Nothing renews it: there is no
-refresh token. A held token the server refuses is dropped and exchanged for
+under; it is used until one to five minutes before its end, a time drawn for
+each token so that profiles do not all exchange at once, while the profile
+still names that grant, and exchanged again otherwise. Nothing renews it: there
+is no refresh token. It ends no later than the credential it was exchanged
+with, so a via sign-in with six minutes or less left is renewed first; a token
+that an exchange could not make longer is used to its end. Processes that share
+a profile exchange once, the others waiting for it, up to three minutes. A
+token that could not be kept is said on stderr: each call would open a new
+session. A held token the server refuses is dropped and exchanged for
 once. `auth logout` on a grant-backed profile drops the held token (with
 `--session`, that session's only; without it, every session's the profile
 holds) and leaves the via profile signed in.
@@ -147,8 +153,8 @@ Under a grant-backed profile, it mints the child (`tokens.spawn`), makes a
 directory of the child's own (mode 0700), and writes there a CLI config whose
 one profile is the child's and an MCP client config (`.mcp.json`). It runs the
 command with `CARBON_PROFILE`, `CARBON_CONFIG`, `CARBON_MCP_CONFIG`,
-`CARBON_SEAT`, `CARBON_SERVER` and `CARBON_WORKSPACE` in its environment, and
-no `CARBON_TOKEN`. When the command exits, it ends the child
+`CARBON_USAGE_FILE`, `CARBON_SEAT`, `CARBON_SERVER` and `CARBON_WORKSPACE` in
+its environment, and no `CARBON_TOKEN`. When the command exits, it ends the child
 (`tokens.end_spawn`: its seat retired, its token revoked) and removes the
 directory. Its exit code is the command's.
 
@@ -177,6 +183,19 @@ This is how "the MCP config holds only the child's own token" is met: the
 config reaches the child's own token through its broker, and no other
 credential, yours or the session's, is written or passed anywhere the child
 reads. `carbon spawn` never prints a secret, `--debug` included.
+
+`carbon spawn` cannot see what a harness spends. A harness that exposes its
+figures, or a hook of it, appends them to the file `CARBON_USAGE_FILE` names, one
+JSON object a line, as `sessions.report_usage` takes it:
+
+```sh
+echo '{"input_tokens":1200,"output_tokens":300}' >> "$CARBON_USAGE_FILE"
+```
+
+Each line is what was used since the line before. `carbon` reports it as the
+child's own session every five minutes and when the command ends, and says which
+lines it skipped. A child whose `--tools` leave out `sessions.report_usage` is
+refused each report.
 
 `--reach` narrows the child to a workspace, and optionally to one tree path and
 one lane in it (`<uuid>:<tree_path>:<lane>`). `--tools`, `--role-cap viewer`
@@ -288,12 +307,43 @@ stops with exit 1 and says it gave up. Agents that share one profile share its
 token's limit unless each acts in its own session (`--session`, above), whose
 limit is its own.
 
+### A write with no answer
+
+When the connection drops, or a proxy answers in the server's place (HTTP
+500 to 599), nothing says whether a write was done. carbon does not send it
+again. It stops with exit 1, says that the server may have done it, and names
+the call that shows it, such as `carbon call cuts.list` after a cut. A write
+that carried an `idempotency_key` can be sent again with the same key: if the
+first call was done, the server answers that call's result and writes nothing.
+A script that repeats commands should look first in the same way.
+
+### Kept sessions
+
+A token's first call opens an MCP session and asks the server for its tools.
+carbon keeps both, so each later call of that token is one request. They are in
+`<cache dir>/carbon/sessions` (`CARBON_CACHE_DIR` names another), readable by
+you only, and hold no token.
+
+- **One token, one session.** A session is found only by the token, profile,
+  `--session`, server and carbon version that opened it. A server refuses it to
+  any other token.
+- **A session the server ended** is opened again, and the call it refused is
+  sent once more; the server refused it before running it.
+- **The tool list** is asked for again when the server says that a tool's
+  schema changed, when it refuses a call's arguments, when the kept list lacks
+  the tool or argument a command needs, and after 15 minutes. `carbon tools`
+  and `carbon auth status --check` always ask.
+
+Deleting the directory costs only the requests it saves.
+
 ### The file store
 
 On a machine with no desktop session, a keyring daemon that restarts comes
 back locked, and every `carbon` call waits on it until a person unlocks it.
 The file store keeps tokens where nothing locks them. A profile uses it with
-`token_store = "file"` in the config (`carbon config set token_store file`),
+`token_store = "file"` in the config (`carbon config set token_store file`, or
+`--token-store file` when `config profiles create` makes it; a grant-backed
+profile is made with its via profile's setting),
 and every profile does while `CARBON_KEYRING=file` is set.
 
 ```sh

@@ -40,7 +40,9 @@ this CLI's documentation from the record over MCP.
 
 Every command takes `--json`. Errors print `{"error": "..."}` on stdout as
 well as a message on stderr. Exit status: `0` success, `1` error, `2` usage,
-`3` a verification failed.
+`3` a verification failed, `75` the server answered a notice in place of the
+result and carried nothing out: read the notice on stdout, close it with the
+call it gives, and send the same call again. `carbon` does neither by itself.
 
 ```sh
 carbon materialize -t repos/app --cut release-42 ./build --json > build.receipt.json
