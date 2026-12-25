@@ -31,6 +31,13 @@
 #
 # Images: every image is pinned by digest through ghcr.io/100monkeys-ai/mirror:
 #   rust      docker/library/rust 1-slim-bookworm sha256:e7e97f5b…
+# What the steps ask for (zaru ITEM-1939). AEGIS gives a step to whichever
+# server asks first, and three of our four have 2 CPUs and 7 GB and also run
+# production. So the steps run one after the other and never ask for more than
+# 3 GiB and 2 CPUs; cargo starts as many compilers as it is given CPUs. The
+# sizes are estimates, not measured; ITEM-1939 says what each rests on. A
+# compiler that is killed for memory shows as "signal: 9" in cargo's output.
+#
 name: ci
 
 # A cut's candidate runs this, once per candidate (cut.prepared), so what is cut
@@ -61,9 +68,10 @@ spec:
   spec:
     initial_state: START
     states:
-      # Every job needs START, as every GitHub job starts from the event: the
-      # initial state cannot declare needs (AEGIS ADR-015, Update of
-      # 2026-12-19), and a needs state starts once START has ended.
+      # The initial state cannot declare needs (AEGIS ADR-015, Update of
+      # 2026-12-19), and a needs state starts once every state it needs has
+      # succeeded. A failed step holds back the ones after it, and the
+      # run's error names them.
       START:
         kind: Action
         action: update_blackboard
@@ -93,7 +101,7 @@ spec:
           CARBON_KEYRING: 'off'
         volumes:
           - { name: tree, mount_path: /workspace, read_only: true }
-        resources: { cpu: 4000, memory: 8Gi, timeout: 60m }
+        resources: { cpu: 2000, memory: 3Gi, timeout: 60m }
         cache:
           key: cargo-carbon-cli-check
           restore_keys: [cargo-carbon-cli-]
@@ -112,7 +120,7 @@ spec:
       CHECK_WINDOWS:
         kind: ContainerRun
         name: clippy (x86_64-pc-windows-gnu, cross-checked on linux)
-        needs: [START]
+        needs: [VERIFY_PHENOTYPE]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         shell: true
         command:
@@ -131,7 +139,7 @@ spec:
           CARGO_TARGET_DIR: /cache/target
         volumes:
           - { name: tree, mount_path: /workspace, read_only: true }
-        resources: { cpu: 4000, memory: 8Gi, timeout: 60m }
+        resources: { cpu: 2000, memory: 2Gi, timeout: 60m }
         cache:
           key: cargo-carbon-cli-windows
           restore_keys: [cargo-carbon-cli-]
@@ -154,7 +162,7 @@ spec:
       VERIFY_PHENOTYPE:
         kind: ContainerRun
         name: verify the run's tree against its manifest
-        needs: [START]
+        needs: [PACKAGE]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         shell: true
         command:
@@ -176,7 +184,7 @@ spec:
           CARBON_MANIFEST: '{{input.carbon_pipeline.manifest_sha256}}'
         volumes:
           - { name: tree, mount_path: /workspace, read_only: true }
-        resources: { cpu: 4000, memory: 8Gi, timeout: 60m }
+        resources: { cpu: 2000, memory: 3Gi, timeout: 60m }
         cache:
           key: cargo-carbon-cli-release
           restore_keys: [cargo-carbon-cli-]
@@ -190,7 +198,7 @@ spec:
       PACKAGE:
         kind: ContainerRun
         name: package the crate (cargo publish --dry-run)
-        needs: [START]
+        needs: [CHECK]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         shell: true
         command:
@@ -204,7 +212,7 @@ spec:
           CARGO_TARGET_DIR: /cache/target
         volumes:
           - { name: tree, mount_path: /workspace, read_only: true }
-        resources: { cpu: 4000, memory: 8Gi, timeout: 60m }
+        resources: { cpu: 2000, memory: 3Gi, timeout: 60m }
         cache:
           key: cargo-carbon-cli-package
           restore_keys: [cargo-carbon-cli-]
