@@ -144,23 +144,23 @@ fn the_envelope_is_what_carbon_reads() {
     );
 }
 
-/// Every landing and every cut runs ci, with no filter. A lane's patch
-/// starts no run: a lane is run when asked, once it is ready to land
-/// (Jeshua, 2026-12-23, zaru ITEM-1341).
+/// A cut's candidate runs ci, with no filter, so what is cut has been
+/// tested. A lane's patch, a landing and the cut itself start no run: a lane
+/// is run when asked (zaru ITEM-1341).
 #[test]
-fn every_lane_landing_and_cut_starts_a_run() {
+fn only_a_cuts_candidate_starts_a_run_by_itself() {
     let on = key(&ci(), "on")
         .and_then(Value::as_mapping)
         .expect("ci.yaml's on is a mapping")
         .clone();
     let mut events: Vec<&str> = on.keys().map(|k| k.as_str().unwrap()).collect();
     events.sort();
-    assert_eq!(events, ["cut.taken", "lane.landed", "manual"]);
+    assert_eq!(events, ["cut.prepared", "manual"]);
     for (event, filters) in &on {
         let filters = filters.as_mapping().cloned().unwrap_or_default();
         assert!(
             filters.is_empty(),
-            "{} filters {filters:?}: every landing and cut runs ci",
+            "{} filters {filters:?}: every candidate runs ci",
             event.as_str().unwrap()
         );
     }
