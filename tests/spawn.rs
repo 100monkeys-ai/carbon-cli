@@ -574,6 +574,55 @@ exit 0
     );
 }
 
+/// Runs `lines` as a child's command, and answers the input tokens the server
+/// was told of, in order, and what carbon said.
+async fn reported_input(lines: &str) -> (Vec<Value>, String) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mock = spawn_server(None, 3600).await;
+    let work = tempfile::tempdir().unwrap();
+    let script = work.path().join("usage.sh");
+    std::fs::write(&script, format!("#!/bin/sh\n{lines}\nexit 0\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = script.display().to_string();
+    let (r, _cfg) = carbon(&mock.url, &["spawn", "--seat", "worker-a", "--", &script]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let told = mock
+        .tool_calls()
+        .into_iter()
+        .filter(|(n, _)| n == "sessions.report_usage")
+        .map(|(_, args)| args["input_tokens"].clone())
+        .collect();
+    (told, r.stderr)
+}
+
+/// zaru ITEM-2267: carbon makes the usage file and reads that file only,
+/// whatever its name leads to later.
+#[tokio::test]
+async fn only_the_usage_file_carbon_made_is_read() {
+    let (told, said) = reported_input(
+        r#"echo '{"input_tokens":10}' >> "$CARBON_USAGE_FILE"
+echo '{"input_tokens":99}' > "$CARBON_SPAWN_DIR/other"
+ln -sf "$CARBON_SPAWN_DIR/other" "$CARBON_USAGE_FILE""#,
+    )
+    .await;
+    assert_eq!(told, [json!(10)], "{said}");
+}
+
+/// zaru ITEM-2267: one read takes a bounded part of the usage file.
+#[tokio::test]
+async fn a_usage_line_past_the_bound_is_skipped_by_name() {
+    let (told, said) = reported_input(
+        r#"echo '{"input_tokens":10}' >> "$CARBON_USAGE_FILE"
+head -c 1100000 /dev/zero | tr '\0' x >> "$CARBON_USAGE_FILE""#,
+    )
+    .await;
+    assert_eq!(told, [json!(10)], "{said}");
+    assert!(
+        said.contains("from byte 20 on, the usage of child seat worker-a is not reported"),
+        "{said}"
+    );
+}
+
 #[tokio::test]
 async fn a_refused_spawn_runs_nothing() {
     let mock = spawn_server(

@@ -4523,6 +4523,9 @@ pub const MCP_CONFIG_ENV: &str = "CARBON_MCP_CONFIG";
 pub const USAGE_FILE_ENV: &str = "CARBON_USAGE_FILE";
 #[cfg(unix)]
 const USAGE_FILE: &str = "usage.jsonl";
+/// The most bytes one read takes of it.
+#[cfg(unix)]
+const USAGE_READ: u64 = 1024 * 1024;
 
 /// `<uuid>` or `<uuid>:<tree_path>:<lane>`, as `tokens.spawn` takes a workspace.
 #[cfg(unix)]
@@ -4897,6 +4900,7 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
                 a.seat,
                 dir.display()
             );
+            let usage_file = UsageFile::create(&dir.join(USAGE_FILE))?;
             // The child's environment names its profile and files; no
             // credential, the person's, the session's or its own, is in it.
             let mut cmd = tokio::process::Command::new(program);
@@ -4931,7 +4935,7 @@ async fn spawn_cmd(ctx: &Ctx, a: SpawnArgs) -> Result<ExitCode> {
             let mut renew = renew_at(now, expires_in);
             let mut beat = now + SPAWN_HEARTBEAT as i64;
             let mut usage = UsageFile {
-                path: dir.join(USAGE_FILE),
+                file: usage_file,
                 offset: 0,
                 child: token_id.clone(),
                 seat: a.seat.clone(),
@@ -5048,14 +5052,11 @@ struct UsageLine {
     report: std::result::Result<Map<String, Value>, String>,
 }
 
-/// The complete lines of `bytes` from `offset` on, and the offset after them.
+/// The complete lines of `new`, the file's bytes from `offset` on, and the
+/// offset after them.
 /// A line still being written waits for the next read.
 #[cfg(unix)]
-fn usage_lines(bytes: &[u8], offset: u64) -> (Vec<UsageLine>, u64) {
-    let start = usize::try_from(offset)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let new = &bytes[start..];
+fn usage_lines(new: &[u8], offset: u64) -> (Vec<UsageLine>, u64) {
     let Some(end) = new.iter().rposition(|b| *b == b'\n') else {
         return (Vec::new(), offset);
     };
@@ -5078,7 +5079,9 @@ fn usage_lines(bytes: &[u8], offset: u64) -> (Vec<UsageLine>, u64) {
 /// A child's usage file, and how far it was reported.
 #[cfg(unix)]
 struct UsageFile {
-    path: PathBuf,
+    /// Opened before the child ran, and never again by its name: what a child
+    /// puts in its place is not read.
+    file: std::fs::File,
     offset: u64,
     /// The child's first token id, which names its reports' retry keys.
     child: String,
@@ -5087,6 +5090,27 @@ struct UsageFile {
 
 #[cfg(unix)]
 impl UsageFile {
+    /// Make the file, for this user only, before the child runs.
+    fn create(path: &std::path::Path) -> Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("cannot create {}", path.display()))
+    }
+
+    /// The file's bytes from the offset on, [`USAGE_READ`] at most.
+    fn read_new(&mut self) -> std::io::Result<Vec<u8>> {
+        use std::io::{Read as _, Seek as _};
+        self.file.seek(std::io::SeekFrom::Start(self.offset))?;
+        let mut bytes = Vec::new();
+        (&self.file).take(USAGE_READ).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     /// Report what the child appended since the last call, as the child's own
     /// session (Carbon Forge ADR-0234 D7). Each report's idempotency key is
     /// the line's place in the file, so a retry counts once. A line the
@@ -5101,16 +5125,30 @@ impl UsageFile {
         workspace: Option<&str>,
         ended: bool,
     ) {
-        if !std::fs::metadata(&self.path).is_ok_and(|m| m.is_file()) {
-            return;
-        }
-        let Ok(mut bytes) = std::fs::read(&self.path) else {
+        let Ok(mut bytes) = self.read_new() else {
             return;
         };
-        if ended {
+        let full = bytes.len() as u64 == USAGE_READ;
+        if ended && !full {
             bytes.push(b'\n');
         }
-        let (lines, end) = usage_lines(&bytes, self.offset);
+        let (lines, mut end) = usage_lines(&bytes, self.offset);
+        if full && ended {
+            eprintln!(
+                "carbon spawn: from byte {end} on, the usage of child seat {} is not reported: more than {USAGE_READ} bytes were left",
+                self.seat
+            );
+        } else if full && end == self.offset {
+            end += USAGE_READ;
+            eprintln!(
+                "carbon spawn: the usage line at byte {} of child seat {} is longer than {USAGE_READ} bytes; skipped",
+                self.offset, self.seat
+            );
+        }
+        if lines.is_empty() {
+            self.offset = end;
+            return;
+        }
         let token = held.lock().await.0.clone();
         let Ok(client) = quiet_client(ctx, server, token) else {
             return;
@@ -6391,10 +6429,10 @@ mod tests {
         assert!(why.starts_with("is not JSON"), "{why}");
         assert_eq!(lines[3].report.as_ref().unwrap()["output_tokens"], json!(5));
         // The line still being written waits; nothing is read twice.
-        assert_eq!(usage_lines(file, end), (Vec::new(), end));
+        assert_eq!(usage_lines(&file[54..], end), (Vec::new(), end));
         assert_eq!(usage_lines(b"partial", 0), (Vec::new(), 0));
         // A file cut short behind the offset is no panic.
-        assert_eq!(usage_lines(b"x\n", 9), (Vec::new(), 9));
+        assert_eq!(usage_lines(b"", 9), (Vec::new(), 9));
     }
 
     // ITEM-955: `carbon call` acts where its arguments say. The profile's

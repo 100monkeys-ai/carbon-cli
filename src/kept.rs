@@ -98,9 +98,10 @@ impl Store {
 
     pub fn save(&self, kept: &Kept) {
         if let Ok(bytes) = serde_json::to_vec(kept) {
-            self.write(&self.name, &bytes);
+            if self.write(&self.name, &bytes) {
+                self.prune();
+            }
         }
-        self.prune();
     }
 
     /// Keep a tool list; answers its SHA-256, or None when it is not kept.
@@ -114,38 +115,55 @@ impl Store {
         let _ = std::fs::remove_file(self.dir.join(&self.name));
     }
 
-    /// Write a file whole, readable by this user only: a temporary file,
-    /// then renamed over it. Answers whether it is there.
-    fn write(&self, name: &str, bytes: &[u8]) -> bool {
-        use std::io::Write as _;
-        if std::fs::create_dir_all(&self.dir).is_err() {
+    /// Whether the directory is there and is this user's own: a real one, not
+    /// a link, that no one else can enter.
+    fn private_dir(&self) -> bool {
+        if std::fs::create_dir_all(&self.dir).is_err()
+            || !std::fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir())
+        {
             return false;
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+            let private = std::fs::Permissions::from_mode(0o700);
+            if std::fs::set_permissions(&self.dir, private).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Write a file whole, readable by this user only: a new temporary file,
+    /// then renamed over it. Answers whether it is there.
+    fn write(&self, name: &str, bytes: &[u8]) -> bool {
+        use std::io::Write as _;
+        if !self.private_dir() {
+            return false;
         }
         let tmp = self.dir.join(format!(".{name}.{}.tmp", std::process::id()));
         let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
+        o.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
             o.mode(0o600);
         }
-        let written = o
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(bytes))
-            .and_then(|()| std::fs::rename(&tmp, self.dir.join(name)));
+        let Ok(mut f) = o.open(&tmp) else {
+            return false;
+        };
+        let written = f.write_all(bytes);
+        drop(f);
+        let written = written.and_then(|()| std::fs::rename(&tmp, self.dir.join(name)));
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
         written.is_ok()
     }
 
-    /// Remove what no run has written for a day: a token lives an hour or
-    /// so, and each one leaves a file.
+    /// Remove the sessions and tool lists no run has written for a day: a
+    /// token lives an hour or so, and each one leaves a file. Whatever else
+    /// is in the directory stays.
     fn prune(&self) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
@@ -154,14 +172,43 @@ impl Store {
         for entry in entries.flatten() {
             let unused = entry
                 .metadata()
-                .and_then(|m| m.modified())
                 .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok())
                 .and_then(|at| now.duration_since(at).ok())
                 .is_some_and(|age| age > UNUSED);
-            if unused {
+            if unused && is_own(&entry.path()) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+}
+
+/// Whether carbon wrote the file at `path`: its name is a session's or a tool
+/// list's, and its content is what carbon writes under that name.
+fn is_own(path: &Path) -> bool {
+    let Some(name) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    let is_digest = |text: &str, len: usize| {
+        text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let list = name.strip_prefix("tools-");
+    if !list.map_or_else(|| is_digest(name, 32), |sha256| is_digest(sha256, 64)) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    match list {
+        Some(sha256) => sha256_hex(&bytes) == sha256,
+        None => serde_json::from_slice::<Kept>(&bytes)
+            .and_then(|kept| serde_json::to_vec(&kept))
+            .is_ok_and(|written| written == bytes),
     }
 }
 
@@ -216,6 +263,89 @@ mod tests {
         assert_eq!(s.load_tools(&sha), Some(list));
         std::fs::write(tmp.path().join("sessions").join(tools_name(&sha)), b"[]").unwrap();
         assert_eq!(s.load_tools(&sha), None);
+    }
+
+    /// zaru ITEM-2267: after a day the clean-up takes the files carbon wrote,
+    /// told by name and content, and leaves all else in the directory.
+    #[cfg(unix)]
+    #[test]
+    fn the_clean_up_takes_only_what_carbon_wrote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path(), "https://a/api/mcp", "w", "tok-1");
+        let ended = store(tmp.path(), "https://a/api/mcp", "w", "tok-0");
+        ended.save(&kept());
+        let list = [json!({"name": "trees.get"})];
+        let tools = tools_name(&ended.save_tools(&list).unwrap());
+
+        let hex = "0123456789abcdef".repeat(4);
+        let foreign = [
+            "notes.txt".to_string(),
+            "notes.json".to_string(),
+            format!("{}.json", &hex[..32]),
+            tools_name(&hex),
+            format!(".{}.1.tmp", ended.name),
+        ];
+        let theirs = r#"{"session":"mine","listed_at":0,"more":1}"#;
+        for name in &foreign {
+            std::fs::write(s.dir.join(name), theirs).unwrap();
+        }
+        std::fs::create_dir(s.dir.join("folder")).unwrap();
+        let linked = tmp.path().join("linked");
+        std::fs::write(&linked, "as it was").unwrap();
+        std::os::unix::fs::symlink(&linked, s.dir.join("link")).unwrap();
+
+        let days_ago = SystemTime::now() - 2 * UNUSED;
+        let mut all: Vec<&str> = foreign.iter().map(String::as_str).collect();
+        all.extend([ended.name.as_str(), tools.as_str(), "folder", "link"]);
+        for name in &all {
+            let f = std::fs::File::open(s.dir.join(name)).unwrap();
+            f.set_modified(days_ago).unwrap();
+        }
+
+        s.save(&kept());
+
+        assert_eq!(s.load(), Some(kept()));
+        for name in &all {
+            let there = std::fs::symlink_metadata(s.dir.join(name)).is_ok();
+            let own = [ended.name.as_str(), tools.as_str()].contains(name);
+            assert_eq!(there, !own, "{name}");
+        }
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), "as it was");
+    }
+
+    /// zaru ITEM-2267: only a real directory of this user's is used, so a
+    /// link in its place, and what it leads to, stay as they are.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_directory_is_not_used() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&other, tmp.path().join("sessions")).unwrap();
+        let s = store(tmp.path(), "https://a/api/mcp", "w", "tok-1");
+        s.save(&kept());
+        assert_eq!(s.save_tools(&[json!({"name": "trees.get"})]), None);
+        assert_eq!(s.load(), None);
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+        let mode = std::fs::metadata(&other).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_temporary_file_is_not_written_through() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tmp.path().join("other");
+        std::fs::write(&other, "as it was").unwrap();
+        let s = store(tmp.path(), "https://a/api/mcp", "w", "tok-1");
+        std::fs::create_dir(&s.dir).unwrap();
+        let name = format!(".{}.{}.tmp", s.name, std::process::id());
+        std::os::unix::fs::symlink(&other, s.dir.join(name)).unwrap();
+        s.save(&kept());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "as it was");
+        assert_eq!(s.load(), None);
     }
 
     #[cfg(unix)]

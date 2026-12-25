@@ -194,7 +194,8 @@ echo '{"input_tokens":1200,"output_tokens":300}' >> "$CARBON_USAGE_FILE"
 
 Each line is what was used since the line before. `carbon` reports it as the
 child's own session every five minutes and when the command ends, and says which
-lines it skipped. A child whose `--tools` leave out `sessions.report_usage` is
+lines it skipped. It makes the file before the command runs and reads that file
+only, so append to it; a file put in its place is not read. A child whose `--tools` leave out `sessions.report_usage` is
 refused each report.
 
 `--reach` narrows the child to a workspace, and optionally to one tree path and
