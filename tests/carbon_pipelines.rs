@@ -271,6 +271,24 @@ fn the_phenotype_check_compares_a_manifest() {
     }
 }
 
+/// AEGIS renders a value the run lacks as an error text, never as nothing
+/// (its templates are strict). A run may name no manifest digest, so the
+/// digest is read under a guard: VERIFY_PHENOTYPE then finds it empty and
+/// says why it fails, instead of comparing the tree with an error text (zaru
+/// ITEM-1683).
+#[test]
+fn a_run_with_no_manifest_digest_leaves_it_empty() {
+    let states = states();
+    let manifest = states[&Value::String("VERIFY_PHENOTYPE".into())]["env"]["CARBON_MANIFEST"]
+        .as_str()
+        .expect("VERIFY_PHENOTYPE names CARBON_MANIFEST");
+    assert_eq!(
+        manifest,
+        "{{#if input.carbon_pipeline.manifest_sha256}}\
+         {{input.carbon_pipeline.manifest_sha256}}{{/if}}"
+    );
+}
+
 /// The Debian images' apt reads deb.debian.org over http, on port 80, and the
 /// `apt-debian` preset admits deb.debian.org on 443 alone, as TLS (AEGIS
 /// ADR-169 D5): a state that runs apt-get on such an image points apt at

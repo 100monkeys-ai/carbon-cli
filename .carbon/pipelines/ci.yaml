@@ -181,7 +181,9 @@ spec:
             /cache/release/release/carbon seal verify /workspace --manifest "$manifest"
         env:
           CARGO_TERM_COLOR: always
-          CARBON_MANIFEST: '{{input.carbon_pipeline.manifest_sha256}}'
+          # Guarded: AEGIS renders a missing value as an error text, not as
+          # nothing, and a run may name no digest (zaru ITEM-1683).
+          CARBON_MANIFEST: '{{#if input.carbon_pipeline.manifest_sha256}}{{input.carbon_pipeline.manifest_sha256}}{{/if}}'
         volumes:
           - { name: tree, mount_path: /workspace, read_only: true }
         resources: { cpu: 2000, memory: 3Gi, timeout: 60m }
