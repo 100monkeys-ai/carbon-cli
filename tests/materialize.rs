@@ -551,6 +551,35 @@ async fn a_perspective_is_passed_through_and_recorded_in_the_marker() {
     assert_eq!(marker["perspective"], "tests-only", "{marker}");
 }
 
+/// Without `replace`, what stands at the name by the time the copy is placed
+/// stays, also when it was not there at the start.
+#[tokio::test]
+async fn a_folder_that_appears_meanwhile_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    let appears = dir.clone();
+    let manifest = seal::manifest_hash(&[]).unwrap();
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(move |_, _| {
+            common::handler(move |_: &str, _: &Value| {
+                std::fs::create_dir_all(&appears).unwrap();
+                std::fs::write(appears.join("kept.txt"), "kept").unwrap();
+                Reply::Json(json!({
+                    "tree_id": "t-1", "path": "repos/x", "manifest_sha256": manifest,
+                    "entries": [], "next_offset": null, "composition_hash": "c".repeat(64),
+                }))
+            })
+        })
+        .await;
+    let made =
+        materialize::materialize(&session(&mock), &request(), &dir, &Options::default()).await;
+    assert!(made.is_err(), "{made:?}");
+    let kept = std::fs::read_to_string(dir.join("kept.txt")).unwrap();
+    assert_eq!(kept, "kept");
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
 /// zaru ITEM-914: a tree that holds `.carbon/` content of its own, such as the
 /// Carbon pipelines at `.carbon/pipelines/*.yaml`, still gets a materialize
 /// marker, and the marker records those files like any other entry. Its own

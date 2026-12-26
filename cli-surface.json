@@ -2027,6 +2027,24 @@
           "name": "--before",
           "required": false,
           "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--folder",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--ask",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--runs",
+          "required": false,
+          "takes_value": true
         }
       ],
       "command": "carbon mcp proxy",

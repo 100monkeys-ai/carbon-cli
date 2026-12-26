@@ -1084,6 +1084,9 @@ Options:
 - `--helper-types <TYPE=PROFILE>`: Profiles by a helper's type, as `type=profile`, separated by commas
 - `--first <TOOL>`: The tool each agent must call before any other, in each workspace, and again after its context was compacted. This program never calls it by itself
 - `--before <TOOL>`: A tool let through before the one that comes first; repeatable
+- `--folder <FOLDER>`: The one folder where agents write copies of code (default: `carbon` in your home folder). Agents may delete the copies agents wrote there
+- `--ask <BOOL>`: Whether the harness asks you before code lands, is cut, rendered or pushed, or a site is published: `true` (the default) or `false`. With `false`, what the seat may do on the server decides alone
+- `--runs <TOOL>`: The server's tool that lists runs. With it, agents get a tool that waits until a run has ended
 
 ## `carbon changes`
 

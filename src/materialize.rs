@@ -73,6 +73,10 @@ pub struct Options {
     pub concurrency: usize,
     /// Write `.carbon/materialized.json` (ADR-0006 D2).
     pub marker: bool,
+    /// The copy is for the agents of a harness: its marker says so, and no
+    /// symlink that leads out of it is written; the report names each one left
+    /// out.
+    pub for_agents: bool,
 }
 
 impl Default for Options {
@@ -82,6 +86,7 @@ impl Default for Options {
             read_only: false,
             concurrency: 8,
             marker: true,
+            for_agents: false,
         }
     }
 }
@@ -224,6 +229,27 @@ pub fn refuse_entries_under_links(entries: &[Value]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the symlink at `path` leads to a place inside the copy, told from
+/// the two texts alone, so that no link is ever written to find out. `..` is
+/// taken only at the start of a target, where it goes up through the link's
+/// own directories. After a name it would depend on what that name is on the
+/// disk.
+fn leads_inside(path: &str, target: &[u8]) -> bool {
+    let Ok(target) = std::str::from_utf8(target) else {
+        return false;
+    };
+    if target.is_empty() || target.starts_with('/') || target.contains(['\\', ':']) {
+        return false;
+    }
+    let directories = path.split('/').count() - 1;
+    let parts: Vec<&str> = target
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    let ups = parts.iter().take_while(|p| **p == "..").count();
+    ups <= directories && !parts[ups..].contains(&"..")
 }
 
 /// Refuse to create `path` unless its parent, as far as it exists and
@@ -653,14 +679,21 @@ pub async fn materialize(
         return Err(e);
     }
     if opts.marker {
-        if let Err(e) = write_marker(session, req, &staging, &mut report) {
+        if let Err(e) = write_marker(session, req, opts, &staging, &mut report) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e);
         }
     }
 
     if abs.exists() {
-        if let Err(e) = std::fs::remove_dir_all(&abs) {
+        // Without `replace` it was missing or empty at the start, and only
+        // an empty directory goes.
+        let removed = if opts.replace {
+            std::fs::remove_dir_all(&abs)
+        } else {
+            std::fs::remove_dir(&abs)
+        };
+        if let Err(e) = removed {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(anyhow!(e).context(format!("cannot replace {}", abs.display())));
         }
@@ -674,7 +707,13 @@ pub async fn materialize(
 /// commit and reference. A tree's own `.carbon/` content (its pipelines,
 /// say) is recorded like any other entry; only a tree that itself holds the
 /// marker's exact path gets no marker, with a note.
-fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Report) -> Result<()> {
+fn write_marker(
+    session: &Session,
+    req: &Request,
+    opts: &Options,
+    root: &Path,
+    report: &mut Report,
+) -> Result<()> {
     if !crate::marker::folder_is_ours(root) {
         report.notes.push(
             "the tree holds .carbon as a link or a file, so no materialize marker was written; carbon patch from this copy needs --base <revision> or --expect".into(),
@@ -736,6 +775,7 @@ fn write_marker(session: &Session, req: &Request, root: &Path, report: &mut Repo
         manifest_sha256: report
             .manifest_verified
             .then(|| report.manifest_sha256.clone()),
+        for_agents: opts.for_agents,
         entries,
         submodules,
     };
@@ -879,7 +919,9 @@ async fn write_entries(
         set_mode(dest, *exec, opts.read_only)?;
     }
 
-    // Symlinks last, so that no file above is ever written through one.
+    // Symlinks last, so that nothing is ever written through one: no file
+    // above, and no directory, which is why all of theirs are made first.
+    let mut ready = Vec::new();
     for (path, dest, sha, size, target) in links {
         let target = match target {
             Some(t) => t,
@@ -904,10 +946,18 @@ async fn write_entries(
             }
             .into());
         }
+        if opts.for_agents && !leads_inside(&path, &target) {
+            let skipped = format!("{path}: a symlink that may lead out of the copy, not written");
+            report.skipped.push(skipped);
+            continue;
+        }
         ensure_inside(root, &dest)?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        ready.push((target, dest));
+    }
+    for (target, dest) in ready {
         if let Some(note) = make_symlink(&target, &dest)? {
             report.notes.push(note);
         }
@@ -919,6 +969,32 @@ async fn write_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_leads_inside_where_its_text_shows_it() {
+        for (path, target) in [
+            ("near", "a/b.txt"),
+            ("a/up", ".."),
+            ("a/b/c", "./../d"),
+            ("a/b/c", "../../d/./e"),
+        ] {
+            assert!(leads_inside(path, target.as_bytes()), "{path} -> {target}");
+        }
+        for (path, target) in [
+            ("x", ".."),
+            ("x", "../copy/x"),
+            ("a/x", "../../y"),
+            ("x", "/etc/passwd"),
+            ("x", ""),
+            ("x", "C:/y"),
+            ("x", "a\\b"),
+            ("a/l", "b/x/../../y"),
+            ("a/l", "../b/../y"),
+        ] {
+            assert!(!leads_inside(path, target.as_bytes()), "{path} -> {target}");
+        }
+        assert!(!leads_inside("x", &[0xff]));
+    }
 
     #[test]
     fn entry_paths() {

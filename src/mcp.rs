@@ -248,6 +248,12 @@ impl McpError {
         )
     }
 
+    /// True when the server did not take the token at all: a new one may be
+    /// taken. One it knows and refuses the call to (403) stays refused.
+    pub fn is_token_refused(&self) -> bool {
+        matches!(self, McpError::Http { status: 401, .. })
+    }
+
     /// True when the server no longer knows the session the request named, or
     /// no longer speaks the protocol revision it was opened in. It says so
     /// before it reads the request, so the request may be sent again.
@@ -442,6 +448,8 @@ pub struct McpClient {
     renew: Option<Renew>,
     /// The last rider shown on stderr, so a paged read shows it once.
     last_rider: Mutex<Option<String>>,
+    /// The riders kept for [`McpClient::take_riders`], in place of stderr.
+    riders: Option<Mutex<Vec<String>>>,
 }
 
 /// zaru ITEM-1875: a redirect is followed only within the origin the person
@@ -489,6 +497,7 @@ impl McpClient {
             resumed: AtomicBool::new(false),
             renew: None,
             last_rider: Mutex::new(None),
+            riders: None,
         })
     }
 
@@ -508,6 +517,21 @@ impl McpClient {
     pub fn renewing(mut self, renew: Renew) -> Self {
         self.renew = Some(renew);
         self
+    }
+
+    /// Keep the riders for [`McpClient::take_riders`] rather than write them
+    /// to stderr, where an agent behind a harness never sees them.
+    pub fn holding_riders(mut self) -> Self {
+        self.riders = Some(Mutex::default());
+        self
+    }
+
+    /// The riders held since the last call of this, each once.
+    pub fn take_riders(&self) -> Vec<String> {
+        let held = self.riders.as_ref();
+        held.map_or_else(Vec::new, |riders| {
+            std::mem::take(&mut *riders.lock().expect("riders lock"))
+        })
     }
 
     /// Whether an earlier run left this token a session to resume.
@@ -926,6 +950,13 @@ impl McpClient {
     /// stdout, and `--json`, stay the one document the tool answered. The
     /// same rider again, as on each page of one read, is shown once.
     fn show_rider(&self, rider: &str) {
+        if let Some(held) = &self.riders {
+            let mut held = held.lock().expect("riders lock");
+            if !held.iter().any(|r| r == rider) {
+                held.push(rider.to_string());
+            }
+            return;
+        }
         let mut last = self.last_rider.lock().expect("rider lock");
         if last.as_deref() != Some(rider) {
             eprintln!("carbon: {}", crate::output::printable(rider));

@@ -57,6 +57,10 @@ pub struct Marker {
     /// tree with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_sha256: Option<String>,
+    /// The copy was written for the agents of a harness, which may delete it
+    /// (Carbon Forge ADR-0249 D5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_agents: bool,
     /// Entry path to the SHA-256 of its bytes as read (or as this CLI last wrote it).
     pub entries: BTreeMap<String, String>,
     /// Entry path to the submodule link (mode 160000) read there, or written
@@ -254,6 +258,13 @@ pub fn folder_is_ours(root: &Path) -> bool {
     }
 }
 
+/// The marker of the copy at `root` itself. One that does not parse is none.
+pub fn at(root: &Path) -> Option<Marker> {
+    let text = std::fs::read_to_string(root.join(DIR).join(FILE)).ok()?;
+    let m: Marker = serde_json::from_str(&text).ok()?;
+    (m.format == FORMAT).then_some(m)
+}
+
 /// The nearest marker at or above `start` (a file or a directory): its root
 /// and contents. A marker that does not parse is ignored.
 pub fn find(start: &Path) -> Option<(PathBuf, Marker)> {
@@ -266,9 +277,7 @@ pub fn find(start: &Path) -> Option<(PathBuf, Marker)> {
     loop {
         let f = dir.join(DIR).join(FILE);
         if f.is_file() {
-            let text = std::fs::read_to_string(&f).ok()?;
-            let m: Marker = serde_json::from_str(&text).ok()?;
-            return (m.format == FORMAT).then_some((dir, m));
+            return at(&dir).map(|m| (dir, m));
         }
         dir = dir.parent()?.to_path_buf();
     }
@@ -293,6 +302,7 @@ mod tests {
             through: None,
             composition_hash: None,
             manifest_sha256: None,
+            for_agents: false,
             entries: BTreeMap::from([("src/a.rs".to_string(), "aa".repeat(32))]),
             submodules: BTreeMap::new(),
         }

@@ -2,20 +2,27 @@
 //! through it carries `workspace` (ADR-0002 D3); nothing here ever calls
 //! `me.set_current_workspace`, whose pointer every session on a token shares.
 
+use std::rc::Rc;
+
 use serde_json::{Map, Value};
 
 use crate::mcp::{McpClient, McpError};
 
 pub struct Session {
-    pub client: McpClient,
+    pub client: Rc<McpClient>,
     workspace: String,
     instance: Option<String>,
 }
 
 impl Session {
-    pub fn new(client: McpClient, workspace: impl Into<String>, instance: Option<String>) -> Self {
+    /// `client` may be one that other sessions share.
+    pub fn new(
+        client: impl Into<Rc<McpClient>>,
+        workspace: impl Into<String>,
+        instance: Option<String>,
+    ) -> Self {
         Self {
-            client,
+            client: client.into(),
             workspace: workspace.into(),
             instance,
         }

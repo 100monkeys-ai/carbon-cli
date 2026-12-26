@@ -371,6 +371,19 @@ pub struct ProxyArgs {
     /// A tool let through before the one that comes first; repeatable.
     #[arg(long, value_name = "TOOL", requires = "agents")]
     pub before: Vec<String>,
+    /// The one folder where agents write copies of code (default: `carbon` in
+    /// your home folder). Agents may delete the copies agents wrote there.
+    #[arg(long, value_name = "FOLDER", requires = "agents")]
+    pub folder: Option<String>,
+    /// Whether the harness asks you before code lands, is cut, rendered or
+    /// pushed, or a site is published: `true` (the default) or `false`. With
+    /// `false`, what the seat may do on the server decides alone.
+    #[arg(long, value_name = "BOOL", requires = "agents")]
+    pub ask: Option<String>,
+    /// The server's tool that lists runs. With it, agents get a tool that
+    /// waits until a run has ended.
+    #[arg(long, value_name = "TOOL", requires = "agents")]
+    pub runs: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1560,10 +1573,8 @@ impl Ctx {
             ignore_version: ctx.ignore_version,
         })?;
         client.initialize().await?;
-        Ok(crate::agents::Opened {
-            client,
-            renew_at: held.renew_at,
-        })
+        let opened = crate::agents::Opened::new(client, held.renew_at, held.expires_at);
+        Ok(opened)
     }
 
     /// A session in the resolved workspace; refused before any network call
@@ -3362,6 +3373,7 @@ async fn materialize_cmd(ctx: &Ctx, a: MaterializeArgs) -> Result<ExitCode> {
         read_only: a.read_only,
         concurrency: a.jobs,
         marker: !a.no_marker,
+        for_agents: false,
     };
     let report = materialize::materialize(&s, &req, &a.dir, &opts).await?;
     let v = serde_json::to_value(&report)?;
@@ -5419,12 +5431,18 @@ async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
         main,
     };
     let gate = crate::ground_first::GroundFirst::new(given(a.first), a.before);
+    let own = crate::own_tools::OwnTools::new(given(a.folder), given(a.runs));
+    let ask = match given(a.ask).as_deref().map(str::trim) {
+        None | Some("true") => true,
+        Some("false") => false,
+        Some(other) => bail!("--ask is `true` or `false`, not `{other}`"),
+    };
     let ctx = ctx.clone();
     let open: Open = Box::new(move |profile, session| {
         let ctx = ctx.clone();
         Box::pin(async move { ctx.agent_session(profile, session).await })
     });
-    serve(profiles, gate, open).await?;
+    serve(profiles, gate, own, ask, open).await?;
     ok()
 }
 

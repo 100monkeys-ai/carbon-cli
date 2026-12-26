@@ -28,6 +28,7 @@ use tokio::task::{JoinSet, LocalSet};
 use crate::call_owner::{Agent, CallOwners, WAIT};
 use crate::ground_first::{GroundFirst, Started};
 use crate::mcp::{self, McpClient, McpError};
+use crate::own_tools::{self, OwnTools};
 
 /// Where Claude Code puts the id of a tool call, in the call's `_meta`.
 const CALL_ID: &str = "claudecode/toolUseId";
@@ -46,6 +47,28 @@ const NOT_OFFERED: [&str; 3] = [
     "seats_seat_execution",
 ];
 
+/// The server's tools that land, cut, render, push or publish, or have it done:
+/// an import may write a tree onto the trunk, and a remote may take open lanes.
+const LANDING: [&str; 9] = [
+    "lanes_land",
+    "snapshots_cut",
+    "snapshots_revert",
+    "archives_render",
+    "archives_push",
+    "archives_set_remote",
+    "changesets_revert",
+    "imports_start_git",
+    "sites_publish",
+];
+
+/// The server's tools that write code to a lane, or land it at once where the
+/// call names none.
+const LANDING_WITHOUT_A_LANE: [&str; 2] = ["trees_apply_patch", "trees_put"];
+
+/// Tells Claude Code to ask the person before each call of a tool, whatever
+/// else allows it.
+const ASK_THE_PERSON: &str = "anthropic/requiresUserInteraction";
+
 /// Tells Claude Code to hand an answer of up to this many characters to the
 /// agent whole. A longer one it puts in a file and shows the beginning.
 const WHOLE_ANSWER: (&str, u32) = ("anthropic/maxResultSizeChars", 500_000);
@@ -55,6 +78,10 @@ const PROTOCOLS: [&str; 4] = ["2025-06-18", "2025-11-25", "2025-03-26", "2024-11
 
 /// How long calls under way may still take once the harness has gone.
 const LAST_CALLS: Duration = Duration::from_secs(10);
+
+/// How long an agent goes on with a token that is good but due, after no new
+/// one could be had, before this program tries again. In seconds.
+const NEXT_TRY: i64 = 30;
 
 /// A profile agents work under.
 #[derive(Debug, Clone, Default)]
@@ -103,9 +130,21 @@ pub fn types(raw: &str) -> Result<Vec<(String, String)>> {
 
 /// An agent's session with the server.
 pub struct Opened {
-    pub client: McpClient,
+    client: Rc<McpClient>,
     /// When a new token is due, in seconds since 1970.
-    pub renew_at: i64,
+    renew_at: Cell<i64>,
+    /// When the token ends.
+    ends_at: i64,
+}
+
+impl Opened {
+    pub fn new(client: McpClient, renew_at: i64, ends_at: i64) -> Self {
+        Self {
+            client: Rc::new(client.holding_riders()),
+            renew_at: Cell::new(renew_at),
+            ends_at,
+        }
+    }
 }
 
 /// Opens a session under the profile and the session name given.
@@ -124,6 +163,10 @@ struct Proxy {
     owners: CallOwners,
     gate: GroundFirst,
     open: Open,
+    own: OwnTools,
+    /// Whether the person is asked before code lands or is pushed, or a site is
+    /// published.
+    ask: bool,
     /// Tells this run's sessions from those of another.
     run: String,
     helpers: Cell<usize>,
@@ -142,11 +185,36 @@ fn key(agent: &Agent) -> String {
     json!([agent.session, agent.id]).to_string()
 }
 
+/// A tool's name in one form: servers and harnesses write `a.b` or `a_b`.
+fn one_form(tool: &str) -> String {
+    tool.replace('.', "_").to_ascii_lowercase()
+}
+
+/// Whether a call of `tool` lands code at once because it names no lane.
+fn lands_at_once(tool: &str, arguments: &Value) -> bool {
+    let lane = arguments["lane"].as_str().unwrap_or_default();
+    LANDING_WITHOUT_A_LANE.contains(&one_form(tool).as_str())
+        && lane.trim().is_empty()
+        && arguments["dry_run"] != true
+}
+
+/// Puts a word for the harness into the `_meta` of a listed tool.
+fn tell(tool: &mut Value, key: &str, value: Value) {
+    let Some(tool) = tool.as_object_mut() else {
+        return;
+    };
+    let meta = tool.entry("_meta").or_insert_with(|| json!({}));
+    if let Some(meta) = meta.as_object_mut() {
+        meta.insert(key.into(), value);
+    }
+}
+
 fn is_offered(tool: &str) -> bool {
-    let tool = tool.replace('.', "_").to_ascii_lowercase();
+    let tool = one_form(tool);
     !tool.starts_with("tokens_")
         && !NOT_OFFERED.contains(&tool.as_str())
         && !FOR_HOOKS.contains(&tool.as_str())
+        && !own_tools::NAMES.contains(&tool.as_str())
 }
 
 /// The id the harness gave a call. One of another type than text counts as an
@@ -209,40 +277,57 @@ impl Proxy {
     }
 
     /// The session at `place`: the one that is open, or a new one when none
-    /// is, when its token is about to end, or when the server `refused` it.
+    /// is, when its token is about to end, or when the server `refused` it. A
+    /// token that is still good serves on where no new one can be had.
     async fn opened(&self, place: &Place, refused: Option<&Rc<Opened>>) -> Result<Rc<Opened>> {
         let mut held = place.opened.lock().await;
-        if let Some(open) = held.as_ref() {
+        let good = held.clone().filter(|open| {
             let is_refused = refused.is_some_and(|r| Rc::ptr_eq(r, open));
-            if !is_refused && crate::oauth::now() < open.renew_at {
+            !is_refused && crate::oauth::now() < open.ends_at
+        });
+        if let Some(open) = &good {
+            if crate::oauth::now() < open.renew_at.get() {
                 return Ok(open.clone());
             }
         }
         let opening = (self.open)(place.profile.name.clone(), place.session.clone());
-        let open = Rc::new(opening.await?);
-        *held = Some(open.clone());
-        Ok(open)
-    }
-
-    /// Sends one request in the session at `place`, and once more in a new one
-    /// when the server no longer takes the token. It refused it unread.
-    async fn send<T, F, A>(&self, place: &Place, request: F) -> Result<T>
-    where
-        F: Fn(Rc<Opened>) -> A,
-        A: Future<Output = Result<T, McpError>>,
-    {
-        let open = self.opened(place, None).await?;
-        match request(open.clone()).await {
-            Err(e) if e.is_auth() => {
-                let fresh = self.opened(place, Some(&open)).await?;
-                Ok(request(fresh).await?)
+        match (opening.await, good) {
+            (Ok(open), _) => {
+                let open = Rc::new(open);
+                *held = Some(open.clone());
+                Ok(open)
             }
-            answer => Ok(answer?),
+            (Err(_), Some(open)) if crate::oauth::now() < open.ends_at => {
+                open.renew_at.set(crate::oauth::now() + NEXT_TRY);
+                Ok(open)
+            }
+            (Err(e), _) => Err(e),
         }
     }
 
-    /// The server's tools an agent is offered, as the main agent's seat sees
-    /// them; asked for `again`, or once.
+    /// Sends one request in the session at `place`, and once more in a new one
+    /// when the server no longer takes the token: it refused it unread.
+    async fn send<T, F, A>(&self, place: &Place, request: F) -> Result<T>
+    where
+        F: Fn(Rc<Opened>) -> A,
+        A: Future<Output = Result<T>>,
+    {
+        let is_token_refused = |e: &anyhow::Error| {
+            e.downcast_ref::<McpError>()
+                .is_some_and(McpError::is_token_refused)
+        };
+        let open = self.opened(place, None).await?;
+        match request(open.clone()).await {
+            Err(e) if is_token_refused(&e) => {
+                let fresh = self.opened(place, Some(&open)).await?;
+                request(fresh).await
+            }
+            answer => answer,
+        }
+    }
+
+    /// The tools an agent is offered: the server's, as the main agent's seat
+    /// sees them, asked for `again` or once; then this program's own.
     async fn tools(&self, again: bool) -> Result<Rc<Vec<Value>>> {
         let mut held = self.tools.lock().await;
         if let Some(tools) = held.as_ref().filter(|_| !again) {
@@ -251,20 +336,24 @@ impl Proxy {
         let main = self.place(None);
         let mut tools = self
             .send(&main, |open| async move {
-                open.client.list_all("tools/list", "tools").await
+                anyhow::Ok(open.client.list_all("tools/list", "tools").await?)
             })
             .await?;
         tools.retain(|t| t["name"].as_str().is_some_and(is_offered));
-        let is_first = |t: &Value| t["name"].as_str().is_some_and(|n| self.gate.is_first(n));
-        for tool in tools.iter_mut().filter(|t| is_first(t)) {
-            let Some(tool) = tool.as_object_mut() else {
-                continue;
-            };
-            let meta = tool.entry("_meta").or_insert_with(|| json!({}));
-            if let Some(meta) = meta.as_object_mut() {
-                meta.insert(WHOLE_ANSWER.0.into(), json!(WHOLE_ANSWER.1));
+        let runs = self.own.runs().map(one_form);
+        let mut has_runs = false;
+        for tool in &mut tools {
+            let name = tool["name"].as_str().unwrap_or_default().to_string();
+            let form = one_form(&name);
+            has_runs |= runs.as_ref() == Some(&form);
+            if self.gate.is_first(&name) {
+                tell(tool, WHOLE_ANSWER.0, json!(WHOLE_ANSWER.1));
+            }
+            if self.ask && LANDING.contains(&form.as_str()) {
+                tell(tool, ASK_THE_PERSON, json!(true));
             }
         }
+        tools.extend(self.own.described(has_runs));
         let tools = Rc::new(tools);
         *held = Some(tools.clone());
         Ok(tools)
@@ -277,6 +366,34 @@ impl Proxy {
             _ => self.gate.compacted(&key(&Agent::reported(said)?)),
         }
         Ok(())
+    }
+
+    /// One call of a tool of this program's own, answered with what the server
+    /// sent beside its answers.
+    async fn own(&self, tool: &str, place: &Place, arguments: &Value) -> Value {
+        let done = match tool {
+            own_tools::DISCARD => self.own.discard(arguments).await,
+            _ => {
+                self.send(place, |open| async move {
+                    let client = open.client.clone();
+                    match tool {
+                        own_tools::MATERIALIZE => self.own.materialize(client, arguments).await,
+                        _ => self.own.watch(client, arguments).await,
+                    }
+                })
+                .await
+            }
+        };
+        let mut answer = match done {
+            Ok(done) => json!({"content": [{"type": "text", "text": done.to_string()}]}),
+            Err(e) => refusal(&e),
+        };
+        let open = place.opened.lock().await.clone();
+        let riders = open.map_or_else(Vec::new, |open| open.client.take_riders());
+        if let Some(content) = answer["content"].as_array_mut() {
+            content.extend(riders.iter().map(|r| json!({"type": "text", "text": r})));
+        }
+        answer
     }
 
     /// One tool call. With the answer to what comes first, the note that the
@@ -328,6 +445,14 @@ impl Proxy {
             .check(&agent, tool, workspace.as_deref())
             .map_err(|held| anyhow!("{held}"))?;
         let mut arguments = Value::Object(arguments);
+        if own_tools::NAMES.contains(&tool) {
+            return Ok((self.own(tool, &place, &arguments).await, None));
+        }
+        if self.ask && lands_at_once(tool, &arguments) {
+            bail!(
+                "Refused: without `lane` this call lands at once, and the person wants to be asked before anything lands. Name an open lane in `lane`."
+            );
+        }
         let mut started = None;
         if self.gate.is_first(tool) {
             arguments = GroundFirst::arguments(&arguments);
@@ -336,7 +461,7 @@ impl Proxy {
         let answer = self
             .send(&place, |open| {
                 let arguments = arguments.clone();
-                async move { open.client.forward(tool, arguments).await }
+                async move { anyhow::Ok(open.client.forward(tool, arguments).await?) }
             })
             .await?;
         // An error, or a notice in place of the text, is not the text.
@@ -401,8 +526,15 @@ async fn write_line(out: &mut Stdout, message: &Value) -> std::io::Result<()> {
 }
 
 /// Serves the harness on stdin and stdout until it goes. Requests are answered
-/// side by side.
-pub async fn serve(profiles: Profiles, gate: GroundFirst, open: Open) -> Result<()> {
+/// side by side. With `ask`, the harness asks the person before code lands or
+/// is pushed, or a site is published.
+pub async fn serve(
+    profiles: Profiles,
+    gate: GroundFirst,
+    own: OwnTools,
+    ask: bool,
+    open: Open,
+) -> Result<()> {
     let mut run = [0u8; 4];
     getrandom::getrandom(&mut run).map_err(|e| anyhow!("no random name for this run: {e}"))?;
     let proxy = Rc::new(Proxy {
@@ -410,6 +542,8 @@ pub async fn serve(profiles: Profiles, gate: GroundFirst, open: Open) -> Result<
         owners: CallOwners::new(WAIT),
         gate,
         open,
+        own,
+        ask,
         run: hex::encode(run),
         helpers: Cell::new(0),
         places: RefCell::default(),
@@ -485,12 +619,30 @@ mod tests {
             "seats.seat_execution",
             "name_caller",
             "compacted",
+            "materialize",
         ] {
             assert!(!is_offered(tool), "{tool}");
         }
         for tool in ["lanes.land", "grants.check", "seats.get"] {
             assert!(is_offered(tool), "{tool}");
         }
+    }
+
+    #[test]
+    fn code_written_without_a_lane_lands_at_once() {
+        for arguments in [
+            json!({}),
+            json!({"lane": " "}),
+            json!({"lane": 7, "dry_run": "true"}),
+        ] {
+            assert!(lands_at_once("trees.apply_patch", &arguments));
+            assert!(lands_at_once("trees_put", &arguments));
+            assert!(!lands_at_once("pages.apply_patch", &arguments));
+        }
+        let on_a_lane = json!({"lane": "fix/x"});
+        assert!(!lands_at_once("trees.apply_patch", &on_a_lane));
+        let tried = json!({"dry_run": true});
+        assert!(!lands_at_once("trees.apply_patch", &tried));
     }
 
     #[test]

@@ -217,6 +217,14 @@ did what (Carbon Forge ADR-0249):
   workspace, and again after its context was compacted. The program never calls
   it, and never answers a notice, in the agent's place.
 - No agent is offered a tool that makes or ends tokens.
+- Agents get three tools of this program's own. `materialize` writes a read-only
+  copy of a code tree into the folder of `--folder`, `discard` deletes such a
+  copy, and `watch` waits until a run has ended (with `--runs <tool>`). They
+  touch no file outside that folder, and a link that leads out of a copy is not
+  written. A copy you made yourself is never discarded.
+- The harness asks you before a call lands code, cuts, renders, pushes or
+  publishes a site, and a call that would land code without a lane is refused.
+  `--ask false` switches both off. Writing pages is not asked for.
 
 The Claude Code plugin in `repos/carbon-plugin` brings the hooks and starts the
 program.
