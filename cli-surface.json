@@ -2045,6 +2045,12 @@
           "name": "--runs",
           "required": false,
           "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--check",
+          "required": false,
+          "takes_value": false
         }
       ],
       "command": "carbon mcp proxy",

@@ -48,8 +48,10 @@ const NOT_OFFERED: [&str; 3] = [
 ];
 
 /// The server's tools that land, cut, render, push or publish, or have it done:
-/// an import may write a tree onto the trunk, and a remote may take open lanes.
-const LANDING: [&str; 9] = [
+/// an import may write a tree onto the trunk, a remote may take open lanes, and
+/// a pipeline may deploy. An approval may be what a rule still waited for, and a
+/// review can hold one.
+const LANDING: [&str; 15] = [
     "lanes_land",
     "snapshots_cut",
     "snapshots_revert",
@@ -59,6 +61,12 @@ const LANDING: [&str; 9] = [
     "changesets_revert",
     "imports_start_git",
     "sites_publish",
+    "pipelines_run",
+    "pipelines_resume",
+    "lanes_approve",
+    "snapshots_approve",
+    "archives_approve",
+    "clearances_review",
 ];
 
 /// The server's tools that write code to a lane, or land it at once where the
@@ -353,7 +361,13 @@ impl Proxy {
                 tell(tool, ASK_THE_PERSON, json!(true));
             }
         }
-        tools.extend(self.own.described(has_runs));
+        for mut tool in self.own.described(has_runs) {
+            let name = tool["name"].as_str().unwrap_or_default();
+            if self.ask && own_tools::LANDING.contains(&name) {
+                tell(&mut tool, ASK_THE_PERSON, json!(true));
+            }
+            tools.push(tool);
+        }
         let tools = Rc::new(tools);
         *held = Some(tools.clone());
         Ok(tools)
@@ -378,6 +392,9 @@ impl Proxy {
                     let client = open.client.clone();
                     match tool {
                         own_tools::MATERIALIZE => self.own.materialize(client, arguments).await,
+                        own_tools::PATCH => self.own.patch(client, arguments).await,
+                        own_tools::LAND => self.own.land(client, arguments).await,
+                        own_tools::PUBLISH => self.own.publish(client, arguments).await,
                         _ => self.own.watch(client, arguments).await,
                     }
                 })

@@ -233,7 +233,9 @@ verified, so that `carbon lane land` lands only what the copy holds. Nothing eve
 `carbon seal verify` skips the marker; `--no-marker` leaves it out. Only that
 one path is the CLI's: a tree's own `.carbon/` files, such as its pipelines at
 `.carbon/pipelines/*.yaml`, are read, verified and uploaded like any other, and
-`carbon patch` refuses only `.carbon/materialized.json` itself. When the tree
+`carbon patch` refuses only `.carbon/materialized.json` itself. A file the tree
+holds at that path, in its root or in any folder, is not written into the copy:
+it is named under what was skipped, and stays on the record as it is. When the tree
 holds nothing under `.carbon/`, the marker also writes a `.carbon/.gitignore`
 of `*` there, which keeps the folder out of git. `--json`
 prints a receipt (the record's entries, without URLs) you may keep anywhere you

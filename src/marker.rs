@@ -266,7 +266,7 @@ pub fn at(root: &Path) -> Option<Marker> {
 }
 
 /// The nearest marker at or above `start` (a file or a directory): its root
-/// and contents. A marker that does not parse is ignored.
+/// and contents. One behind a link is not the CLI's and is passed over.
 pub fn find(start: &Path) -> Option<(PathBuf, Marker)> {
     let abs = std::path::absolute(start).ok()?;
     let mut dir = if abs.is_dir() {
@@ -276,7 +276,8 @@ pub fn find(start: &Path) -> Option<(PathBuf, Marker)> {
     };
     loop {
         let f = dir.join(DIR).join(FILE);
-        if f.is_file() {
+        let is_real = f.symlink_metadata().is_ok_and(|m| m.is_file());
+        if is_real && folder_is_ours(&dir) {
             return at(&dir).map(|m| (dir, m));
         }
         dir = dir.parent()?.to_path_buf();
@@ -404,6 +405,32 @@ mod tests {
         assert!(write(own.path(), &marker(false, None)).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
         assert!(!own.path().join(DIR).join(FILE).exists());
+    }
+
+    /// The CLI writes no marker through a link, so one found through a link
+    /// is not its own, and the next one above counts.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_behind_a_link_is_not_found() {
+        let copy = tempfile::tempdir().unwrap();
+        let own = marker(false, None);
+        write(copy.path(), &own).unwrap();
+        let mut other = marker(false, None);
+        other.workspace = "other".into();
+        let data = copy.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let text = serde_json::to_string(&other).unwrap();
+        std::fs::write(data.join(FILE), text).unwrap();
+
+        let by_folder = copy.path().join("a");
+        std::fs::create_dir(&by_folder).unwrap();
+        std::os::unix::fs::symlink(&data, by_folder.join(DIR)).unwrap();
+        let by_file = copy.path().join("b");
+        std::fs::create_dir_all(by_file.join(DIR)).unwrap();
+        std::os::unix::fs::symlink(data.join(FILE), by_file.join(DIR).join(FILE)).unwrap();
+        for start in [by_folder, by_file] {
+            assert_eq!(find(&start).unwrap().1, own, "{}", start.display());
+        }
     }
 
     #[test]

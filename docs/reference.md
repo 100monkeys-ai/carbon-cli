@@ -1070,7 +1070,7 @@ carbon mcp [OPTIONS] <COMMAND>
 
 ### `carbon mcp proxy`
 
-An MCP server on stdio that forwards to this server's Carbon MCP endpoint with the token a spawned child's broker holds, asked for on each request, so the harness never holds the secret (Carbon Forge ADR-0234 D6). Runs under a child's profile; the `.mcp.json` that `carbon spawn` writes runs it. With `--agents` it serves all agents of one harness instead (ADR-0249)
+An MCP server on stdio that forwards to this server's Carbon MCP endpoint with the token a spawned child's broker holds, asked for on each request, so the harness never holds the secret (Carbon Forge ADR-0234 D6). Runs under a child's profile; the `.mcp.json` that `carbon spawn` writes runs it. With `--agents` it serves all agents of one harness instead, each in a session of its own
 
 ```text
 carbon mcp proxy [OPTIONS]
@@ -1084,9 +1084,10 @@ Options:
 - `--helper-types <TYPE=PROFILE>`: Profiles by a helper's type, as `type=profile`, separated by commas
 - `--first <TOOL>`: The tool each agent must call before any other, in each workspace, and again after its context was compacted. This program never calls it by itself
 - `--before <TOOL>`: A tool let through before the one that comes first; repeatable
-- `--folder <FOLDER>`: The one folder where agents write copies of code (default: `carbon` in your home folder). Agents may delete the copies agents wrote there
-- `--ask <BOOL>`: Whether the harness asks you before code lands, is cut, rendered or pushed, or a site is published: `true` (the default) or `false`. With `false`, what the seat may do on the server decides alone
+- `--folder <FOLDER>`: The one folder where agents write copies of code, and from which they may take new files (default: `carbon` in your home folder). Agents may delete the copies agents wrote there
+- `--ask <BOOL>`: Whether the harness asks you before code lands, is reviewed, approved, cut, rendered or pushed, a site is published, or a pipeline is started or resumed: `true` (the default) or `false`. With `false`, what the seat may do on the server decides alone
 - `--runs <TOOL>`: The server's tool that lists runs. With it, agents get a tool that waits until a run has ended
+- `--check`: Serve nobody: end at once with exit code 0, which says that this program can serve agents. It reads no token and asks no server
 
 ## `carbon changes`
 

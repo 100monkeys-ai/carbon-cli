@@ -2,7 +2,8 @@ mod common;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use carbon_cli::auth::Token;
 use carbon_cli::materialize::{self, MaterializeError, Options, Request, Selector};
@@ -11,6 +12,7 @@ use carbon_cli::seal::{self, ManifestEntry};
 use carbon_cli::session::Session;
 use common::{CARBON_TOOLS, Mock, Reply, TOKEN, serve_blob_into};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 /// A tree the mock serves through trees.materialize, paged two entries at a time.
 struct Fixture {
@@ -27,6 +29,8 @@ struct Fixture {
     /// Answer another composition hash on every page after the first, as a
     /// lane written to while its pages are read is.
     drift_composition: bool,
+    /// Another server that holds the files, each at its path.
+    files_at: Option<String>,
 }
 
 impl Fixture {
@@ -47,6 +51,7 @@ impl Fixture {
             wrong_manifest: false,
             ignore_through: false,
             drift_composition: false,
+            files_at: None,
         }
     }
 
@@ -77,10 +82,14 @@ impl Fixture {
 
     async fn serve(self) -> (Mock, String) {
         let entries = self.entries();
+        // What lies in the submodule is no part of the tree's own manifest.
+        let in_submodule = |path: &str| path.starts_with("vendor/lib/");
+        let mut own = self.entries();
+        own.retain(|e| !in_submodule(&e.path));
         let manifest = if self.wrong_manifest {
             "f".repeat(64)
         } else {
-            seal::manifest_hash(&entries).unwrap()
+            seal::manifest_hash(&own).unwrap()
         };
         let fixture = Arc::new(self);
         let m2 = manifest.clone();
@@ -102,10 +111,16 @@ impl Fixture {
                             e.sha256.as_ref().unwrap(),
                             &served
                         ));
+                        if let Some(server) = &fixture.files_at {
+                            v["url"] = json!(format!("{server}/{}", e.path));
+                        }
                     } else if e.mode == "120000" {
                         let (_, t) = fixture.symlinks.iter().find(|s| s.0 == e.path).unwrap();
                         v["target"] = json!(t);
                         v["url"] = Value::Null;
+                    }
+                    if in_submodule(&e.path) {
+                        v["within"] = json!("vendor/lib");
                     }
                     wire.push(v);
                 }
@@ -332,6 +347,108 @@ async fn a_sha_mismatch_fails_and_writes_nothing() {
     );
 }
 
+/// Tells when it is dropped.
+struct Dropped(Arc<Notify>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+/// `src/lib.rs` fails while the file of `README.md` is being made and the
+/// server still owes `bin/run`. The failure is told only once that file is
+/// made, or it could turn up after the clean-up. For `bin/run` nobody waits.
+#[test]
+fn a_failed_download_waits_for_a_file_being_made_and_for_no_server() {
+    let making = Arc::new(Notify::new());
+    let asked = Arc::new(Notify::new());
+    let cut_short = Arc::new(Notify::new());
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let open = || {
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+    };
+
+    // This runtime starts a thread only for work on files, and the first such
+    // work is to make README.md. The thread is held before it does that.
+    let held = {
+        let (making, gate) = (making.clone(), gate.clone());
+        let own = std::thread::current().id();
+        move || {
+            if std::thread::current().id() != own {
+                making.notify_one();
+                let shut = gate.0.lock().unwrap();
+                drop(gate.1.wait_while(shut, |open| !*open).unwrap());
+            }
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(held)
+        .build()
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    let run = async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut f = Fixture::standard();
+        f.files_at = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let owed = {
+            let (asked, cut_short) = (asked.clone(), cut_short.clone());
+            move || async move {
+                let _dropped = Dropped(cut_short);
+                asked.notify_one();
+                std::future::pending::<&'static str>().await
+            }
+        };
+        let fails = {
+            let (asked, making) = (asked.clone(), making.clone());
+            move || async move {
+                making.notified().await;
+                asked.notified().await;
+                axum::http::StatusCode::NOT_FOUND
+            }
+        };
+        let app = axum::Router::new()
+            .route("/README.md", axum::routing::get(|| async { "# hello\n" }))
+            .route("/bin/run", axum::routing::get(owed))
+            .route("/src/lib.rs", axum::routing::get(fails));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (mock, _) = f.serve().await;
+        let (session, request, options) = (session(&mock), request(), Options::default());
+        let work = materialize::materialize(&session, &request, &dir, &options);
+        let mut work = std::pin::pin!(work);
+        let early = tokio::select! {
+            biased;
+            outcome = &mut work => Some(outcome),
+            _ = async {
+                cut_short.notified().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            } => None,
+        };
+        open();
+        match early {
+            Some(outcome) => (true, outcome),
+            None => (false, work.await),
+        }
+    };
+    let ended = runtime.block_on(async {
+        let limit = Duration::from_secs(30);
+        tokio::time::timeout(limit, run).await
+    });
+    // Also after a timeout, or the runtime would wait for its thread for ever.
+    open();
+
+    let (early, outcome) = ended.expect("materialize ends");
+    assert!(!early, "it ended while a file was still being made");
+    let error = format!("{:#}", outcome.unwrap_err());
+    assert!(error.contains("src/lib.rs"), "the first failure: {error}");
+    assert!(listing(tmp.path()).is_empty(), "nothing is left behind");
+}
+
 #[tokio::test]
 async fn a_wrong_manifest_digest_fails_before_any_download() {
     let mut f = Fixture::standard();
@@ -549,6 +666,73 @@ async fn a_perspective_is_passed_through_and_recorded_in_the_marker() {
     )
     .unwrap();
     assert_eq!(marker["perspective"], "tests-only", "{marker}");
+}
+
+/// What a tree holds at the marker's path is not written: the file there says
+/// what this copy is, or there is none.
+#[tokio::test]
+async fn a_trees_own_file_at_the_markers_path_is_left_out() {
+    const PATH: &str = ".carbon/materialized.json";
+    let mut fx = Fixture::standard();
+    let own = json!({"format": "carbon-materialized/1", "for_agents": true});
+    fx.files
+        .push((PATH, "100644", own.to_string().into_bytes()));
+    let (mock, _) = fx.serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    for marker in [true, false] {
+        let dir = tmp.path().join(marker.to_string());
+        let options = Options {
+            marker,
+            ..Options::default()
+        };
+        let report = materialize::materialize(&session(&mock), &request(), &dir, &options)
+            .await
+            .unwrap();
+        assert!(report.manifest_verified);
+        assert!(
+            report.skipped.iter().any(|s| s.starts_with(PATH)),
+            "{:?}",
+            report.skipped
+        );
+        let there = std::fs::read_to_string(dir.join(PATH)).ok();
+        assert_eq!(there.is_some(), marker);
+        if let Some(there) = there {
+            let there: Value = serde_json::from_str(&there).unwrap();
+            assert_eq!(there["manifest_sha256"], json!(report.manifest_sha256));
+            assert!(there["for_agents"].is_null(), "{there}");
+            // The record still says that the tree holds the file.
+            assert!(there["entries"][PATH].is_string(), "{there}");
+        }
+    }
+}
+
+/// The same holds deeper in the tree, and in a submodule read with it.
+#[tokio::test]
+async fn a_file_at_a_markers_path_deeper_down_is_left_out_too() {
+    let deep = [
+        "src/.carbon/materialized.json",
+        "vendor/lib/.carbon/materialized.json",
+    ];
+    let mut fx = Fixture::standard();
+    for path in deep.into_iter().chain(["vendor/lib/own.txt"]) {
+        fx.files.push((path, "100644", b"{}".to_vec()));
+    }
+    let (mock, _) = fx.serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("build");
+    let mut req = request();
+    req.recurse = true;
+    let report = materialize::materialize(&session(&mock), &req, &dir, &Options::default())
+        .await
+        .unwrap();
+    for path in deep {
+        assert!(!dir.join(path).exists(), "{path}");
+        let is_named = report.skipped.iter().any(|s| s.starts_with(path));
+        assert!(is_named, "{path}: {:?}", report.skipped);
+    }
+    assert!(dir.join("vendor/lib/own.txt").is_file());
+    // The copy's own marker stands.
+    assert!(dir.join(".carbon/materialized.json").is_file());
 }
 
 /// Without `replace`, what stands at the name by the time the copy is placed

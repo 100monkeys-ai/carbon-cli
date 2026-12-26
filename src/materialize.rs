@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::seal::{self, ManifestEntry};
@@ -442,11 +442,29 @@ struct Job {
     size: u64,
 }
 
-async fn download_to(http: &reqwest::Client, job: &Job) -> Result<()> {
-    let mut resp = http
-        .get(&job.url)
-        .send()
-        .await
+/// Waits for the server, but not once the downloads are stopped. Never wrap
+/// work on files in this: it goes on after its future is dropped.
+async fn unless_stopped<T>(
+    stop: &mut watch::Receiver<bool>,
+    answer: impl Future<Output = T>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = async { drop(stop.wait_for(|stopped| *stopped).await) } => {
+            bail!("stopped, because another download failed")
+        }
+        answer = answer => Ok(answer),
+    }
+}
+
+/// Download one file. When this returns, no work on that file is under way.
+async fn download_to(
+    http: &reqwest::Client,
+    job: &Job,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let resp = unless_stopped(stop, http.get(&job.url).send())
+        .await?
         .with_context(|| format!("fetching {}", job.path))?;
     if !resp.status().is_success() {
         bail!(
@@ -458,27 +476,12 @@ async fn download_to(http: &reqwest::Client, job: &Job) -> Result<()> {
     let mut file = tokio::fs::File::create(&job.dest)
         .await
         .with_context(|| format!("cannot write {}", job.dest.display()))?;
-    let mut hasher = Sha256::new();
-    let mut n: u64 = 0;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .with_context(|| format!("fetching {}", job.path))?
-    {
-        n += chunk.len() as u64;
-        if n > job.size {
-            return Err(MaterializeError::Size {
-                path: job.path.clone(),
-                expected: job.size,
-                actual: n,
-            }
-            .into());
-        }
-        hasher.update(&chunk);
-        file.write_all(&chunk).await?;
-    }
-    file.flush().await?;
-    let actual = hex::encode(hasher.finalize());
+    let received = receive(resp, &mut file, job, stop).await;
+    // `write_all` returns before the bytes are written, so also after a
+    // failure the last write is waited for.
+    let written = file.flush().await;
+    let (actual, n) = received?;
+    written?;
     if actual != job.sha256 {
         return Err(MaterializeError::Digest {
             path: job.path.clone(),
@@ -496,6 +499,34 @@ async fn download_to(http: &reqwest::Client, job: &Job) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+/// Write the answer into `file`; the SHA-256 and the size of what came.
+async fn receive(
+    mut resp: reqwest::Response,
+    file: &mut tokio::fs::File,
+    job: &Job,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<(String, u64)> {
+    let mut hasher = Sha256::new();
+    let mut n: u64 = 0;
+    while let Some(chunk) = unless_stopped(stop, resp.chunk())
+        .await?
+        .with_context(|| format!("fetching {}", job.path))?
+    {
+        n += chunk.len() as u64;
+        if n > job.size {
+            return Err(MaterializeError::Size {
+                path: job.path.clone(),
+                expected: job.size,
+                actual: n,
+            }
+            .into());
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await?;
+    }
+    Ok((hex::encode(hasher.finalize()), n))
 }
 
 fn resolve_url(endpoint: &str, url: &str) -> Result<String> {
@@ -705,8 +736,8 @@ pub async fn materialize(
 /// Write `.carbon/materialized.json` into the staged directory: the tree,
 /// what was read, every top-level file's SHA-256 and every submodule link's
 /// commit and reference. A tree's own `.carbon/` content (its pipelines,
-/// say) is recorded like any other entry; only a tree that itself holds the
-/// marker's exact path gets no marker, with a note.
+/// say) is recorded like any other entry. A file of its own at the marker's
+/// path is recorded too, but [`write_entries`] left it out.
 fn write_marker(
     session: &Session,
     req: &Request,
@@ -717,16 +748,6 @@ fn write_marker(
     if !crate::marker::folder_is_ours(root) {
         report.notes.push(
             "the tree holds .carbon as a link or a file, so no materialize marker was written; carbon patch from this copy needs --base <revision> or --expect".into(),
-        );
-        return Ok(());
-    }
-    if report
-        .entries
-        .iter()
-        .any(|e| crate::marker::is_marker_path(&e.path))
-    {
-        report.notes.push(
-            "the tree holds .carbon/materialized.json itself, so no materialize marker was written; carbon patch from this copy needs --base <revision> or --expect".into(),
         );
         return Ok(());
     }
@@ -790,6 +811,18 @@ fn write_marker(
     Ok(())
 }
 
+/// Whether `path` is the marker's own, or would be in a folder of the tree.
+/// Capitals count as well: some disks take them for the same.
+fn ends_in_a_markers_path(path: &str) -> bool {
+    let path = folded(path);
+    let own = crate::marker::marker_path();
+    path == own || path.ends_with(&format!("/{own}"))
+}
+
+fn left_out(path: &str) -> String {
+    format!("{path}: the tree's own file at the path of carbon's marker, not written")
+}
+
 async fn write_entries(
     session: &Session,
     entries: &[Value],
@@ -813,6 +846,12 @@ async fn write_entries(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        // What stands at a marker's path says what the copy around it is, so
+        // no tree may write it.
+        if ends_in_a_markers_path(&path) {
+            report.skipped.push(left_out(&path));
+            continue;
+        }
         let mode = e
             .get("mode")
             .and_then(Value::as_str)
@@ -880,24 +919,33 @@ async fn write_entries(
     }
 
     let sem = Arc::new(Semaphore::new(opts.concurrency.max(1)));
+    let (stop, stopped) = watch::channel(false);
     let mut set = JoinSet::new();
     for job in jobs {
         let http = http.clone();
         let sem = sem.clone();
+        let mut stop = stopped.clone();
         set.spawn(async move {
-            let _permit = sem.acquire_owned().await?;
-            download_to(&http, &job).await
+            let _permit = unless_stopped(&mut stop, sem.acquire_owned()).await??;
+            download_to(&http, &job, &mut stop).await
         });
     }
+    // After a failure no download begins, and each that has begun is waited
+    // for: the caller deletes the folder, and an aborted task could still make
+    // a file in it.
+    let mut failed = None;
     while let Some(res) = set.join_next().await {
         let outcome = match res {
             Ok(r) => r,
             Err(join) => Err(anyhow!(join)),
         };
         if let Err(e) = outcome {
-            set.abort_all();
-            return Err(e);
+            failed = failed.or(Some(e));
+            stop.send_replace(true);
         }
+    }
+    if let Some(e) = failed {
+        return Err(e);
     }
 
     for (path, dest, sha, size) in via_mcp {
@@ -962,6 +1010,21 @@ async fn write_entries(
             report.notes.push(note);
         }
         report.symlinks += 1;
+    }
+    // Some disks take still other spellings for a marker's path.
+    let folders: std::collections::BTreeSet<&Path> = entries
+        .iter()
+        .filter_map(|e| e.get("path").and_then(Value::as_str))
+        .flat_map(|path| Path::new(path).ancestors().skip(1))
+        .collect();
+    for folder in folders {
+        let path = folder.join(crate::marker::marker_path());
+        let mark = root.join(&path);
+        if crate::marker::folder_is_ours(&root.join(folder)) && mark.symlink_metadata().is_ok() {
+            std::fs::remove_file(&mark)
+                .with_context(|| format!("cannot leave out {}", mark.display()))?;
+            report.skipped.push(left_out(&path.display().to_string()));
+        }
     }
     Ok(())
 }

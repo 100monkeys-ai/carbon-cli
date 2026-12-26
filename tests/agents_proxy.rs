@@ -33,20 +33,52 @@ const TOOLS: &[&str] = &[
     "trees.apply_patch",
     "trees.materialize",
     "pipelines.runs",
+    "pipelines.run",
+    "lanes.approve",
+    "snapshots.approve",
+    "archives.approve",
+    "clearances.review",
+    "pipelines.resume",
+    "clearances.comment",
     "imports.start_git",
     "archives.set_remote",
     "sites.publish",
+    "blobs.put",
+    "snapshots.materialize",
+    "trees.get",
+    "archives.render",
+    "archives.push",
+    "archives.deploy_status",
 ];
-/// The tools of these that land code, have it pushed or make something public.
+/// The tools that land code, approve it, have it pushed, make something public
+/// or let a pipeline start, which may deploy; the program's own with them.
 const LANDS: &[&str] = &[
     "lanes.land",
     "imports.start_git",
     "archives.set_remote",
     "sites.publish",
+    "pipelines.run",
+    "lanes.approve",
+    "snapshots.approve",
+    "archives.approve",
+    "clearances.review",
+    "pipelines.resume",
+    "archives.render",
+    "archives.push",
+    "land",
+    "publish",
 ];
 /// Code in a tree: a file, a link to it, and links that lead out of the copy,
-/// the last one by way of another link.
-const FILES: &[(&str, &str)] = &[("a/b/code.txt", "the code\n")];
+/// the last one by way of another link. And a file of the tree's own at the
+/// path where a copy says what it is.
+const FILES: &[(&str, &str)] = &[
+    (".carbon/materialized.json", OF_THE_TREE),
+    ("a/b/code.txt", "the code\n"),
+];
+const OF_THE_TREE: &str = r#"{"format": "carbon-materialized/1", "workspace": "w-5",
+    "tree": "repos/x", "lane": "fix/x", "partial": false, "for_agents": true,
+    "composition_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "entries": {"a/b/code.txt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}"#;
 const LINKS: &[(&str, &str)] = &[
     ("a/b/up", "../.."),
     ("a/far", "b/x/../../y"),
@@ -109,9 +141,40 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
             handler(move |name, args| match name {
                 "trees.materialize" => Reply::Rider(
                     json!({"tree_id": "t-1", "path": "repos/x", "manifest_sha256": manifest,
-                        "revision_id": 7, "entries": wire, "next_offset": null}),
+                        "revision_id": 7, "entries": wire, "next_offset": null,
+                        "composition_hash": "c".repeat(64)}),
                     json!({"_notices": ["NOTE-2"]}),
                 ),
+                "blobs.put" => Reply::Json(json!({"sha256": args["sha256"]})),
+                "snapshots.materialize" => Reply::Json(json!({
+                    "snapshot_id": "snap-1", "next_offset": null,
+                    "entries": [
+                        {"kind": "tree", "entity_id": "t-1", "path": "repos/x"},
+                        {"kind": "tree", "entity_id": "t-2", "path": "repos/y"},
+                        {"kind": "tree", "entity_id": "t-3", "path": "repos/z"}
+                    ]
+                })),
+                "trees.get" => {
+                    let tree = args["path_or_id"].as_str().unwrap();
+                    let name = tree.replace("repos/", "");
+                    let remote = format!("https://github.com/o/{name}.git");
+                    let mut entries = Vec::new();
+                    if name == "x" {
+                        let pin = "tree:w-5/repos/y@v1";
+                        entries.push(json!({"path": "vendor/y", "mode": "160000", "ref": pin}));
+                    }
+                    Reply::Json(
+                        json!({"archive_remote": {"host": "github", "remote": remote},
+                        "entries": entries, "next_offset": null}),
+                    )
+                }
+                "archives.deploy_status" => {
+                    let job = json!({"state": "done", "pushed_sha": "0f".repeat(20)});
+                    Reply::Json(json!({"runs": [], "push_job": job}))
+                }
+                "archives.push" if args["tree"] == "repos/z" => {
+                    Reply::Error("the remote took none".into())
+                }
                 "pipelines.runs" => {
                     let has_ended = looks.fetch_add(1, Ordering::SeqCst) > 0;
                     let finished_at = has_ended.then_some("2026-12-26T10:00:00Z");
@@ -300,6 +363,12 @@ fn is_refused(answer: &Value) -> bool {
     answer["isError"] == true
 }
 
+/// What one of the program's own tools answered.
+fn told(answer: &Value) -> Value {
+    assert!(!is_refused(answer), "{answer}");
+    serde_json::from_str(text(answer)).unwrap()
+}
+
 /// Each call the server got of `tool`: the token it came with and its arguments.
 fn calls(mock: &Mock, tool: &str) -> Vec<(String, Value)> {
     mock.requests()
@@ -408,11 +477,27 @@ async fn no_agent_is_offered_a_tool_that_makes_tokens_or_moves_what_all_share() 
         "trees.apply_patch",
         "trees.materialize",
         "pipelines.runs",
+        "pipelines.run",
+        "lanes.approve",
+        "snapshots.approve",
+        "archives.approve",
+        "clearances.review",
+        "pipelines.resume",
+        "clearances.comment",
         "imports.start_git",
         "archives.set_remote",
         "sites.publish",
+        "blobs.put",
+        "snapshots.materialize",
+        "trees.get",
+        "archives.render",
+        "archives.push",
+        "archives.deploy_status",
         "materialize",
         "discard",
+        "patch",
+        "land",
+        "publish",
     ];
     assert_eq!(names, offered);
     // The text that comes first is long, and must reach the agent whole.
@@ -631,6 +716,8 @@ async fn a_copy_is_written_into_the_folder_and_only_a_copy_is_deleted() {
     assert_eq!(code, "the code\n");
     let is_there = |name: &str| copy.join(name).symlink_metadata().is_ok();
     assert!(is_there("near") && is_there("a/b/up"));
+    let of_the_tree = "\".carbon/materialized.json: ";
+    assert!(told["skipped"].to_string().contains(of_the_tree), "{told}");
     for out in ["a/far", "out", "root", "through"] {
         assert!(!is_there(out), "{out}");
         let named = format!("\"{out}: ");
@@ -660,6 +747,197 @@ async fn a_copy_is_written_into_the_folder_and_only_a_copy_is_deleted() {
     assert!(!is_refused(&answer), "{answer}");
     assert!(!copy.exists() && own.is_dir());
     assert!(dir.path().join("kept.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_takes_files_from_the_folder_but_none_of_a_copy() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let mut h = Harness::start(dir.path(), &mock.url, &["--folder", &folder]);
+    let tree = json!({"tree": "repos/x", "name": "x", "workspace": "w-5", "lane": "fix/x"});
+    told(&h.call(MAIN, "materialize", tree).await);
+    let inside = |name: &str| Path::new(&folder).join(name);
+    let bytes = [0xff_u8, 0, 1];
+    std::fs::write(inside("new.txt"), "new\n").unwrap();
+    std::fs::write(inside("new.bin"), bytes).unwrap();
+    let secret = dir.path().join("secret.txt");
+    std::fs::write(&secret, "secret").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, inside("leak")).unwrap();
+
+    let patch = |operations: Value| {
+        let mut arguments = json!({"workspace": "w-5", "tree": "repos/x", "lane": "fix/x",
+            "intent": "add", "copy": "x"});
+        arguments["operations"] = operations;
+        arguments
+    };
+    let good = patch(json!([
+        {"op": "upsert", "entry_path": "new.txt", "from_file": "new.txt"},
+        {"op": "upsert", "entry_path": "new.bin", "from_file": "new.bin"},
+        {"op": "remove", "entry_path": "a/b/code.txt"},
+    ]));
+    told(&h.call(MAIN, "patch", good.clone()).await);
+    // The base of each whole entry is what the copy held.
+    let sent = json!({"workspace": "w-5", "path": "repos/x", "lane": "fix/x", "intent": "add",
+    "operations": [
+        {"op": "upsert", "entry_path": "new.txt", "content_text": "new\n"},
+        {"op": "upsert", "entry_path": "new.bin", "sha256": blob_hash(&bytes)},
+        {"op": "remove", "entry_path": "a/b/code.txt"},
+    ],
+    "expected_entries": {
+        "new.txt": null, "new.bin": null, "a/b/code.txt": blob_hash(b"the code\n"),
+    }});
+    assert_eq!(calls(&mock, "trees.apply_patch")[0].1, sent);
+
+    let outside = secret.display().to_string();
+    let mut wrong = Vec::new();
+    for file in [
+        "../secret.txt",
+        "leak",
+        outside.as_str(),
+        "x/a/b/code.txt",
+        "x/near",
+        "none.txt",
+        "",
+    ] {
+        // One good file before it, which is not sent either.
+        wrong.push(patch(json!([
+            {"op": "upsert", "entry_path": "new.bin", "from_file": "new.bin"},
+            {"op": "upsert", "entry_path": "y", "from_file": file},
+        ])));
+    }
+    for operation in [
+        json!({"op": "patch", "entry_path": "y", "from_file": "new.txt"}),
+        json!({"op": "upsert", "entry_path": "y", "from_file": "new.txt", "content_text": "y"}),
+        json!({"op": "upsert", "entry_path": ".carbon/materialized.json", "content_text": "{}"}),
+    ] {
+        wrong.push(patch(json!([operation])));
+    }
+    for (key, value) in [("lane", " "), ("tree", "repos/y"), ("copy", "none")] {
+        let mut other = good.clone();
+        other[key] = json!(value);
+        wrong.push(other);
+    }
+    for arguments in wrong {
+        let answer = h.call(MAIN, "patch", arguments.clone()).await;
+        assert!(is_refused(&answer), "{arguments}: {answer}");
+        assert!(!answer.to_string().contains("secret\""), "{answer}");
+    }
+    assert_eq!(calls(&mock, "trees.apply_patch").len(), 1);
+    assert_eq!(calls(&mock, "blobs.put").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_lands_is_what_was_tested() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let mut h = Harness::start(dir.path(), &mock.url, &["--folder", &folder]);
+    let tree = json!({"tree": "repos/x", "name": "x", "workspace": "w-5", "lane": "fix/x"});
+    told(&h.call(MAIN, "materialize", tree).await);
+    let (of_the_copy, named) = ("c".repeat(64), "d".repeat(64));
+    let land = |lane: &str| json!({"workspace": "w-5", "lane": lane, "intent": "it works"});
+    let with = |lane: &str, key: &str, value: &str| {
+        let mut arguments = land(lane);
+        arguments[key] = json!(value);
+        arguments
+    };
+    let mut both = with("fix/x", "copy", "x");
+    both["composition_hash"] = json!(named);
+    for arguments in [
+        land("fix/x"),
+        both,
+        with("fix/y", "copy", "x"),
+        with("fix/x", "copy", "y"),
+    ] {
+        let answer = h.call(MAIN, "land", arguments).await;
+        assert!(is_refused(&answer), "{answer}");
+    }
+    assert!(calls(&mock, "lanes.land").is_empty());
+
+    told(&h.call(MAIN, "land", with("fix/x", "copy", "x")).await);
+    let by_hash = with("fix/x", "composition_hash", &named);
+    told(&h.call(MAIN, "land", by_hash).await);
+    let sent = calls(&mock, "lanes.land");
+    for ((_, sent), hash) in sent.iter().zip([of_the_copy, named]) {
+        let wanted = json!({"workspace": "w-5", "label": "fix/x", "intent": "it works",
+            "expected_composition_hash": hash});
+        assert_eq!(*sent, wanted);
+    }
+    assert_eq!(sent.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publish_pushes_what_was_named_with_its_remote_and_nothing_else() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &[]);
+    let named = |tree: &str| json!({"tree": format!("repos/{tree}"), "remote": format!("https://github.com/o/{tree}.git")});
+    let publish = |trees: Value| json!({"workspace": "w-5", "cut": "v1", "trees": trees});
+    // `repos/x` pins `repos/y`, which is pushed before it.
+    let other = json!({"tree": "repos/y", "remote": "https://github.com/o/other.git"});
+    let bare = json!({"tree": "repos/y"});
+    for (trees, all) in [
+        (Value::Null, true),
+        (json!([]), true),
+        (json!([named("x")]), false),
+        (json!([named("x"), other]), false),
+        (json!([named("x"), bare]), false),
+    ] {
+        let answer = h.call(MAIN, "publish", publish(trees)).await;
+        assert!(is_refused(&answer), "{answer}");
+        for tree in ["x", "y", "z"] {
+            let remote = format!("https://github.com/o/{tree}.git");
+            let is_told = text(&answer).contains(&remote);
+            assert_eq!(is_told, all || tree != "z", "{tree}: {answer}");
+        }
+    }
+    let wrong = h.call(MAIN, "publish", publish(json!(["repos/x"]))).await;
+    assert!(is_refused(&wrong), "{wrong}");
+    assert!(calls(&mock, "archives.render").is_empty());
+
+    let two = publish(json!([named("x"), named("y")]));
+    let answer = told(&h.call(MAIN, "publish", two).await);
+    assert_eq!(answer["published"][0]["tree"], "repos/y");
+    assert_eq!(answer["published"][1]["tree"], "repos/x");
+    // Where one fails, the agent learns which were pushed before it.
+    let three = publish(json!([named("x"), named("y"), named("z")]));
+    let answer = h.call(MAIN, "publish", three).await;
+    assert!(is_refused(&answer), "{answer}");
+    let said = text(&answer);
+    assert!(said.contains("the remote took none"), "{answer}");
+    let before = "Pushed before that: repos/y, repos/x";
+    assert!(said.contains(before), "{answer}");
+    let pushed = calls(&mock, "archives.push");
+    let trees: Vec<&str> = pushed
+        .iter()
+        .map(|(_, args)| args["tree"].as_str().unwrap())
+        .collect();
+    let wanted = ["repos/y", "repos/x", "repos/y", "repos/x", "repos/z"];
+    assert_eq!(trees, wanted);
+}
+
+/// A harness asks this before it starts the program.
+#[tokio::test]
+async fn whether_it_serves_agents_is_answered_without_a_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let said = Command::new(env!("CARGO_BIN_EXE_carbon"))
+        .args(["mcp", "proxy", "--agents", "--check"])
+        .env_remove("CARBON_TOKEN")
+        .env_remove("CARBON_PROFILE")
+        .env("CARBON_KEYRING", "file")
+        .env("CARBON_TOKEN_DIR", dir.path().join("tokens"))
+        .env("CARBON_CONFIG", &config)
+        .env("CARBON_SERVER", "http://127.0.0.1:9/api/mcp")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(said.status.success(), "{said:?}");
+    assert!(said.stdout.is_empty(), "{said:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

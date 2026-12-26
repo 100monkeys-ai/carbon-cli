@@ -340,7 +340,7 @@ pub enum McpCmd {
     /// each request, so the harness never holds the secret (Carbon Forge
     /// ADR-0234 D6). Runs under a child's profile; the `.mcp.json` that
     /// `carbon spawn` writes runs it. With `--agents` it serves all agents of
-    /// one harness instead (ADR-0249).
+    /// one harness instead, each in a session of its own.
     Proxy(ProxyArgs),
 }
 
@@ -371,19 +371,25 @@ pub struct ProxyArgs {
     /// A tool let through before the one that comes first; repeatable.
     #[arg(long, value_name = "TOOL", requires = "agents")]
     pub before: Vec<String>,
-    /// The one folder where agents write copies of code (default: `carbon` in
-    /// your home folder). Agents may delete the copies agents wrote there.
+    /// The one folder where agents write copies of code, and from which they
+    /// may take new files (default: `carbon` in your home folder). Agents may
+    /// delete the copies agents wrote there.
     #[arg(long, value_name = "FOLDER", requires = "agents")]
     pub folder: Option<String>,
-    /// Whether the harness asks you before code lands, is cut, rendered or
-    /// pushed, or a site is published: `true` (the default) or `false`. With
-    /// `false`, what the seat may do on the server decides alone.
+    /// Whether the harness asks you before code lands, is reviewed, approved,
+    /// cut, rendered or pushed, a site is published, or a pipeline is started
+    /// or resumed: `true` (the default) or `false`. With `false`, what the seat
+    /// may do on the server decides alone.
     #[arg(long, value_name = "BOOL", requires = "agents")]
     pub ask: Option<String>,
     /// The server's tool that lists runs. With it, agents get a tool that
     /// waits until a run has ended.
     #[arg(long, value_name = "TOOL", requires = "agents")]
     pub runs: Option<String>,
+    /// Serve nobody: end at once with exit code 0, which says that this
+    /// program can serve agents. It reads no token and asks no server.
+    #[arg(long, requires = "agents")]
+    pub check: bool,
 }
 
 #[derive(Debug, Args)]
@@ -3445,7 +3451,7 @@ async fn blob_cmd(ctx: &Ctx, cmd: BlobCmd) -> Result<ExitCode> {
 
 // ------------------------------------------------------------------ patch
 
-async fn put_blob(s: &Session, bytes: &[u8]) -> Result<String> {
+pub(crate) async fn put_blob(s: &Session, bytes: &[u8]) -> Result<String> {
     let sha = crate::seal::sha256_hex(bytes);
     let v = s
         .call(
@@ -3490,7 +3496,7 @@ pub fn parse_expect(spec: &str) -> Result<(String, Option<String>)> {
 }
 
 /// The whole-entry path an operation replaces, removes or moves (ADR-0006 D1).
-fn whole_entry_path(op: &Value) -> Option<&str> {
+pub(crate) fn whole_entry_path(op: &Value) -> Option<&str> {
     match op.get("op").and_then(Value::as_str) {
         Some("upsert" | "remove" | "move") => op.get("entry_path").and_then(Value::as_str),
         _ => None,
@@ -5407,6 +5413,9 @@ async fn mcp_proxy_cmd(ctx: &Ctx) -> Result<ExitCode> {
 /// `carbon mcp proxy --agents` (Carbon Forge ADR-0249 D1).
 async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
     use crate::agents::{Open, Profile, Profiles, serve, types};
+    if a.check {
+        return ok();
+    }
     if ctx.token_stdin {
         bail!(
             "--agents reads the harness's messages from stdin, so it can't take a token from there: sign in with `carbon auth login`."
@@ -5881,8 +5890,8 @@ fn outcome_of(v: &Value) -> Outcome {
 
 /// A tree of a cut, as `carbon archive publish` reads it at the cut.
 struct CutTree {
-    /// Whether it has an archive remote to push to.
-    remote: bool,
+    /// The archive remote it is pushed to, where it has one.
+    remote: Option<String>,
     /// The trees of the cut its submodule links pin, by path.
     pins: Vec<String>,
 }
@@ -5937,10 +5946,10 @@ async fn trees_of_cut(s: &Session, cut: &str) -> Result<(String, Vec<(String, St
     Ok((snapshot, trees))
 }
 
-/// `tree` at the snapshot `snap`: whether it has an archive remote, and the
+/// `tree` at the snapshot `snap`: its archive remote, if any, and the
 /// trees of `held`, the cut's, that its submodule links pin.
 async fn read_at_cut(s: &Session, tree: &str, snap: &str, held: &[String]) -> Result<CutTree> {
-    let mut remote = false;
+    let mut remote = None;
     let mut pins: Vec<String> = Vec::new();
     let mut offset = 0;
     loop {
@@ -5950,7 +5959,10 @@ async fn read_at_cut(s: &Session, tree: &str, snap: &str, held: &[String]) -> Re
         }
         let page = s.call("trees.get", args).await?;
         if offset == 0 {
-            remote = page.get("archive_remote").is_some_and(|r| !r.is_null());
+            remote = page
+                .get("archive_remote")
+                .filter(|r| !r.is_null())
+                .map(|r| r["remote"].as_str().unwrap_or_default().to_string());
         }
         let entries = page.get("entries").and_then(Value::as_array);
         for e in entries.into_iter().flatten() {
@@ -6056,114 +6068,10 @@ async fn publish_cmd(
         trees
     };
     let s = ctx.session().await?;
-    let (snap, held) = trees_of_cut(&s, &cut)
-        .await
-        .with_context(|| format!("reading the trees of cut {cut}; nothing was pushed"))?;
-    // A tree named by its id is its path in the cut, as links name it.
-    let named: Vec<String> = named
-        .into_iter()
-        .map(|n| match held.iter().find(|(id, _)| *id == n) {
-            Some((_, path)) => path.clone(),
-            None => n,
-        })
-        .collect();
-    let all = named.is_empty();
-    let paths: Vec<String> = held.iter().map(|(_, p)| p.clone()).collect();
-    let mut queue = if all { paths.clone() } else { named.clone() };
-    let starts = queue.clone();
-    let mut read: Vec<(String, CutTree)> = Vec::new();
-    while let Some(t) = queue.pop() {
-        if read.iter().any(|(p, _)| *p == t) {
-            continue;
-        }
-        let c = read_at_cut(&s, &t, &snap, &paths)
-            .await
-            .with_context(|| format!("reading {t} at cut {cut}; nothing was pushed"))?;
-        queue.extend(c.pins.iter().cloned());
-        read.push((t, c));
-    }
-    // With no tree named, a tree with no archive remote is left out, unless a
-    // tree that is published pins it: then its push is refused, naming it.
-    let remote = |t: &str| read.iter().any(|(p, c)| p == t && c.remote);
-    let roots: Vec<String> = starts.into_iter().filter(|t| !all || remote(t)).collect();
-    let plan = pinned_first(&roots, &read);
-    for t in &plan {
-        let pins = pins_of(&read, t);
-        if !pins.is_empty() {
-            eprintln!(
-                "{}",
-                output::printable(&format!("{t} pins {}: published first", pins.join(", ")))
-            );
-        }
-    }
+    let plan = publish_plan(&s, &cut, named).await?;
     let mut published = Vec::new();
-    let mut pushed: Vec<String> = Vec::new();
-    // Each push as last read, for the closing report.
-    let mut pushes: Vec<String> = Vec::new();
-    let mut priors: Vec<(Vec<String>, bool)> = Vec::new();
-    for tree in &plan {
-        let r = s
-            .call("archives.render", json!({"tree": tree, "cut": cut}))
-            .await
-            .map_err(|e| {
-                anyhow!(e).context(format!(
-                    "rendering {tree} at cut {cut}; nothing was pushed for it"
-                ))
-            })?;
-        let commit = r.get("commit_sha1").and_then(Value::as_str).unwrap_or("-");
-        eprintln!(
-            "{tree}: rendered cut {cut} as commit {}",
-            &commit[..commit.len().min(12)]
-        );
-        // The deploy before this push: the commit its remote holds, and the
-        // runs the commit already has (--wait must not report those).
-        let checked = all || !named.contains(tree);
-        let before = if wait.wait || checked {
-            deploy_status(&s, tree, &cut).await.ok()
-        } else {
-            None
-        };
-        if checked && before.as_ref().and_then(pushed_sha) == Some(commit) {
-            eprintln!(
-                "{tree}: its remote already holds commit {}, so it is not pushed",
-                &commit[..commit.len().min(12)]
-            );
-            let mut entry = json!({"tree": tree, "cut": cut, "render": r, "push": null});
-            entry["skipped"] = json!("already_on_remote");
-            published.push(entry);
-            continue;
-        }
-        let prior: Vec<String> = before
-            .as_ref()
-            .filter(|_| wait.wait)
-            .map(|v| deploy::runs(v).into_iter().map(|r| r.id).collect())
-            .unwrap_or_default();
-        let prior_ok = before
-            .as_ref()
-            .is_some_and(|v| Phase::of(v) == Phase::Success);
-        if !prior.is_empty() {
-            eprintln!(
-                "{tree}: commit {} was pushed before; only runs this push starts count",
-                &commit[..commit.len().min(12)]
-            );
-        }
-        priors.push((prior, prior_ok));
-        for p in pins_of(&read, tree).iter().filter(|p| pushed.contains(p)) {
-            await_push(&s, p, &cut, &wait).await?;
-            if let Some(i) = pushed.iter().position(|t| t == p) {
-                pushes[i] = "push done".into();
-            }
-        }
-        let p = s
-            .call("archives.push", json!({"tree": tree}))
-            .await
-            .map_err(|e| anyhow!(e).context(format!("pushing {tree}")))?;
-        let words = queued_push(&p);
-        eprintln!("{tree}: {}", output::printable(&words));
-        pushes.push(words);
-        published.push(json!({"tree": tree, "cut": cut, "render": r, "push": p}));
-        pushed.push(tree.clone());
-    }
+    let done = render_and_push(&s, &cut, &plan, &wait, &mut published).await?;
+    let (pushed, pushes, priors) = (done.pushed, done.pushes, done.priors);
     if wait.wait {
         let targets = pushed
             .iter()
@@ -6197,6 +6105,176 @@ async fn publish_cmd(
         out
     });
     ok()
+}
+
+/// The pushes a publish queued.
+pub(crate) struct Pushes {
+    /// The trees pushed, in order.
+    pushed: Vec<String>,
+    /// Each push as last read, for the closing report.
+    pushes: Vec<String>,
+    /// The runs each tree's commit already had, and whether all succeeded.
+    priors: Vec<(Vec<String>, bool)>,
+}
+
+/// What a publish of a cut would push.
+pub(crate) struct PublishPlan {
+    /// The trees, each after those it pins.
+    trees: Vec<String>,
+    /// The trees pushed also where their remote holds the cut already.
+    pub(crate) anyway: Vec<String>,
+    read: Vec<(String, CutTree)>,
+}
+
+impl PublishPlan {
+    /// Each tree with its remote, in the order of the pushes.
+    pub(crate) fn remotes(&self) -> Vec<(String, Option<String>)> {
+        let remote = |tree: &String| {
+            let found = self.read.iter().find(|(path, _)| path == tree);
+            found.and_then(|(_, at_cut)| at_cut.remote.clone())
+        };
+        let trees = self.trees.iter();
+        trees.map(|t| (t.clone(), remote(t))).collect()
+    }
+}
+
+/// Reads what a publish of the trees `named`, or of all of the cut's, would
+/// push, as [`publish_cmd`] says. Nothing is rendered.
+pub(crate) async fn publish_plan(
+    s: &Session,
+    cut: &str,
+    named: Vec<String>,
+) -> Result<PublishPlan> {
+    let (snap, held) = trees_of_cut(s, cut)
+        .await
+        .with_context(|| format!("reading the trees of cut {cut}; nothing was pushed"))?;
+    // A tree named by its id is its path in the cut, as links name it.
+    let named: Vec<String> = named
+        .into_iter()
+        .map(|n| match held.iter().find(|(id, _)| *id == n) {
+            Some((_, path)) => path.clone(),
+            None => n,
+        })
+        .collect();
+    let all = named.is_empty();
+    let paths: Vec<String> = held.iter().map(|(_, p)| p.clone()).collect();
+    let mut queue = if all { paths.clone() } else { named.clone() };
+    let starts = queue.clone();
+    let mut read: Vec<(String, CutTree)> = Vec::new();
+    while let Some(t) = queue.pop() {
+        if read.iter().any(|(p, _)| *p == t) {
+            continue;
+        }
+        let c = read_at_cut(s, &t, &snap, &paths)
+            .await
+            .with_context(|| format!("reading {t} at cut {cut}; nothing was pushed"))?;
+        queue.extend(c.pins.iter().cloned());
+        read.push((t, c));
+    }
+    // With no tree named, a tree with no archive remote is left out, unless a
+    // tree that is published pins it: then its push is refused, naming it.
+    let remote = |t: &str| read.iter().any(|(p, c)| p == t && c.remote.is_some());
+    let roots: Vec<String> = starts.into_iter().filter(|t| !all || remote(t)).collect();
+    Ok(PublishPlan {
+        trees: pinned_first(&roots, &read),
+        anyway: named,
+        read,
+    })
+}
+
+/// Renders `cut` and queues the pushes of `plan`. Each tree done is added to
+/// `published`, so that the caller knows them where a later one fails.
+pub(crate) async fn render_and_push(
+    s: &Session,
+    cut: &str,
+    plan: &PublishPlan,
+    wait: &WaitArgs,
+    published: &mut Vec<Value>,
+) -> Result<Pushes> {
+    for t in &plan.trees {
+        let pins = pins_of(&plan.read, t);
+        if !pins.is_empty() {
+            eprintln!(
+                "{}",
+                output::printable(&format!("{t} pins {}: published first", pins.join(", ")))
+            );
+        }
+    }
+    let mut pushed: Vec<String> = Vec::new();
+    // Each push as last read, for the closing report.
+    let mut pushes: Vec<String> = Vec::new();
+    let mut priors: Vec<(Vec<String>, bool)> = Vec::new();
+    for tree in &plan.trees {
+        let r = s
+            .call("archives.render", json!({"tree": tree, "cut": cut}))
+            .await
+            .map_err(|e| {
+                anyhow!(e).context(format!(
+                    "rendering {tree} at cut {cut}; nothing was pushed for it"
+                ))
+            })?;
+        let commit = r.get("commit_sha1").and_then(Value::as_str).unwrap_or("-");
+        eprintln!(
+            "{tree}: rendered cut {cut} as commit {}",
+            &commit[..commit.len().min(12)]
+        );
+        // The deploy before this push: the commit its remote holds, and the
+        // runs the commit already has (--wait must not report those).
+        let checked = !plan.anyway.contains(tree);
+        let before = if wait.wait || checked {
+            deploy_status(s, tree, cut).await.ok()
+        } else {
+            None
+        };
+        if checked && before.as_ref().and_then(pushed_sha) == Some(commit) {
+            eprintln!(
+                "{tree}: its remote already holds commit {}, so it is not pushed",
+                &commit[..commit.len().min(12)]
+            );
+            let mut entry = json!({"tree": tree, "cut": cut, "render": r, "push": null});
+            entry["skipped"] = json!("already_on_remote");
+            published.push(entry);
+            continue;
+        }
+        let prior: Vec<String> = before
+            .as_ref()
+            .filter(|_| wait.wait)
+            .map(|v| deploy::runs(v).into_iter().map(|r| r.id).collect())
+            .unwrap_or_default();
+        let prior_ok = before
+            .as_ref()
+            .is_some_and(|v| Phase::of(v) == Phase::Success);
+        if !prior.is_empty() {
+            eprintln!(
+                "{tree}: commit {} was pushed before; only runs this push starts count",
+                &commit[..commit.len().min(12)]
+            );
+        }
+        priors.push((prior, prior_ok));
+        for p in pins_of(&plan.read, tree)
+            .iter()
+            .filter(|p| pushed.contains(p))
+        {
+            await_push(s, p, cut, wait).await?;
+            if let Some(i) = pushed.iter().position(|t| t == p) {
+                pushes[i] = "push done".into();
+            }
+        }
+        let p = s
+            .call("archives.push", json!({"tree": tree}))
+            .await
+            .map_err(|e| anyhow!(e).context(format!("pushing {tree}")))?;
+        let words = queued_push(&p);
+        eprintln!("{tree}: {}", output::printable(&words));
+        pushes.push(words);
+        published.push(json!({"tree": tree, "cut": cut, "render": r, "push": p}));
+        pushed.push(tree.clone());
+    }
+    Ok(Pushes {
+        pushed,
+        pushes,
+        priors,
+    })
 }
 // ------------------------------------------------------------------ seal
 

@@ -1,12 +1,14 @@
 //! The tools `carbon mcp proxy --agents` has of its own, beside the server's
 //! (Carbon Forge ADR-0249 D4). They do what an agent without a shell can't do
 //! through the server alone: `materialize` writes a copy of a code tree into
-//! one folder of the person's, `discard` deletes such a copy, and `watch`
-//! waits for a run.
+//! one folder of the person's, `discard` deletes such a copy, `patch` changes
+//! code on a lane and takes new files from the folder, `land` lands what was
+//! tested, `publish` pushes a cut, and `watch` waits for a run.
 //!
 //! Every file they touch is inside that folder. A copy's name is one plain
-//! name, never a path, and a copy holds no link that leads out of it. The
-//! person names the folder when the program starts; no agent can change it.
+//! name, never a path, and a copy holds no link that leads out of it. No file
+//! of a copy is sent back: code is changed on the lane. The person names the
+//! folder when the program starts; no agent can change it.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -15,18 +17,25 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
-use crate::marker;
+use crate::cli::{WaitArgs, publish_plan, put_blob, render_and_push, whole_entry_path};
+use crate::marker::{self, Expected, Marker};
 use crate::materialize::{self, Options, Request, Selector};
 use crate::mcp::McpClient;
+use crate::patch::{self, Content};
 use crate::session::Session;
 
 pub const MATERIALIZE: &str = "materialize";
 pub const DISCARD: &str = "discard";
+pub const PATCH: &str = "patch";
+pub const LAND: &str = "land";
+pub const PUBLISH: &str = "publish";
 pub const WATCH: &str = "watch";
-pub const NAMES: [&str; 3] = [MATERIALIZE, DISCARD, WATCH];
+pub const NAMES: [&str; 6] = [MATERIALIZE, DISCARD, PATCH, LAND, PUBLISH, WATCH];
+/// Those of them that land code or push it.
+pub const LANDING: [&str; 2] = [LAND, PUBLISH];
 
 /// The folder for copies where the person names none.
 const DEFAULT_FOLDER: &str = "~/carbon";
@@ -37,6 +46,8 @@ const MOST_SECS: f64 = 600.0;
 const LOOK_SECS: u64 = 5;
 /// The newest runs `watch` looks through.
 const RUNS: u32 = 200;
+/// How long `publish` waits for the push of a tree that another one pins.
+const PINNED: Duration = Duration::from_secs(300);
 
 pub struct OwnTools {
     /// As the person wrote it.
@@ -126,6 +137,53 @@ fn make_folder(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
 }
 
+/// The marker of the copy at `place`, where `materialize` wrote it for agents.
+fn copy_at(place: &Path) -> Option<Marker> {
+    let is_dir = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let mark = place.join(marker::DIR);
+    let is_marked = mark
+        .join(marker::FILE)
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file());
+    if !(is_dir(place) && is_dir(&mark) && is_marked) {
+        return None;
+    }
+    marker::at(place).filter(|m| m.for_agents)
+}
+
+/// The file `named` in `folder`, with every link followed. One outside the
+/// folder is refused in the same words as one that is not there: what else is
+/// on the disk is not told.
+fn file_in(folder: &Folder, named: &str) -> Result<PathBuf> {
+    let file = folder.real.join(named).canonicalize().ok();
+    let Some(file) = file.filter(|f| f.starts_with(&folder.real) && f.is_file()) else {
+        bail!("Refused: there is no file `{named}` in the folder for copies.");
+    };
+    let mut above = file
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(&folder.real));
+    let is_copy = |dir: &Path| {
+        let mark = dir.join(marker::DIR).join(marker::FILE);
+        mark.symlink_metadata().is_ok()
+    };
+    if above.any(is_copy) {
+        bail!(
+            "Refused: `{named}` is part of a copy, and a copy is never sent back. Change the code on the lane with operations of `patch`."
+        );
+    }
+    Ok(file)
+}
+
+/// Hands on what the agent gave under `keys`, as it is.
+fn hand_on(sent: &mut Value, arguments: &Value, keys: &[&str]) {
+    for key in keys {
+        if !arguments[*key].is_null() {
+            sent[*key] = arguments[*key].clone();
+        }
+    }
+}
+
 /// A session for one call: in the workspace, and the instance, it names.
 fn session(client: Rc<McpClient>, arguments: &Value) -> Result<Session> {
     let workspace = required(arguments, "workspace")?;
@@ -164,6 +222,24 @@ impl OwnTools {
         let workspace = text("The workspace, by its id or its name.");
         let instance = text("The instance a workspace's name is looked up in.");
         let name = text("The copy's name: one plain name, not a path.");
+        let key =
+            text("Send a call that got no answer again with the same key: nothing is done twice.");
+        let waits = json!({
+            "type": "object",
+            "description": "Only where the server asks for it. It goes to the person who decides.",
+        });
+        let operation = json!({
+            "op": {"type": "string", "enum": ["patch", "upsert", "remove", "move"]},
+            "entry_path": text("The file's path in the tree."),
+            "old_string": text("patch: the text to replace. It must be there once, unless `replace_all`."),
+            "new_string": text("patch: the text in its place."),
+            "replace_all": {"type": "boolean"},
+            "content_text": text("upsert: the file's whole text."),
+            "from_file": text("upsert, in place of `content_text`: a file in the folder for copies, by its path there."),
+            "replaces": text("upsert over a file that is there: `generated`, `vendored` or `rewrite`."),
+            "to_path": text("move: the new path."),
+            "mode": text("The file's git mode, such as 100755."),
+        });
         let mut tools = vec![
             described(
                 MATERIALIZE,
@@ -183,6 +259,68 @@ impl OwnTools {
                 "Delete a copy that `materialize` wrote.",
                 json!({"name": name}),
                 &["name"],
+            ),
+            described(
+                PATCH,
+                "Change code on an open lane, as one patch. Change a file with `patch` operations. A new or generated file may come from the folder for copies, by `from_file`; no file of a copy is sent back.",
+                json!({
+                    "workspace": workspace,
+                    "instance": instance,
+                    "tree": text("The code tree, by its path."),
+                    "lane": text("The open lane the patch is stored on."),
+                    "intent": text("What the change is for."),
+                    "copy": text("The name of the copy you read. It says what each entry held that you replace, remove or move whole."),
+                    "checkpoint": text("Name the patch as a checkpoint of the lane."),
+                    "idempotency_key": key,
+                    "operations": {
+                        "type": "array",
+                        "description": "Applied in order, 200 at most.",
+                        "items": {
+                            "type": "object",
+                            "properties": operation,
+                            "required": ["op", "entry_path"],
+                        },
+                    },
+                }),
+                &["tree", "lane", "intent", "operations"],
+            ),
+            described(
+                LAND,
+                "Land an open lane, if it still is what you tested. Name that by the `copy` you made of the lane, or by its `composition_hash`. If the lane or the trunk under it has changed since, nothing lands.",
+                json!({
+                    "workspace": workspace,
+                    "instance": instance,
+                    "lane": text("The lane."),
+                    "intent": text("What the landing is for."),
+                    "copy": text("The name of a copy of this lane, as tested."),
+                    "composition_hash": text("The composition hash of what was tested."),
+                    "explanation": waits,
+                    "advice": waits,
+                    "idempotency_key": key,
+                }),
+                &["lane", "intent"],
+            ),
+            described(
+                PUBLISH,
+                "Render a cut and queue the push of its code trees to their remotes. Name each tree that is pushed with its remote, those that a named one pins too: the person who is asked sees this list. If it is not exactly what would be pushed, nothing is, and the refusal gives the right list. A tree whose remote holds the cut already is not pushed again. A queued push has not reached its remote yet: `archives.deploy_status` shows when it has.",
+                json!({
+                    "workspace": workspace,
+                    "instance": instance,
+                    "cut": text("The cut's name."),
+                    "trees": {
+                        "type": "array",
+                        "description": "All that is pushed.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tree": text("The code tree, by its path."),
+                                "remote": text("Its remote, as `trees.get` answers it in `archive_remote`."),
+                            },
+                            "required": ["tree", "remote"],
+                        },
+                    },
+                }),
+                &["cut", "trees"],
             ),
         ];
         if has_runs {
@@ -273,14 +411,7 @@ impl OwnTools {
         let name = copy_name(arguments)?;
         let _busy = self.busy(&name)?;
         let place = self.folder()?.real.join(&name);
-        let is_dir = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_dir());
-        let mark = place.join(marker::DIR);
-        let is_marked = mark
-            .join(marker::FILE)
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file());
-        let is_ours = || marker::at(&place).is_some_and(|m| m.for_agents);
-        if !(is_dir(&place) && is_dir(&mark) && is_marked && is_ours()) {
+        if copy_at(&place).is_none() {
             bail!(
                 "Refused: `{name}` is not a copy that `materialize` wrote, so it is not deleted."
             );
@@ -289,6 +420,182 @@ impl OwnTools {
             .await?
             .with_context(|| format!("deleting the copy `{name}`"))?;
         Ok(json!({"discarded": name}))
+    }
+
+    /// What the copy `name` holds, by its marker.
+    fn copy(&self, name: &str) -> Result<Marker> {
+        let folder = is_plain(name).then(|| self.folder()).transpose()?;
+        folder
+            .and_then(|folder| copy_at(&folder.real.join(name)))
+            .ok_or_else(|| anyhow!("Refused: `materialize` wrote no copy `{name}`."))
+    }
+
+    /// One operation as the server takes it, and the bytes to store first
+    /// where its file is no text.
+    fn operation(&self, operation: &Value) -> Result<(Value, Option<Vec<u8>>)> {
+        let mut op = operation.clone();
+        for key in ["entry_path", "to_path"] {
+            if op[key].as_str().is_some_and(marker::is_marker_path) {
+                bail!(
+                    "Refused: `{}` belongs to a copy, not to the code.",
+                    marker::marker_path()
+                );
+            }
+        }
+        let from_file = op.as_object_mut().and_then(|op| op.remove("from_file"));
+        let Some(from_file) = from_file else {
+            return Ok((op, None));
+        };
+        let others = ["content_text", "sha256", "commit", "ref"];
+        let has_other = others.iter().any(|key| !op[*key].is_null());
+        let Some(named) = from_file
+            .as_str()
+            .filter(|_| op["op"] == "upsert" && !has_other)
+        else {
+            bail!("Refused: `from_file` is the content of an `upsert`, in place of any other.");
+        };
+        let content = patch::read_content(&file_in(&self.folder()?, named)?)?;
+        Ok(match content {
+            Content::Text(text) => {
+                op["content_text"] = json!(text);
+                (op, None)
+            }
+            Content::Binary(bytes) => (op, Some(bytes)),
+        })
+    }
+
+    /// Stores one patch on a lane; it never lands anything.
+    pub async fn patch(&self, client: Rc<McpClient>, arguments: &Value) -> Result<Value> {
+        let tree = required(arguments, "tree")?;
+        let mut sent = json!({
+            "path": tree,
+            "lane": required(arguments, "lane")?,
+            "intent": required(arguments, "intent")?,
+        });
+        hand_on(&mut sent, arguments, &["checkpoint", "idempotency_key"]);
+        let session = session(client, arguments)?;
+        let base = optional(arguments, "copy")
+            .map(|name| self.copy(&name))
+            .transpose()?;
+        if base
+            .as_ref()
+            .is_some_and(|m| !m.describes(session.workspace(), &tree))
+        {
+            bail!(
+                "Refused: the copy is not of `{tree}` in this workspace. Name both as you did for `materialize`."
+            );
+        }
+
+        // All of them are looked at before anything is sent.
+        let asked = arguments["operations"].as_array();
+        let mut operations = asked
+            .into_iter()
+            .flatten()
+            .map(|op| self.operation(op))
+            .collect::<Result<Vec<_>>>()?;
+        if operations.is_empty() {
+            bail!("Refused: `operations` is missing, or it is no list.");
+        }
+        // The base of an entry is what it held in the copy. The server refuses
+        // a whole entry it holds and this call names no base for.
+        let mut held = Map::new();
+        for (op, _) in &operations {
+            let (Some(base), Some(path)) = (&base, whole_entry_path(op)) else {
+                continue;
+            };
+            let value = match base.expected(path) {
+                Expected::Hash(hash) => json!(hash),
+                Expected::Absent | Expected::Link => Value::Null,
+                Expected::Unknown => continue,
+            };
+            held.entry(path).or_insert(value);
+        }
+        if !held.is_empty() {
+            sent["expected_entries"] = Value::Object(held);
+        }
+        for (op, bytes) in &mut operations {
+            if let Some(bytes) = bytes {
+                op["sha256"] = json!(put_blob(&session, bytes).await?);
+            }
+        }
+        sent["operations"] = operations.into_iter().map(|(op, _)| op).collect();
+        Ok(session.call("trees.apply_patch", sent).await?)
+    }
+
+    /// Lands a lane, if it still is what was tested.
+    pub async fn land(&self, client: Rc<McpClient>, arguments: &Value) -> Result<Value> {
+        let lane = required(arguments, "lane")?;
+        let intent = required(arguments, "intent")?;
+        let session = session(client, arguments)?;
+        let named = optional(arguments, "composition_hash");
+        let tested = match (named, optional(arguments, "copy")) {
+            (Some(hash), None) => hash,
+            (None, Some(name)) => {
+                let copy = self.copy(&name)?;
+                let is_of_it =
+                    copy.workspace == session.workspace() && copy.lane.as_ref() == Some(&lane);
+                let Some(hash) = copy.composition_hash.filter(|_| is_of_it) else {
+                    bail!("Refused: `{name}` is no copy of the lane `{lane}` in this workspace.");
+                };
+                hash
+            }
+            _ => bail!(
+                "Refused: name what was tested in one way, by `copy` or by `composition_hash`."
+            ),
+        };
+        let mut sent =
+            json!({"label": lane, "intent": intent, "expected_composition_hash": tested});
+        let others = ["explanation", "advice", "idempotency_key"];
+        hand_on(&mut sent, arguments, &others);
+        Ok(session.call("lanes.land", sent).await?)
+    }
+
+    /// Renders a cut and queues the pushes of its trees.
+    pub async fn publish(&self, client: Rc<McpClient>, arguments: &Value) -> Result<Value> {
+        let cut = required(arguments, "cut")?;
+        let session = session(client, arguments)?;
+        let mut named = Vec::new();
+        for given in arguments["trees"].as_array().into_iter().flatten() {
+            let tree = required(given, "tree")?;
+            named.push((tree, optional(given, "remote")));
+        }
+        let trees = named.iter().map(|(tree, _)| tree.clone()).collect();
+        let mut plan = publish_plan(&session, &cut, trees).await?;
+        let remotes = plan.remotes();
+        let is_named =
+            |pushed: &(String, Option<String>)| pushed.1.is_some() && named.contains(pushed);
+        let is_all = named.len() == remotes.len() && remotes.iter().all(is_named);
+        if named.is_empty() || !is_all {
+            let list: Value = remotes
+                .into_iter()
+                .map(|(tree, remote)| json!({"tree": tree, "remote": remote}))
+                .collect();
+            bail!(
+                "Refused, and nothing was rendered: `trees` has to name all that would be pushed, each tree with its remote. That is {list}. Look whether all of it may go there, then call again with this list. A tree without a remote can't be pushed."
+            );
+        }
+        plan.anyway.clear();
+        let wait = WaitArgs {
+            wait: false,
+            timeout: PINNED,
+            interval: Duration::from_secs(LOOK_SECS),
+            no_runs_grace: Duration::ZERO,
+        };
+        let mut published = Vec::new();
+        let done = render_and_push(&session, &cut, &plan, &wait, &mut published).await;
+        if let Err(e) = done {
+            let pushed: Vec<&str> = published
+                .iter()
+                .filter(|p| !p["push"].is_null())
+                .filter_map(|p| p["tree"].as_str())
+                .collect();
+            if pushed.is_empty() {
+                return Err(e);
+            }
+            let before = format!("Pushed before that: {}", pushed.join(", "));
+            return Err(e.context(before));
+        }
+        Ok(json!({"published": published}))
     }
 
     /// Waits until a run has ended, or the time is up.

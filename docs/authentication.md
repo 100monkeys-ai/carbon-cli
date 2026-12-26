@@ -202,7 +202,7 @@ refused each report.
 
 A harness starts one MCP server for all its agents. `carbon mcp proxy --agents`
 gives each of them a session of its own on a seat, so that the record shows who
-did what (Carbon Forge ADR-0249):
+did what:
 
 - The main agent works under `--main`, helper agents under `--helpers` or, by
   type, under `--helper-types`. Each is a profile with a seat grant. A profile
@@ -217,17 +217,31 @@ did what (Carbon Forge ADR-0249):
   workspace, and again after its context was compacted. The program never calls
   it, and never answers a notice, in the agent's place.
 - No agent is offered a tool that makes or ends tokens.
-- Agents get three tools of this program's own. `materialize` writes a read-only
-  copy of a code tree into the folder of `--folder`, `discard` deletes such a
-  copy, and `watch` waits until a run has ended (with `--runs <tool>`). They
-  touch no file outside that folder, and a link that leads out of a copy is not
-  written. A copy you made yourself is never discarded.
-- The harness asks you before a call lands code, cuts, renders, pushes or
-  publishes a site, and a call that would land code without a lane is refused.
-  `--ask false` switches both off. Writing pages is not asked for.
+- Agents get tools of this program's own. `materialize` writes a read-only copy
+  of a code tree into the folder of `--folder`, and `discard` deletes such a
+  copy. `patch` changes code on a lane, `land` lands a lane if it still is what
+  was tested, `publish` pushes the trees of a cut that the agent names, each with
+  its remote, and `watch` waits until a run has ended (with `--runs <tool>`).
+- These tools touch no file outside that folder. A link that leads out of a copy
+  is not written, and a copy you made yourself is never discarded. `patch` takes
+  new files from the folder, but none of a copy.
+- The harness asks you before a call lands code, reviews, approves, cuts,
+  renders, pushes, publishes a site, or starts or resumes a pipeline. A call that
+  would land code without a lane is refused. `--ask false` switches both off.
+- Nobody is asked before an agent writes a page. In a public workspace, anyone
+  can read it at once.
 
 The Claude Code plugin in `repos/carbon-plugin` brings the hooks and starts the
-program.
+program. These names are for people to type:
+
+| Where | What you type |
+| --- | --- |
+| In a shell, once | `carbon auth login`, then `carbon -w <workspace> config profiles create <name> --grant <grant> --activate` |
+| In a shell, to see whether this `carbon` is new enough | `carbon mcp proxy --agents --check` |
+| In Claude Code, once | `/plugin marketplace add 100monkeys-ai/carbon-plugin`, then `/plugin install carbon@100monkeys-ai` |
+
+The other options above are the plugin's to give, and the names of the tools are
+the agents' to use.
 
 `--reach` narrows the child to a workspace, and optionally to one tree path and
 one lane in it (`<uuid>:<tree_path>:<lane>`). `--tools`, `--role-cap viewer`
