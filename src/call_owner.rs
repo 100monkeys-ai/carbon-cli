@@ -36,6 +36,18 @@ pub struct Agent {
     pub kind: Option<String>,
 }
 
+impl Agent {
+    /// The agent a hook's message names: `session`, the harness's session;
+    /// `agent` and `kind`, empty text for the main agent.
+    pub fn reported(message: &Value) -> Result<Self, Refusal> {
+        Ok(Self {
+            session: filled(message, "session")?.ok_or(Refusal::HookSaidTooLittle)?,
+            id: filled(message, "agent")?,
+            kind: filled(message, "kind")?,
+        })
+    }
+}
+
 /// Why a call, or the naming of its owner, is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
@@ -119,13 +131,8 @@ impl CallOwners {
         if call_id.is_some() {
             return Err(Refusal::NotTheHook);
         }
-        let said = |key: &str| filled(message, key);
-        let id = said("id")?.ok_or(Refusal::HookSaidTooLittle)?;
-        let agent = Agent {
-            session: said("session")?.ok_or(Refusal::HookSaidTooLittle)?,
-            id: said("agent")?,
-            kind: said("kind")?,
-        };
+        let id = filled(message, "id")?.ok_or(Refusal::HookSaidTooLittle)?;
+        let agent = Agent::reported(message)?;
         let input = input_of(message.get("input")).ok_or(Refusal::HookSaidTooLittle)?;
 
         let mut state = self.state();

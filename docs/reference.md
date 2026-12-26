@@ -1062,7 +1062,7 @@ Options:
 
 ## `carbon mcp`
 
-MCP for a spawned child's harness
+MCP for a harness and its agents
 
 ```text
 carbon mcp [OPTIONS] <COMMAND>
@@ -1070,11 +1070,20 @@ carbon mcp [OPTIONS] <COMMAND>
 
 ### `carbon mcp proxy`
 
-An MCP server on stdio that forwards to this server's Carbon MCP endpoint with the token a spawned child's broker holds, asked for on each request, so the harness never holds the secret (Carbon Forge ADR-0234 D6). Runs under a child's profile; the `.mcp.json` that `carbon spawn` writes runs it
+An MCP server on stdio that forwards to this server's Carbon MCP endpoint with the token a spawned child's broker holds, asked for on each request, so the harness never holds the secret (Carbon Forge ADR-0234 D6). Runs under a child's profile; the `.mcp.json` that `carbon spawn` writes runs it. With `--agents` it serves all agents of one harness instead (ADR-0249)
 
 ```text
 carbon mcp proxy [OPTIONS]
 ```
+
+Options:
+
+- `--agents`: Serve all agents of one harness: each works in a session of its own on a seat, and its token is held in memory only. A hook of the harness must say which agent makes each call; without it the call is refused
+- `--main <PROFILE>`: The main agent's profile (default: the profile in use). It needs a seat grant, as every profile here. An empty text counts as not given, here and in the options below
+- `--helpers <PROFILE>`: The profile of helper agents (default: the main agent's; each helper still has a session of its own)
+- `--helper-types <TYPE=PROFILE>`: Profiles by a helper's type, as `type=profile`, separated by commas
+- `--first <TOOL>`: The tool each agent must call before any other, in each workspace, and again after its context was compacted. This program never calls it by itself
+- `--before <TOOL>`: A tool let through before the one that comes first; repeatable
 
 ## `carbon changes`
 

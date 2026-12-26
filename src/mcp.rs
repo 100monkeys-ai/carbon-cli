@@ -852,6 +852,20 @@ impl McpClient {
         parse_tool_result(name, result)
     }
 
+    /// Call a tool and answer what the server sent as it came, the texts it
+    /// adds to an answer included, for a program that hands them on.
+    pub async fn forward(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
+        let keyed = has_idempotency_key(&arguments);
+        let params = json!({ "name": name, "arguments": arguments });
+        self.request("tools/call", params).await.map_err(|e| {
+            if e.is_no_answer() {
+                self.unanswered(name, keyed, e)
+            } else {
+                e
+            }
+        })
+    }
+
     /// Whether the server lists the tool `readOnlyHint`.
     fn reads_only(&self, wire: &str) -> bool {
         self.listed().is_some_and(|l| {

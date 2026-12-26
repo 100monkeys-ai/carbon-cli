@@ -1991,7 +1991,44 @@
       ]
     },
     {
-      "args": [],
+      "args": [
+        {
+          "multiple": false,
+          "name": "--agents",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--main",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--helpers",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--helper-types",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--first",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--before",
+          "required": false,
+          "takes_value": true
+        }
+      ],
       "command": "carbon mcp proxy",
       "json": "none",
       "json_checked": false

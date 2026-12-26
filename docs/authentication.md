@@ -198,6 +198,29 @@ lines it skipped. It makes the file before the command runs and reads that file
 only, so append to it; a file put in its place is not read. A child whose `--tools` leave out `sessions.report_usage` is
 refused each report.
 
+## One program for all agents of a harness
+
+A harness starts one MCP server for all its agents. `carbon mcp proxy --agents`
+gives each of them a session of its own on a seat, so that the record shows who
+did what (Carbon Forge ADR-0249):
+
+- The main agent works under `--main`, helper agents under `--helpers` or, by
+  type, under `--helper-types`. Each is a profile with a seat grant. A profile
+  without one is refused: an agent never acts as you. With one profile, every
+  helper has its own session on the same seat, up to the seat's cap.
+- Your sign-in is exchanged for a token for each agent. The tokens are held in
+  this program's memory and are written nowhere.
+- A hook of the harness says which agent makes each call, by the call's id. A
+  call without an id, or one no hook named, is refused. What an agent writes
+  about its own name is not read.
+- `--first <tool>` holds an agent's calls until it has called that tool in the
+  workspace, and again after its context was compacted. The program never calls
+  it, and never answers a notice, in the agent's place.
+- No agent is offered a tool that makes or ends tokens.
+
+The Claude Code plugin in `repos/carbon-plugin` brings the hooks and starts the
+program.
+
 `--reach` narrows the child to a workspace, and optionally to one tree path and
 one lane in it (`<uuid>:<tree_path>:<lane>`). `--tools`, `--role-cap viewer`
 and `--lifetime` narrow it further. A child never holds `tokens.spawn`,

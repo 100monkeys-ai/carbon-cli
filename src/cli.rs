@@ -205,7 +205,7 @@ pub enum Command {
     /// file, and carbon never prints it. Not isolated: the child runs as this
     /// user, where this user's credentials can be read.
     Spawn(SpawnArgs),
-    /// MCP for a spawned child's harness.
+    /// MCP for a harness and its agents.
     Mcp {
         #[command(subcommand)]
         cmd: McpCmd,
@@ -339,8 +339,38 @@ pub enum McpCmd {
     /// endpoint with the token a spawned child's broker holds, asked for on
     /// each request, so the harness never holds the secret (Carbon Forge
     /// ADR-0234 D6). Runs under a child's profile; the `.mcp.json` that
-    /// `carbon spawn` writes runs it.
-    Proxy,
+    /// `carbon spawn` writes runs it. With `--agents` it serves all agents of
+    /// one harness instead (ADR-0249).
+    Proxy(ProxyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProxyArgs {
+    /// Serve all agents of one harness: each works in a session of its own on
+    /// a seat, and its token is held in memory only. A hook of the harness
+    /// must say which agent makes each call; without it the call is refused.
+    #[arg(long)]
+    pub agents: bool,
+    /// The main agent's profile (default: the profile in use). It needs a seat
+    /// grant, as every profile here. An empty text counts as not given, here
+    /// and in the options below.
+    #[arg(long, value_name = "PROFILE", requires = "agents")]
+    pub main: Option<String>,
+    /// The profile of helper agents (default: the main agent's; each helper
+    /// still has a session of its own).
+    #[arg(long, value_name = "PROFILE", requires = "agents")]
+    pub helpers: Option<String>,
+    /// Profiles by a helper's type, as `type=profile`, separated by commas.
+    #[arg(long, value_name = "TYPE=PROFILE", requires = "agents")]
+    pub helper_types: Option<String>,
+    /// The tool each agent must call before any other, in each workspace, and
+    /// again after its context was compacted. This program never calls it by
+    /// itself.
+    #[arg(long, value_name = "TOOL", requires = "agents")]
+    pub first: Option<String>,
+    /// A tool let through before the one that comes first; repeatable.
+    #[arg(long, value_name = "TOOL", requires = "agents")]
+    pub before: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1496,6 +1526,46 @@ impl Ctx {
         Ok(Session::new(client, workspace, self.instance()))
     }
 
+    /// A session for one agent of a harness, named `session`, on the seat of
+    /// `profile` (Carbon Forge ADR-0249 D1). Its token is in the client and
+    /// nowhere else.
+    async fn agent_session(
+        &self,
+        profile: String,
+        session: String,
+    ) -> Result<crate::agents::Opened> {
+        let settings = self.config.require(&profile)?;
+        let Some(grant) = settings.grant.clone() else {
+            bail!(
+                "The profile `{profile}` has no seat, and an agent never acts as you. Make a seat grant on the server (Settings › Agent grants), then a profile for it: `carbon -w <workspace> config profiles create <name> --grant <grant>`."
+            );
+        };
+        let ctx = Ctx {
+            profile,
+            session: Some(session),
+            settings,
+            ..self.clone()
+        };
+        let server = ctx.server();
+        let held = exchanged_now(&ctx, &server, &grant, None)
+            .await?
+            .map_err(|e| {
+                let label = auth::session_label(&ctx.profile, ctx.session.as_deref());
+                exchange_refusal(&ctx.profile, &grant, &label, &server, e)
+            })?;
+        let client = McpClient::new(ClientOptions {
+            endpoint: server,
+            token: Some(held.token),
+            debug: ctx.debug,
+            ignore_version: ctx.ignore_version,
+        })?;
+        client.initialize().await?;
+        Ok(crate::agents::Opened {
+            client,
+            renew_at: held.renew_at,
+        })
+    }
+
     /// A session in the resolved workspace; refused before any network call
     /// when no workspace is known.
     async fn session(&self) -> Result<Session> {
@@ -1835,7 +1905,8 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         Command::Exec(a) => exec_cmd(&ctx, a).await,
         Command::Spawn(a) => spawn_cmd(&ctx, a).await,
         Command::Mcp { cmd } => match cmd {
-            McpCmd::Proxy => mcp_proxy_cmd(&ctx).await,
+            McpCmd::Proxy(a) if a.agents => agents_cmd(&ctx, a).await,
+            McpCmd::Proxy(_) => mcp_proxy_cmd(&ctx).await,
         },
         Command::External(args) => extension_cmd(&ctx, args).await,
     }
@@ -4248,12 +4319,62 @@ fn carbon_scope_env(ctx: &Ctx, cmd: &mut std::process::Command) {
 
 // ------------------------------------------------------------ seat grants
 
+/// A token under the profile's seat grant ([`exchanged_now`]), kept for the
+/// profile's next call.
+async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
+    let before = auth::held_get(server, &ctx.profile, ctx.session.as_deref(), grant).await;
+    let ends = before.as_ref().map(|h| h.expires_at);
+    let held = match exchanged_now(ctx, server, grant, ends).await? {
+        Ok(held) => held,
+        Err(e) => {
+            // The renewal comes before the held token's end, so a server too
+            // busy to exchange now is asked again in a while.
+            let now = crate::oauth::now();
+            if let Some(h) = before.filter(|h| is_busy(&e) && h.expires_at - now > 30) {
+                if ctx.debug {
+                    eprintln!("# the exchange got no answer ({e}); the held token is still good");
+                }
+                let held = auth::Held {
+                    renew_at: (now + 30).min(h.expires_at - 5),
+                    ..h
+                };
+                let session = ctx.session.as_deref();
+                let _ = auth::held_set(server, &ctx.profile, session, &held).await;
+                return Ok(held);
+            }
+            let label = auth::session_label(&ctx.profile, ctx.session.as_deref());
+            return Err(exchange_refusal(&ctx.profile, grant, &label, server, e));
+        }
+    };
+    if let Err(e) = auth::held_set(server, &ctx.profile, ctx.session.as_deref(), &held).await {
+        let mend = match auth::store_of(Some(&ctx.profile)) {
+            auth::StoreKind::File => String::new(),
+            _ => format!(
+                " `carbon --profile {} config set token_store file` keeps it in a file instead.",
+                ctx.profile
+            ),
+        };
+        eprintln!(
+            "carbon: The token of the profile `{}` was not kept: {e:#}. This call goes on; until a token can be kept, each call exchanges again and replaces its own session.{mend}",
+            ctx.profile
+        );
+    }
+    Ok(held)
+}
+
 /// Exchange the person's credential for a token under the profile's seat
-/// grant (`tokens.exchange`; Carbon Forge ADR-0227 D2, D5). The credential is
+/// grant (`tokens.exchange`; Carbon Forge ADR-0227 D2, D5), and keep it
+/// nowhere. `before` is the end of the token it replaces. The credential is
 /// found in R13.8's order with the via profile's store entry last. The
 /// exchange is never traced, since its answer holds the token; a refusal is
-/// never answered by acting with the person's credential.
-async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
+/// never answered by acting with the person's credential. The server's own
+/// refusal is the inner error.
+async fn exchanged_now(
+    ctx: &Ctx,
+    server: &str,
+    grant: &str,
+    before: Option<i64>,
+) -> Result<std::result::Result<auth::Held, McpError>> {
     let via = ctx.settings.via();
     // The token never outlives the credential, so one near its end is
     // renewed before it is exchanged (zaru ITEM-2079).
@@ -4279,30 +4400,12 @@ async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
         ignore_version: ctx.ignore_version,
     })?;
     let label = auth::session_label(&ctx.profile, ctx.session.as_deref());
-    let before = auth::held_get(server, &ctx.profile, ctx.session.as_deref(), grant).await;
     let arguments = Value::Object(exchange_arguments(grant, &label, |name| {
         std::env::var(name).ok()
     }));
     let v = match exchanged_by(&client, arguments).await {
         Ok(v) => v,
-        Err(e) => {
-            // The renewal comes before the held token's end, so a server too
-            // busy to exchange now is asked again in a while.
-            let now = crate::oauth::now();
-            if let Some(h) = before.filter(|h| is_busy(&e) && h.expires_at - now > 30) {
-                if ctx.debug {
-                    eprintln!("# the exchange got no answer ({e}); the held token is still good");
-                }
-                let held = auth::Held {
-                    renew_at: (now + 30).min(h.expires_at - 5),
-                    ..h
-                };
-                let session = ctx.session.as_deref();
-                let _ = auth::held_set(server, &ctx.profile, session, &held).await;
-                return Ok(held);
-            }
-            return Err(exchange_refusal(&ctx.profile, grant, &label, server, e));
-        }
+        Err(e) => return Ok(Err(e)),
     };
     let access = v
         .get("access_token")
@@ -4334,28 +4437,14 @@ async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
     let token = auth::Token::new(access)?;
     let now = crate::oauth::now();
     let expires_at = now + expires_in;
-    let held = auth::Held {
-        renew_at: auth::held_renew_at(&token, expires_at, now, before.map(|h| h.expires_at)),
+    Ok(Ok(auth::Held {
+        renew_at: auth::held_renew_at(&token, expires_at, now, before),
         token,
         expires_at,
         grant: grant.to_string(),
         seat,
         session: Some(session.to_string()),
-    };
-    if let Err(e) = auth::held_set(server, &ctx.profile, ctx.session.as_deref(), &held).await {
-        let mend = match auth::store_of(Some(&ctx.profile)) {
-            auth::StoreKind::File => String::new(),
-            _ => format!(
-                " `carbon --profile {} config set token_store file` keeps it in a file instead.",
-                ctx.profile
-            ),
-        };
-        eprintln!(
-            "carbon: The token of the profile `{}` was not kept: {e:#}. This call goes on; until a token can be kept, each call exchanges again and replaces its own session.{mend}",
-            ctx.profile
-        );
-    }
-    Ok(held)
+    }))
 }
 
 /// Call `tokens.exchange` without asking for the tool list first: that is
@@ -5301,6 +5390,42 @@ async fn mcp_proxy_cmd(ctx: &Ctx) -> Result<ExitCode> {
     };
     crate::broker::proxy(&ctx.server(), std::path::Path::new(&socket)).await?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// `carbon mcp proxy --agents` (Carbon Forge ADR-0249 D1).
+async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
+    use crate::agents::{Open, Profile, Profiles, serve, types};
+    if ctx.token_stdin {
+        bail!(
+            "--agents reads the harness's messages from stdin, so it can't take a token from there: sign in with `carbon auth login`."
+        );
+    }
+    let given = |text: Option<String>| text.filter(|t| !t.trim().is_empty());
+    let named = |name: String| {
+        let own = ctx.config.settings(&name).unwrap_or_default();
+        Profile {
+            workspace: given(ctx.workspace.clone()).or(own.workspace),
+            instance: ctx.instance.clone().or(own.instance),
+            name,
+        }
+    };
+    let main = named(given(a.main).unwrap_or_else(|| ctx.profile.clone()));
+    let profiles = Profiles {
+        helpers: given(a.helpers).map_or_else(|| main.clone(), named),
+        by_type: types(&a.helper_types.unwrap_or_default())?
+            .into_iter()
+            .map(|(kind, profile)| (kind, named(profile)))
+            .collect(),
+        main,
+    };
+    let gate = crate::ground_first::GroundFirst::new(given(a.first), a.before);
+    let ctx = ctx.clone();
+    let open: Open = Box::new(move |profile, session| {
+        let ctx = ctx.clone();
+        Box::pin(async move { ctx.agent_session(profile, session).await })
+    });
+    serve(profiles, gate, open).await?;
+    ok()
 }
 
 /// `carbon <name> [args...]`: run the extension `carbon-<name>` (ADR-0009 D6).

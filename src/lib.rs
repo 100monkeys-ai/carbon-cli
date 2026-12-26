@@ -17,6 +17,7 @@ macro_rules! mcp_api_version {
     };
 }
 
+pub mod agents;
 pub mod auth;
 pub mod broker;
 pub mod call_owner;
