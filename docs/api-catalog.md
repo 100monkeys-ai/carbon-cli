@@ -154,7 +154,7 @@ whole history.
   `trees.apply_patch`'s upsert took no `replaces`; that argument, and the
   description that names it, are what moved since. Two release cuts carrying
   one version with different catalogs stop carbon-scm.com's build (ADR-0004
-  D6), so the catalog takes a version of its own. `carbon` 5.2.0 speaks 4.1.0.
+  D6), so the catalog takes a version of its own. `carbon` 5.3.0 speaks 4.1.0.
 - **4.0.0** (MAJOR). A person accepts every seat an agent makes or retires
   (carbon-scm ADR-0016, Carbon SCM R8.15b, R8.17a, R8.3b to R8.3d).
   `tokens.spawn` naming a new label proposes the child seat to a person and

@@ -2,7 +2,7 @@
 //! tool has answered, at the start and after every compaction, the agent's
 //! other calls are held.
 
-use carbon_cli::ground_first::GroundFirst;
+use carbon_cli::ground_first::{GroundFirst, Started};
 use serde_json::{Value, json};
 
 fn gate() -> GroundFirst {
@@ -135,6 +135,100 @@ fn the_first_tool_is_asked_for_its_whole_answer() {
         json!({"workspace": "w1", "instance": "i1"})
     );
     assert_eq!(GroundFirst::arguments(&Value::Null), json!({}));
+}
+
+/// What `agent` is given in `w1` for `answer`, and the call it belongs to.
+fn given(g: &GroundFirst, agent: &str, answer: &Value) -> (Value, Started) {
+    given_in("w1", g, agent, answer)
+}
+
+fn given_in(workspace: &str, g: &GroundFirst, agent: &str, answer: &Value) -> (Value, Started) {
+    let text = json!({"type": "text", "text": answer.to_string()});
+    let mut given = json!({"content": [text], "structuredContent": answer});
+    let mut call = g.started(agent, Some(workspace));
+    g.once(&mut call, &mut given, false);
+    let text = given["content"][0]["text"].as_str().unwrap();
+    let told: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(told, given["structuredContent"]);
+    (told, call)
+}
+
+#[test]
+fn a_text_counts_as_given_once_its_answer_has_reached_the_agent() {
+    let g = gate();
+    let answer = json!({"a": "x".repeat(2000), "b": {"list": vec!["y"; 500]}, "c": "short"});
+    // An answer that never arrived, and one a compaction overtook.
+    drop(given(&g, "a", &answer));
+    let (_, overtaken) = given(&g, "a", &answer);
+    g.compacted("a");
+    assert!(!g.answered(overtaken));
+
+    let (told, call) = given(&g, "a", &answer);
+    assert_eq!(told, answer);
+    assert!(g.answered(call));
+    let (told, _) = given(&g, "a", &answer);
+    for text in [&told["a"], &told["b"]["list"]] {
+        assert!(text.as_str().unwrap().starts_with("Unchanged"), "{told}");
+    }
+    assert_eq!(told["c"], "short");
+    assert_eq!(given(&g, "b", &answer).0, answer);
+
+    // One word of it changed, or it stands for something else.
+    let changed = json!({"a": format!("{}z", "x".repeat(2000)), "d": "x".repeat(2000)});
+    assert_eq!(given(&g, "a", &changed).0, changed);
+
+    // A call that began before a compaction gets it whole, though it was read.
+    let mut early = g.started("a", Some("w1"));
+    g.compacted("a");
+    let mut late = json!({"structuredContent": answer});
+    g.once(&mut early, &mut late, false);
+    assert_eq!(late["structuredContent"], answer);
+}
+
+#[test]
+fn a_text_that_changed_and_changed_back_is_given_again() {
+    let first = json!({"rules": "x".repeat(2000)});
+    let long = json!({"rules": "y".repeat(2000)});
+    for between in [&long, &json!({"rules": "short"}), &json!({})] {
+        let g = gate();
+        for answer in [&first, between, &first] {
+            let (told, call) = given(&g, "a", answer);
+            assert_eq!(&told, answer);
+            assert!(g.answered(call));
+        }
+        let (told, _) = given(&g, "a", &first);
+        assert!(told["rules"].as_str().unwrap().contains("`w1`"), "{told}");
+    }
+}
+
+#[test]
+fn a_text_the_agent_was_since_sent_elsewhere_for_is_given_again() {
+    let g = gate();
+    let first = json!({"rules": "x".repeat(2000)});
+    let second = json!({"rules": "y".repeat(2000)});
+    for (workspace, answer) in [("w1", &first), ("w2", &second)] {
+        let (told, call) = given_in(workspace, &g, "a", answer);
+        assert_eq!(&told, answer);
+        assert!(g.answered(call));
+    }
+    let (told, call) = given(&g, "a", &second);
+    assert!(told["rules"].as_str().unwrap().contains("`w2`"), "{told}");
+    assert!(g.answered(call));
+    assert_eq!(given(&g, "a", &first).0, first);
+}
+
+#[test]
+fn an_answer_that_is_no_json_is_given_as_it_is() {
+    let g = gate();
+    let text = "Rules. ".repeat(300);
+    let answer = json!({"content": [{"type": "text", "text": text}]});
+    for _ in 0..2 {
+        let mut call = g.started("a", None);
+        let mut given = answer.clone();
+        g.once(&mut call, &mut given, false);
+        assert_eq!(given, answer);
+        assert!(g.answered(call));
+    }
 }
 
 #[test]

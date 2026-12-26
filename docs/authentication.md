@@ -210,16 +210,27 @@ did what:
   helper has its own session on the same seat, up to the seat's cap.
 - Your sign-in is exchanged for a token for each agent. The tokens are held in
   this program's memory and are written nowhere.
+- Told to stop, the program ends the sessions it opened, with the server's tool
+  that `--release <tool>` names. One that was killed leaves them open; the next
+  program for the same profile then goes by its name, and the server hands them
+  over. Of a run only its name is kept, in an empty file in `carbon`'s cache.
 - A hook of the harness says which agent makes each call, by the call's id. A
   call without an id, or one no hook named, is refused. What an agent writes
   about its own name is not read.
 - `--first <tool>` holds an agent's calls until it has called that tool in the
   workspace, and again after its context was compacted. The program never calls
   it, and never answers a notice, in the agent's place.
+- Much of what that tool answers is the same in every workspace. An agent is
+  given each long text once, and all of them again after a compaction or when it
+  asks with `whole`. The program goes by what it gave the agent, never by what
+  the agent says it has read.
+- Where the server's tools can't be had, for example because a profile has no
+  seat, the harness still gets the tool of `--first`. It says what is missing,
+  and so does every call. Once the tools can be had, the harness is told.
 - No agent is offered a tool that makes or ends tokens.
 - Agents get tools of this program's own. `materialize` writes a read-only copy
-  of a code tree into the folder of `--folder`, and `discard` deletes such a
-  copy. `patch` changes code on a lane, `land` lands a lane if it still is what
+  of a code tree, or of a lane up to a checkpoint, into the folder of `--folder`,
+  and `discard` deletes such a copy. `patch` changes code on a lane, `land` lands a lane if it still is what
   was tested, `publish` pushes the trees of a cut that the agent names, each with
   its remote, and `watch` waits until a run has ended (with `--runs <tool>`).
 - These tools touch no file outside that folder. A link that leads out of a copy
@@ -237,8 +248,9 @@ program. These names are for people to type:
 | Where | What you type |
 | --- | --- |
 | In a shell, once | `carbon auth login`, then `carbon -w <workspace> config profiles create <name> --grant <grant> --activate` |
-| In a shell, to see whether this `carbon` is new enough | `carbon mcp proxy --agents --check` |
+| In a shell, to see whether agents can be served | `carbon mcp proxy --agents --check`, with `--main <name>` for a profile that is not the one in use |
 | In Claude Code, once | `/plugin marketplace add 100monkeys-ai/carbon-plugin`, then `/plugin install carbon@100monkeys-ai` |
+| In Claude Code, to name other profiles | `/plugin configure carbon@100monkeys-ai`, then `/reload-plugins` |
 
 The other options above are the plugin's to give, and the names of the tools are
 the agents' to use.

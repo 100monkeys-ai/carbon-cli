@@ -402,11 +402,13 @@ async fn upgrade_installs_the_extensions_the_release_carries() {
         std::fs::read(dir.path().join(&ext)).unwrap(),
         b"new extension"
     );
-    assert_eq!(
-        std::fs::read_dir(dir.path()).unwrap().count(),
-        2,
-        "the programs, and no other file of the archive"
-    );
+    // On Windows each file it replaces stays beside the new one as `<name>.old`.
+    let files = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| !(cfg!(windows) && name.ends_with(".old")))
+        .count();
+    assert_eq!(files, 2, "the programs, and no other file of the archive");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

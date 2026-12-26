@@ -1087,7 +1087,8 @@ Options:
 - `--folder <FOLDER>`: The one folder where agents write copies of code, and from which they may take new files (default: `carbon` in your home folder). Agents may delete the copies agents wrote there
 - `--ask <BOOL>`: Whether the harness asks you before code lands, is reviewed, approved, cut, rendered or pushed, a site is published, or a pipeline is started or resumed: `true` (the default) or `false`. With `false`, what the seat may do on the server decides alone
 - `--runs <TOOL>`: The server's tool that lists runs. With it, agents get a tool that waits until a run has ended
-- `--check`: Serve nobody: end at once with exit code 0, which says that this program can serve agents. It reads no token and asks no server
+- `--release <TOOL>`: The server's tool that ends a session on its seat. With it, this program ends the sessions it opened when it is told to stop, in the workspace of their profile, so that their places on the seat are free at once
+- `--check`: Serve nobody: say whether this program can serve agents with the options given. Exit code 0 when every profile they name is there and has a seat grant; else 1, and what is missing. It reads no token and asks no server, so it does not see whether you are signed in
 
 ## `carbon changes`
 

@@ -118,20 +118,9 @@ impl Store {
     /// Whether the directory is there and is this user's own: a real one, not
     /// a link, that no one else can enter.
     fn private_dir(&self) -> bool {
-        if std::fs::create_dir_all(&self.dir).is_err()
-            || !std::fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir())
-        {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let private = std::fs::Permissions::from_mode(0o700);
-            if std::fs::set_permissions(&self.dir, private).is_err() {
-                return false;
-            }
-        }
-        true
+        std::fs::create_dir_all(&self.dir).is_ok()
+            && std::fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir())
+            && only_for_this_user(&self.dir)
     }
 
     /// Write a file whole, readable by this user only: a new temporary file,
@@ -182,6 +171,19 @@ impl Store {
             }
         }
     }
+}
+
+/// Let no one but this user into `dir`. Answers whether that is so.
+#[cfg(unix)]
+fn only_for_this_user(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_ok()
+}
+
+/// Elsewhere the directory keeps the rights of the user's own folder it is in.
+#[cfg(not(unix))]
+fn only_for_this_user(_dir: &Path) -> bool {
+    true
 }
 
 /// Whether carbon wrote the file at `path`: its name is a session's or a tool

@@ -18,6 +18,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const LEAD: &str = "6f1c2a3b-0000-4000-8000-0000000000a1";
 const HAND: &str = "6f1c2a3b-0000-4000-8000-0000000000a2";
+/// The grant of a seat that holds one session at a time.
+const SINGLE: &str = "6f1c2a3b-0000-4000-8000-0000000000a3";
 const MAIN: &str = "";
 /// `stars.list_mine` is one that takes no workspace.
 const TOOLS: &[&str] = &[
@@ -49,6 +51,7 @@ const TOOLS: &[&str] = &[
     "archives.render",
     "archives.push",
     "archives.deploy_status",
+    "seats.release",
 ];
 /// The tools that land code, approve it, have it pushed, make something public
 /// or let a pipeline start, which may deploy; the program's own with them.
@@ -89,6 +92,11 @@ const LINKS: &[(&str, &str)] = &[
 ];
 const GROUNDING: &str = "THE WHOLE GROUNDING";
 
+/// A long text about `what`.
+fn long(what: &str) -> String {
+    format!("{what}. ").repeat(300)
+}
+
 /// Tokens the server no longer takes.
 type Revoked = Arc<Mutex<Vec<String>>>;
 
@@ -107,7 +115,7 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
         "workspace": {"type": "string"}, "lane": {"type": "string"}}});
     let mut builder = Mock::builder()
         .tools(TOOLS)
-        .accept(&["exch_1", "exch_2", "exch_3", "exch_4"])
+        .accept(&["exch_1", "exch_2", "exch_3", "exch_4", "exch_5", "exch_6"])
         .revoked(revoked)
         .schema("trees.apply_patch", writes);
     for tool in ["cortex.ground", "notices.ack", "lanes.get", "lanes.land"] {
@@ -117,6 +125,8 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
         .start(move |base, blobs| {
             let exchanged = AtomicUsize::new(0);
             let looks = AtomicUsize::new(0);
+            // The label of the session open on the seat that holds one.
+            let single: Mutex<Option<Value>> = Mutex::new(None);
             let mut entries: Vec<ManifestEntry> = Vec::new();
             for (mode, those) in [("100644", FILES), ("120000", LINKS)] {
                 for (path, text) in those {
@@ -142,6 +152,7 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
                 "trees.materialize" => Reply::Rider(
                     json!({"tree_id": "t-1", "path": "repos/x", "manifest_sha256": manifest,
                         "revision_id": 7, "entries": wire, "next_offset": null,
+                        "through": args.get("through").map(|name| json!({"name": name, "sequence": 1})),
                         "composition_hash": "c".repeat(64)}),
                     json!({"_notices": ["NOTE-2"]}),
                 ),
@@ -191,6 +202,15 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
                     if life < 60 && n > 1 {
                         return Reply::Error("the server is busy".into());
                     }
+                    if args["grant"] == SINGLE {
+                        // As the specification has it (R8.12): the same label
+                        // hands the session over, and another one is one more.
+                        let mut open = single.lock().unwrap();
+                        if open.as_ref().is_some_and(|l| *l != args["session_label"]) {
+                            return Reply::Error("it is at its cap of 1 open session".into());
+                        }
+                        *open = Some(args["session_label"].clone());
+                    }
                     Reply::Json(json!({
                         "access_token": format!("exch_{n}"),
                         "token_type": "Bearer",
@@ -202,7 +222,21 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
                 "cortex.ground" if args["workspace"] == "w-broken" => {
                     Reply::Error("no such workspace".into())
                 }
-                "cortex.ground" => Reply::Json(json!({"text": GROUNDING})),
+                "cortex.ground" => {
+                    let workspace = args["workspace"].as_str().unwrap_or_default();
+                    let changed = workspace == "w-changed";
+                    let rules = if changed { "New rules" } else { "Rules" };
+                    Reply::Json(json!({
+                        "text": GROUNDING,
+                        "rules": {"body": long(rules), "updated": "2026-12-21"},
+                        "yours": {"body": long(workspace)},
+                        "_notices": [long("A notice")],
+                    }))
+                }
+                "seats.release" => {
+                    *single.lock().unwrap() = None;
+                    Reply::Json(json!({"released": true}))
+                }
                 "lanes.get" if args["label"] == "none" => Reply::Rpc(
                     -32003,
                     "No lane `none`.".into(),
@@ -234,6 +268,7 @@ impl Harness {
             format!(
                 "[profiles.lead]\nserver = \"{url}\"\nworkspace = \"w-home\"\ngrant = \"{LEAD}\"\n\
                  [profiles.hand]\nserver = \"{url}\"\ngrant = \"{HAND}\"\n\
+                 [profiles.single]\nserver = \"{url}\"\ngrant = \"{SINGLE}\"\n\
                  [profiles.person]\nserver = \"{url}\"\n"
             ),
         )
@@ -299,7 +334,10 @@ impl Harness {
             let line = line.expect("the program still runs");
             self.wrote.push_str(&line);
             let answer: Value = serde_json::from_str(&line).unwrap();
-            self.early.insert(answer["id"].as_u64().unwrap(), answer);
+            // What the program says by itself has no id, and stays in `wrote`.
+            if let Some(id) = answer["id"].as_u64() {
+                self.early.insert(id, answer);
+            }
         }
     }
 
@@ -427,7 +465,131 @@ async fn each_agent_has_a_session_of_its_own_and_its_token_is_written_nowhere() 
         "{wrote}"
     );
     assert_eq!(files_in(&dir.path().join("tokens")), 0);
-    assert_eq!(files_in(&dir.path().join("cache")), 0);
+    // Only the name of the run is kept, for the next one to take over.
+    let runs = dir.path().join("cache/agents");
+    assert_eq!(files_in(&dir.path().join("cache")), 1);
+    let kept: Vec<_> = std::fs::read_dir(runs).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].metadata().unwrap().len(), 0);
+}
+
+/// A harness starts its programs anew when a person reloads its plugins, and
+/// may kill the old one. On a seat that holds one session, nobody could work
+/// until the dead one's lease had ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_program_takes_over_from_its_dead_forerunner() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let single = ["--main", "single"];
+    for _ in 0..2 {
+        let mut h = Harness::start(dir.path(), &mock.url, &single);
+        let answer = h.reads(MAIN, "w-5").await;
+        assert!(!is_refused(&answer), "{answer}");
+        h.child.kill().await.unwrap();
+    }
+    let exchanges = calls(&mock, "tokens.exchange");
+    assert_eq!(exchanges.len(), 2);
+    let label = |n: usize| &exchanges[n].1["session_label"];
+    assert_eq!(label(0), label(1));
+    // It is the seat's own profile whose run is taken over, no other one's.
+    let mut h = Harness::start(dir.path(), &mock.url, &[]);
+    h.reads(MAIN, "w-5").await;
+    let exchanges = calls(&mock, "tokens.exchange");
+    let session = |n: usize| {
+        let label = exchanges[n].1["session_label"].as_str().unwrap();
+        label.split_once('/').unwrap().1.to_string()
+    };
+    assert_ne!(session(1), session(2));
+}
+
+/// Helpers may outlive the program. The next one must give each its own session
+/// back, whichever of them calls first, and never that of another.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_a_helper_gets_its_own_session_back() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    for order in [["a1", "a2"], ["a2", "a1"]] {
+        let mut h = Harness::start(dir.path(), &mock.url, &[]);
+        for helper in order {
+            let answer = h.reads(helper, "w-5").await;
+            assert!(!is_refused(&answer), "{answer}");
+        }
+        h.child.kill().await.unwrap();
+    }
+    let exchanges = calls(&mock, "tokens.exchange");
+    // Each run opens the main agent's session too, to ask for the tools in it.
+    let helpers: Vec<&str> = exchanges
+        .iter()
+        .filter_map(|(_, sent)| sent["session_label"].as_str())
+        .filter(|label| !label.starts_with("lead/main-"))
+        .collect();
+    let [a1, a2, later_a2, later_a1] = helpers[..] else {
+        panic!("{exchanges:?}");
+    };
+    assert_ne!(a1, a2);
+    assert_eq!([a1, a2], [later_a1, later_a2]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_still_runs_is_not_taken_over() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let single = ["--main", "single", "--first", "cortex.ground"];
+    let mut first = Harness::start(dir.path(), &mock.url, &single);
+    let ground = json!({"workspace": "w-5"});
+    let answer = first.call(MAIN, "cortex.ground", ground.clone()).await;
+    assert!(!is_refused(&answer), "{answer}");
+
+    let mut second = Harness::start(dir.path(), &mock.url, &single);
+    let listed = second.ask("tools/list", json!({})).await;
+    let about = listed["result"]["tools"][0]["description"]
+        .as_str()
+        .unwrap();
+    assert!(about.contains("at its cap of 1 open session"), "{about}");
+    let answer = second.call(MAIN, "cortex.ground", ground).await;
+    assert!(is_refused(&answer), "{answer}");
+    assert!(text(&answer).contains("at its cap"), "{answer}");
+    let answer = first.reads(MAIN, "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+
+    // The next one takes over the run that held the seat, not the last one.
+    first.child.kill().await.unwrap();
+    second.child.kill().await.unwrap();
+    let mut third = Harness::start(dir.path(), &mock.url, &["--main", "single"]);
+    let answer = third.reads(MAIN, "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_told_to_stop_gives_its_seats_back() {
+    for signal in [Some("-INT"), Some("-TERM"), None] {
+        let mock = server(Revoked::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let release = ["--release", "seats.release"];
+        let mut h = Harness::start(dir.path(), &mock.url, &release);
+        for agent in [MAIN, "a1"] {
+            let answer = h.reads(agent, "w-5").await;
+            assert!(!is_refused(&answer), "{answer}");
+        }
+        let Harness { mut child, to, .. } = h;
+        match signal {
+            Some(signal) => {
+                let pid = child.id().unwrap().to_string();
+                let mut kill = Command::new("kill");
+                assert!(kill.args([signal, &pid]).status().await.unwrap().success());
+            }
+            None => drop(to),
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(5), child.wait());
+        let ended = ended.await.expect("it ends in time").unwrap();
+        assert!(ended.success(), "{signal:?}: {ended}");
+        let mut released = calls(&mock, "seats.release");
+        released.sort_by(|a, b| a.0.cmp(&b.0));
+        let back = json!({"seat": "worker", "reason": "handoff", "workspace": "w-home"});
+        let of = |token: &str| (token.to_string(), back.clone());
+        assert_eq!(released, [of("exch_1"), of("exch_2")], "{signal:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -493,6 +655,7 @@ async fn no_agent_is_offered_a_tool_that_makes_tokens_or_moves_what_all_share() 
         "archives.render",
         "archives.push",
         "archives.deploy_status",
+        "seats.release",
         "materialize",
         "discard",
         "patch",
@@ -577,6 +740,62 @@ async fn an_agent_grounds_itself_at_the_start_and_after_each_compaction() {
     assert!(grounded.iter().all(|(token, _)| token == "exch_1"));
     assert_eq!(calls(&mock, "notices.ack").len(), 1);
     assert_eq!(calls(&mock, "tokens.exchange").len(), 2);
+}
+
+/// Most of what comes first is the same in every workspace. An agent is given
+/// each text once, and all of them again when its context was compacted. What
+/// it says it has read counts for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_given_a_text_twice_only_when_it_lost_or_wants_it() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let first = ["--first", "cortex.ground"];
+    let mut h = Harness::start(dir.path(), &mock.url, &first);
+    let listed = h.ask("tools/list", json!({})).await;
+    let takes = &listed["result"]["tools"][0]["inputSchema"]["properties"];
+    assert_eq!(takes["whole"]["type"], "boolean", "{takes}");
+
+    let ground = |workspace: &str| json!({"workspace": workspace});
+    let claims = json!({"workspace": "w-5", "known_version": "2026-12-21"});
+    let wants = json!({"workspace": "w-5", "whole": true});
+    for (agent, arguments, rules, yours) in [
+        (MAIN, claims.clone(), Some("Rules"), true),
+        (MAIN, ground("w-6"), None, true),
+        (MAIN, ground("w-6"), None, false),
+        (MAIN, ground("w-changed"), Some("New rules"), true),
+        (MAIN, wants, Some("Rules"), true),
+        ("a1", claims, Some("Rules"), true),
+        ("a1", ground("w-5"), None, false),
+    ] {
+        let workspace = arguments["workspace"].as_str().unwrap().to_string();
+        let answer = h.call(agent, "cortex.ground", arguments.clone()).await;
+        let told = told(&answer);
+        let of = format!("{agent} {arguments}: {told}");
+        match rules {
+            Some(rules) => assert_eq!(told["rules"]["body"], long(rules), "{of}"),
+            None => {
+                let instead = told["rules"]["body"].as_str().unwrap();
+                assert!(instead.starts_with("Unchanged"), "{of}");
+                assert!(instead.contains("`w-5`"), "{of}");
+            }
+        }
+        assert_eq!(told["yours"]["body"] == long(&workspace), yours, "{of}");
+        // What is short, and every notice, is always there.
+        assert_eq!(told["rules"]["updated"], "2026-12-21");
+        assert_eq!(told["_notices"][0], long("A notice"));
+    }
+    h.compacted(MAIN).await;
+    let answer = h.call(MAIN, "cortex.ground", ground("w-6")).await;
+    assert_eq!(told(&answer)["rules"]["body"], long("Rules"));
+    assert_eq!(told(&answer)["yours"]["body"], long("w-6"));
+    // The other agent still has its own.
+    let answer = h.call("a1", "cortex.ground", ground("w-6")).await;
+    assert_ne!(told(&answer)["rules"]["body"], long("Rules"));
+
+    // The server is always asked for everything.
+    for (_, arguments) in calls(&mock, "cortex.ground") {
+        assert_eq!(arguments.as_object().unwrap().len(), 1, "{arguments}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -749,6 +968,43 @@ async fn a_copy_is_written_into_the_folder_and_only_a_copy_is_deleted() {
     assert!(dir.path().join("kept.txt").exists());
 }
 
+/// A test that fails first is stored before its mend, on the same lane. To see
+/// it fail, the lane is read up to the test's checkpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_can_be_of_a_lane_up_to_a_checkpoint_or_of_a_revision() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let mut h = Harness::start(dir.path(), &mock.url, &["--folder", &folder]);
+    let of = |name: &str, more: Value| {
+        let mut arguments = json!({"workspace": "w-5", "tree": "repos/x", "name": name});
+        let more = more.as_object().unwrap().clone();
+        arguments.as_object_mut().unwrap().extend(more);
+        arguments
+    };
+    let red = of("red", json!({"lane": "fix/x", "through": "red"}));
+    let answer = h.call(MAIN, "materialize", red).await;
+    assert_eq!(told(&answer)["through"]["name"], "red", "{answer}");
+    let answer = h
+        .call(MAIN, "materialize", of("old", json!({"revision": 7})))
+        .await;
+    assert_eq!(told(&answer)["revision_id"], 7, "{answer}");
+
+    let asked = calls(&mock, "trees.materialize");
+    assert_eq!(asked[0].1["lane"], "fix/x");
+    assert_eq!(asked[0].1["through"], "red");
+    assert_eq!(asked[1].1["revision_id"], 7);
+    for wrong in [
+        json!({"through": "red"}),
+        json!({"revision": 7, "lane": "fix/x"}),
+        json!({"revision": "7"}),
+    ] {
+        let answer = h.call(MAIN, "materialize", of("no", wrong)).await;
+        assert!(is_refused(&answer), "{answer}");
+    }
+    assert_eq!(calls(&mock, "trees.materialize").len(), asked.len());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_patch_takes_files_from_the_folder_but_none_of_a_copy() {
     let mock = server(Revoked::default()).await;
@@ -918,26 +1174,105 @@ async fn publish_pushes_what_was_named_with_its_remote_and_nothing_else() {
     assert_eq!(trees, wanted);
 }
 
-/// A harness asks this before it starts the program.
+/// A harness asks this before it starts the program, with the options it will
+/// start it with. An answer that is no is about the profile that is meant.
 #[tokio::test]
 async fn whether_it_serves_agents_is_answered_without_a_sign_in() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
-    std::fs::write(&config, "").unwrap();
-    let said = Command::new(env!("CARGO_BIN_EXE_carbon"))
-        .args(["mcp", "proxy", "--agents", "--check"])
-        .env_remove("CARBON_TOKEN")
-        .env_remove("CARBON_PROFILE")
-        .env("CARBON_KEYRING", "file")
-        .env("CARBON_TOKEN_DIR", dir.path().join("tokens"))
-        .env("CARBON_CONFIG", &config)
-        .env("CARBON_SERVER", "http://127.0.0.1:9/api/mcp")
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .unwrap();
-    assert!(said.status.success(), "{said:?}");
-    assert!(said.stdout.is_empty(), "{said:?}");
+    let profiles = format!("[profiles.lead]\ngrant = \"{LEAD}\"\n[profiles.person]\n");
+    std::fs::write(&config, profiles).unwrap();
+    let cases: [(&[&str], &str); 7] = [
+        (&["--main", "lead"], ""),
+        (
+            &["--main", "lead", "--helpers", "", "--helper-types", ""],
+            "",
+        ),
+        (&[], "The profile `default` has no seat"),
+        (&["--main", ""], "The profile `default` has no seat"),
+        (&["--main", "nobody"], "There is no profile `nobody`"),
+        (
+            &["--main", "lead", "--helpers", "person"],
+            "The profile `person` has no seat",
+        ),
+        (
+            &["--main", "lead", "--helper-types", "Explore=nobody"],
+            "There is no profile `nobody`",
+        ),
+    ];
+    for (args, missing) in cases {
+        let said = Command::new(env!("CARGO_BIN_EXE_carbon"))
+            .args(["mcp", "proxy", "--agents", "--check"])
+            .args(args)
+            .env_remove("CARBON_TOKEN")
+            .env_remove("CARBON_PROFILE")
+            .env("CARBON_KEYRING", "file")
+            .env("CARBON_TOKEN_DIR", dir.path().join("tokens"))
+            .env("CARBON_CONFIG", &config)
+            .env("CARBON_SERVER", "http://127.0.0.1:9/api/mcp")
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        // 1, and not the 2 of a carbon that does not know these options.
+        let code = i32::from(!missing.is_empty());
+        assert_eq!(said.status.code(), Some(code), "{args:?}: {said:?}");
+        assert!(said.stdout.is_empty(), "{args:?}: {said:?}");
+        let errors = String::from_utf8_lossy(&said.stderr);
+        assert!(errors.contains(missing), "{args:?}: {errors}");
+        assert_eq!(errors.contains("--grant"), code == 1, "{args:?}: {errors}");
+    }
+}
+
+/// A harness that gets an error for the list of tools shows neither the person
+/// nor the agent why.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_seat_the_first_tool_is_there_and_says_what_is_missing() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["--main", "person", "--first", "cortex.ground"];
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let listed = h.ask("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().expect("a list");
+    assert_eq!(tools.len(), 1, "{listed}");
+    assert_eq!(tools[0]["name"], "cortex.ground");
+    let about = tools[0]["description"].as_str().unwrap();
+    assert!(about.contains("`person` has no seat"), "{about}");
+    for tool in ["cortex.ground", "lanes.get"] {
+        let answer = h.call(MAIN, tool, json!({"workspace": "w-5"})).await;
+        assert!(is_refused(&answer), "{answer}");
+        assert!(text(&answer).contains("`person` has no seat"), "{answer}");
+    }
+    assert!(calls(&mock, "tokens.exchange").is_empty());
+    assert!(calls(&mock, "cortex.ground").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_harness_is_told_once_the_servers_tools_can_be_had_again() {
+    let revoked = Revoked::default();
+    let mock = server(revoked.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let first = ["--first", "cortex.ground"];
+    let mut h = Harness::start(dir.path(), &mock.url, &first);
+    revoked.lock().unwrap().push(TOKEN.into());
+    let hello = h.ask("initialize", json!({})).await;
+    let tools = &hello["result"]["capabilities"]["tools"];
+    assert_eq!(tools["listChanged"], true);
+    let listed = h.ask("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().expect("a list");
+    assert_eq!(tools.len(), 1, "{listed}");
+
+    revoked.lock().unwrap().clear();
+    let workspace = json!({"workspace": "w-5"});
+    let answer = h.call(MAIN, "cortex.ground", workspace).await;
+    assert!(text(&answer).contains(GROUNDING), "{answer}");
+    let listed = h.ask("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "lanes.get"), "{listed}");
+    let answer = h.reads(MAIN, "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    let news = h.wrote.matches("notifications/tools/list_changed").count();
+    assert_eq!(news, 1, "{}", h.wrote);
 }
 
 #[tokio::test(flavor = "multi_thread")]

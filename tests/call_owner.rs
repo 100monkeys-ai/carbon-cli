@@ -93,6 +93,14 @@ async fn a_call_nobody_named_is_refused_and_a_late_name_does_not_revive_it() {
     assert_eq!(o.owner(Some("c1"), &input).await, Err(Refusal::UsedBefore));
 }
 
+#[test]
+fn the_refusal_of_a_call_nobody_named_says_what_to_do() {
+    assert_eq!(
+        Refusal::NotNamed.to_string(),
+        "Refused: no hook said which agent made this call. If this agent started before the plugin was switched on, start a new agent, or use the command line. Otherwise see whether the plugin is switched on."
+    );
+}
+
 #[tokio::test]
 async fn a_call_waits_for_a_name_that_is_on_its_way() {
     let o = Arc::new(CallOwners::new(LONG));

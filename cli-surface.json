@@ -2048,6 +2048,12 @@
         },
         {
           "multiple": false,
+          "name": "--release",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
           "name": "--check",
           "required": false,
           "takes_value": false

@@ -65,7 +65,9 @@ pub enum Refusal {
         "Refused: the hook names the caller by the call's id, and the harness sent no id with the call. This version of the harness may no longer send one."
     )]
     IdNoLongerSent,
-    #[error("Refused: no hook said which agent made this call. Is its plugin switched off?")]
+    #[error(
+        "Refused: no hook said which agent made this call. If this agent started before the plugin was switched on, start a new agent, or use the command line. Otherwise see whether the plugin is switched on."
+    )]
     NotNamed,
     #[error("Refused: this call was named twice, and not alike.")]
     NamedTwice,

@@ -386,8 +386,16 @@ pub struct ProxyArgs {
     /// waits until a run has ended.
     #[arg(long, value_name = "TOOL", requires = "agents")]
     pub runs: Option<String>,
-    /// Serve nobody: end at once with exit code 0, which says that this
-    /// program can serve agents. It reads no token and asks no server.
+    /// The server's tool that ends a session on its seat. With it, this
+    /// program ends the sessions it opened when it is told to stop, in the
+    /// workspace of their profile, so that their places on the seat are free
+    /// at once.
+    #[arg(long, value_name = "TOOL", requires = "agents")]
+    pub release: Option<String>,
+    /// Serve nobody: say whether this program can serve agents with the
+    /// options given. Exit code 0 when every profile they name is there and
+    /// has a seat grant; else 1, and what is missing. It reads no token and
+    /// asks no server, so it does not see whether you are signed in.
     #[arg(long, requires = "agents")]
     pub check: bool,
 }
@@ -1545,6 +1553,21 @@ impl Ctx {
         Ok(Session::new(client, workspace, self.instance()))
     }
 
+    /// The settings of `profile` and its seat grant, for agents to work under.
+    fn seat_of(&self, profile: &str) -> Result<(Settings, String)> {
+        let settings = self.config.settings(profile);
+        let missing = match settings.map(|own| (own.grant.clone(), own)) {
+            Some((Some(grant), own)) => return Ok((own, grant)),
+            Some((None, _)) => {
+                format!("The profile `{profile}` has no seat, and an agent never acts as you.")
+            }
+            None => format!("There is no profile `{profile}`."),
+        };
+        bail!(
+            "{missing} Make a seat grant on the server (Settings › Agent grants), then a profile for it: `carbon -w <workspace> config profiles create <name> --grant <grant>`. Name that profile where this program is set up, or make it the one in use with `--activate`, and start this program again."
+        );
+    }
+
     /// A session for one agent of a harness, named `session`, on the seat of
     /// `profile` (Carbon Forge ADR-0249 D1). Its token is in the client and
     /// nowhere else.
@@ -1553,12 +1576,7 @@ impl Ctx {
         profile: String,
         session: String,
     ) -> Result<crate::agents::Opened> {
-        let settings = self.config.require(&profile)?;
-        let Some(grant) = settings.grant.clone() else {
-            bail!(
-                "The profile `{profile}` has no seat, and an agent never acts as you. Make a seat grant on the server (Settings › Agent grants), then a profile for it: `carbon -w <workspace> config profiles create <name> --grant <grant>`."
-            );
-        };
+        let (settings, grant) = self.seat_of(&profile)?;
         let ctx = Ctx {
             profile,
             session: Some(session),
@@ -1579,7 +1597,8 @@ impl Ctx {
             ignore_version: ctx.ignore_version,
         })?;
         client.initialize().await?;
-        let opened = crate::agents::Opened::new(client, held.renew_at, held.expires_at);
+        let (renew_at, ends_at) = (held.renew_at, held.expires_at);
+        let opened = crate::agents::Opened::new(client, renew_at, ends_at, held.seat);
         Ok(opened)
     }
 
@@ -5413,9 +5432,6 @@ async fn mcp_proxy_cmd(ctx: &Ctx) -> Result<ExitCode> {
 /// `carbon mcp proxy --agents` (Carbon Forge ADR-0249 D1).
 async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
     use crate::agents::{Open, Profile, Profiles, serve, types};
-    if a.check {
-        return ok();
-    }
     if ctx.token_stdin {
         bail!(
             "--agents reads the harness's messages from stdin, so it can't take a token from there: sign in with `carbon auth login`."
@@ -5446,12 +5462,27 @@ async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
         Some("false") => false,
         Some(other) => bail!("--ask is `true` or `false`, not `{other}`"),
     };
+    if a.check {
+        for profile in [&profiles.main, &profiles.helpers]
+            .into_iter()
+            .chain(profiles.by_type.values())
+        {
+            ctx.seat_of(&profile.name)?;
+        }
+        return ok();
+    }
+    let grant = ctx
+        .config
+        .settings(&profiles.main.name)
+        .and_then(|s| s.grant);
+    let whom = json!([profiles.main.name, grant]).to_string();
+    let run = crate::own_run::Run::take(kept::cache_dir(), &whom)?;
     let ctx = ctx.clone();
     let open: Open = Box::new(move |profile, session| {
         let ctx = ctx.clone();
         Box::pin(async move { ctx.agent_session(profile, session).await })
     });
-    serve(profiles, gate, own, ask, open).await?;
+    serve(profiles, gate, own, ask, open, run, given(a.release)).await?;
     ok()
 }
 

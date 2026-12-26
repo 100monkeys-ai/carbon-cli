@@ -250,6 +250,8 @@ impl OwnTools {
                     "tree": text("The code tree, by its path or its id."),
                     "name": name,
                     "lane": text("Read the tree through this open lane. Without it, the trunk."),
+                    "through": text("With `lane`: read it only up to this checkpoint, for example to see a test fail before its mend."),
+                    "revision": {"type": "integer", "description": "The tree as it was at this revision, in place of `lane`."},
                     "path_prefix": text("Only the entries under this path."),
                 }),
                 &["tree", "name"],
@@ -374,8 +376,22 @@ impl OwnTools {
     /// Writes a copy of a code tree.
     pub async fn materialize(&self, client: Rc<McpClient>, arguments: &Value) -> Result<Value> {
         let name = copy_name(arguments)?;
-        let selector = optional(arguments, "lane").map_or(Selector::Trunk, Selector::Lane);
+        let through = optional(arguments, "through");
+        let revision = arguments.get("revision").filter(|r| !r.is_null());
+        let selector = match (optional(arguments, "lane"), revision) {
+            (Some(_), Some(_)) => bail!("Refused: name a lane or a revision, not both."),
+            (Some(lane), None) => Selector::Lane(lane),
+            (None, _) if through.is_some() => {
+                bail!("Refused: `through` is a checkpoint of a lane. Name the lane in `lane`.")
+            }
+            (None, Some(revision)) => match revision.as_u64() {
+                Some(revision) => Selector::Revision(revision),
+                None => bail!("Refused: `revision` is a whole number."),
+            },
+            (None, None) => Selector::Trunk,
+        };
         let mut request = Request::new(required(arguments, "tree")?, selector);
+        request.through = through;
         request.path_prefix = optional(arguments, "path_prefix");
         let session = session(client, arguments)?;
 
@@ -398,6 +414,7 @@ impl OwnTools {
             "files": report.files,
             "bytes": report.bytes,
             "revision_id": report.revision_id,
+            "through": report.through,
             "composition_hash": report.composition_hash,
             "manifest_sha256": report.manifest_sha256,
             "partial": report.partial,

@@ -8,8 +8,9 @@
 //! refused.
 //!
 //! What the server asks of an agent stays the agent's to do. This program
-//! hands every text on whole, and holds an agent's calls back until the agent
-//! has read what comes first ([`crate::ground_first`]). It never reads,
+//! hands every text on whole, a long one of what comes first only once until
+//! the agent's context is compacted, and holds an agent's calls back until the
+//! agent has read what comes first ([`crate::ground_first`]). It never reads,
 //! acknowledges or answers anything in the agent's place.
 
 use std::cell::{Cell, RefCell};
@@ -26,8 +27,9 @@ use tokio::sync::Mutex;
 use tokio::task::{JoinSet, LocalSet};
 
 use crate::call_owner::{Agent, CallOwners, WAIT};
-use crate::ground_first::{GroundFirst, Started};
+use crate::ground_first::{GroundFirst, Started, WHOLE};
 use crate::mcp::{self, McpClient, McpError};
+use crate::own_run::Run;
 use crate::own_tools::{self, OwnTools};
 
 /// Where Claude Code puts the id of a tool call, in the call's `_meta`.
@@ -87,6 +89,10 @@ const PROTOCOLS: [&str; 4] = ["2025-06-18", "2025-11-25", "2025-03-26", "2024-11
 /// How long calls under way may still take once the harness has gone.
 const LAST_CALLS: Duration = Duration::from_secs(10);
 
+/// How long ending the sessions may take once this program is told to stop. A
+/// harness does not wait long before it kills it.
+const LAST_WORD: Duration = Duration::from_secs(2);
+
 /// How long an agent goes on with a token that is good but due, after no new
 /// one could be had, before this program tries again. In seconds.
 const NEXT_TRY: i64 = 30;
@@ -143,14 +149,17 @@ pub struct Opened {
     renew_at: Cell<i64>,
     /// When the token ends.
     ends_at: i64,
+    /// The seat, as the server names it.
+    seat: Option<String>,
 }
 
 impl Opened {
-    pub fn new(client: McpClient, renew_at: i64, ends_at: i64) -> Self {
+    pub fn new(client: McpClient, renew_at: i64, ends_at: i64, seat: Option<String>) -> Self {
         Self {
             client: Rc::new(client.holding_riders()),
             renew_at: Cell::new(renew_at),
             ends_at,
+            seat,
         }
     }
 }
@@ -176,12 +185,15 @@ struct Proxy {
     /// published.
     ask: bool,
     /// Tells this run's sessions from those of another.
-    run: String,
-    helpers: Cell<usize>,
+    run: Run,
+    /// The server's tool that ends a session on its seat.
+    release: Option<String>,
     /// By [`key`]; the main agent has one place for the whole run, also after
     /// a person cleared its context.
     places: RefCell<HashMap<Option<String>, Rc<Place>>>,
     tools: Mutex<Option<Rc<Vec<Value>>>>,
+    /// The harness has a stand-in in place of the server's tools.
+    stands_in: Cell<bool>,
     /// The requests under way, and whether the harness has given one up.
     under_way: RefCell<HashMap<String, bool>>,
     out: Mutex<Stdout>,
@@ -239,7 +251,7 @@ fn hello(params: &Value) -> Value {
         .unwrap_or(PROTOCOLS[0]);
     json!({
         "protocolVersion": spoken,
-        "capabilities": {"tools": {}},
+        "capabilities": {"tools": {"listChanged": true}},
         "serverInfo": {"name": "carbon", "version": env!("CARGO_PKG_VERSION")},
     })
 }
@@ -267,13 +279,8 @@ impl Proxy {
             .entry(helper.map(key))
             .or_insert_with(|| {
                 let (profile, session) = match helper {
-                    None => (&self.profiles.main, format!("main-{}", self.run)),
-                    Some(agent) => {
-                        let n = self.helpers.get() + 1;
-                        self.helpers.set(n);
-                        let session = format!("helper-{}-{n}", self.run);
-                        (self.profiles.of(agent), session)
-                    }
+                    None => (&self.profiles.main, format!("main-{}", self.run.name)),
+                    Some(agent) => (self.profiles.of(agent), self.run.helper(&key(agent))),
                 };
                 Rc::new(Place {
                     profile: profile.clone(),
@@ -301,6 +308,7 @@ impl Proxy {
         let opening = (self.open)(place.profile.name.clone(), place.session.clone());
         match (opening.await, good) {
             (Ok(open), _) => {
+                self.run.has_opened();
                 let open = Rc::new(open);
                 *held = Some(open.clone());
                 Ok(open)
@@ -356,6 +364,7 @@ impl Proxy {
             has_runs |= runs.as_ref() == Some(&form);
             if self.gate.is_first(&name) {
                 tell(tool, WHOLE_ANSWER.0, json!(WHOLE_ANSWER.1));
+                GroundFirst::described(tool);
             }
             if self.ask && LANDING.contains(&form.as_str()) {
                 tell(tool, ASK_THE_PERSON, json!(true));
@@ -371,6 +380,35 @@ impl Proxy {
         let tools = Rc::new(tools);
         *held = Some(tools.clone());
         Ok(tools)
+    }
+
+    /// The answer to `tools/list`. A harness that gets an error there tells
+    /// nobody why. So where the tools can't be had it gets one tool, the one
+    /// an agent calls first, which says what is missing: so does every call.
+    async fn listed(&self) -> Value {
+        let tools = self.tools(true).await;
+        self.stands_in.set(tools.is_err());
+        match tools {
+            Ok(tools) => json!({"tools": *tools}),
+            Err(e) => {
+                let mut tool = json!({
+                    "name": self.gate.first().unwrap_or(own_tools::MATERIALIZE),
+                    "description": format!("Not ready. {e:#}\n\nCall this tool to see whether that has changed."),
+                    "inputSchema": {"type": "object", "properties": {"workspace": {"type": "string"}}},
+                });
+                tell(&mut tool, WHOLE_ANSWER.0, json!(WHOLE_ANSWER.1));
+                json!({"tools": [tool]})
+            }
+        }
+    }
+
+    /// Tells the harness to list the tools again, now that they can be had.
+    async fn has_tools(&self) {
+        if self.stands_in.replace(false) {
+            let news = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+            let mut out = self.out.lock().await;
+            let _ = write_line(&mut out, &news).await;
+        }
     }
 
     fn hook(&self, tool: &str, said: &Value) -> Result<()> {
@@ -427,6 +465,7 @@ impl Proxy {
         let agent = self.owners.owner(id, sent).await?;
 
         let tools = self.tools(false).await?;
+        self.has_tools().await;
         let Some(described) = tools.iter().find(|t| t["name"] == tool) else {
             bail!("Refused: there is no tool `{tool}` here.");
         };
@@ -475,7 +514,7 @@ impl Proxy {
             arguments = GroundFirst::arguments(&arguments);
             started = Some(self.gate.started(&agent, workspace.as_deref()));
         }
-        let answer = self
+        let mut answer = self
             .send(&place, |open| {
                 let arguments = arguments.clone();
                 async move { anyhow::Ok(open.client.forward(tool, arguments).await?) }
@@ -483,7 +522,12 @@ impl Proxy {
             .await?;
         // An error, or a notice in place of the text, is not the text.
         let is_the_text = mcp::parse_tool_result(tool, answer.clone()).is_ok();
-        Ok((answer, started.filter(|_| is_the_text)))
+        let mut started = started.filter(|_| is_the_text);
+        if let Some(started) = &mut started {
+            let whole = sent[WHOLE] == true;
+            self.gate.once(started, &mut answer, whole);
+        }
+        Ok((answer, started))
     }
 
     /// Answers one request of the harness.
@@ -493,10 +537,7 @@ impl Proxy {
         let answer = match message["method"].as_str().unwrap_or_default() {
             "initialize" => Ok(hello(params)),
             "ping" => Ok(json!({})),
-            "tools/list" => match self.tools(true).await {
-                Ok(tools) => Ok(json!({"tools": *tools})),
-                Err(e) => Err((-32000, format!("{e:#}"))),
-            },
+            "tools/list" => Ok(self.listed().await),
             "tools/call" => Ok(match self.call(params).await {
                 Ok((answer, started)) => {
                     read = started;
@@ -526,6 +567,41 @@ impl Proxy {
         let _ = write_line(&mut out, &line).await;
     }
 
+    /// Ends the sessions this program opened, side by side, so that others
+    /// find their places on the seats free. What can't be ended in time ends
+    /// with its lease, or is taken over by the next run.
+    async fn release(&self) {
+        let Some(tool) = &self.release else {
+            return;
+        };
+        let places: Vec<Rc<Place>> = self.places.borrow().values().cloned().collect();
+        let mut ending = JoinSet::new();
+        for place in places {
+            let tool = tool.clone();
+            ending.spawn_local(async move {
+                let open = place.opened.lock().await.take();
+                let Some((open, seat)) = open.and_then(|o| Some((o.clone(), o.seat.clone()?)))
+                else {
+                    return;
+                };
+                let mut arguments = json!({"seat": seat, "reason": "handoff"});
+                let Profile {
+                    workspace,
+                    instance,
+                    ..
+                } = &place.profile;
+                for (key, value) in [("workspace", workspace), ("instance", instance)] {
+                    if let Some(value) = value {
+                        arguments[key] = json!(value);
+                    }
+                }
+                let _ = open.client.forward(&tool, arguments).await;
+            });
+        }
+        let all = async { while ending.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(LAST_WORD, all).await;
+    }
+
     /// A message that wants no answer.
     fn noted(&self, message: &Value) {
         if message["method"] == "notifications/cancelled" {
@@ -542,7 +618,26 @@ async fn write_line(out: &mut Stdout, message: &Value) -> std::io::Result<()> {
     out.flush().await
 }
 
-/// Serves the harness on stdin and stdout until it goes. Requests are answered
+/// Waits until this program is told to stop.
+async fn told_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                Ok(()) = tokio::signal::ctrl_c() => return,
+                Some(()) = terminate.recv() => return,
+                else => {}
+            }
+        }
+    }
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Serves the harness on stdin and stdout until it goes or tells this program
+/// to stop; the sessions are then ended with `release`. Requests are answered
 /// side by side. With `ask`, the harness asks the person before code lands or
 /// is pushed, or a site is published.
 pub async fn serve(
@@ -551,9 +646,9 @@ pub async fn serve(
     own: OwnTools,
     ask: bool,
     open: Open,
+    run: Run,
+    release: Option<String>,
 ) -> Result<()> {
-    let mut run = [0u8; 4];
-    getrandom::getrandom(&mut run).map_err(|e| anyhow!("no random name for this run: {e}"))?;
     let proxy = Rc::new(Proxy {
         profiles,
         owners: CallOwners::new(WAIT),
@@ -561,10 +656,11 @@ pub async fn serve(
         open,
         own,
         ask,
-        run: hex::encode(run),
-        helpers: Cell::new(0),
+        run,
+        release,
         places: RefCell::default(),
         tools: Mutex::new(None),
+        stands_in: Cell::new(false),
         under_way: RefCell::default(),
         out: Mutex::new(tokio::io::stdout()),
     });
@@ -572,7 +668,17 @@ pub async fn serve(
         .run_until(async move {
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             let mut running = JoinSet::new();
-            while let Some(line) = lines.next_line().await? {
+            let stop = told_to_stop();
+            tokio::pin!(stop);
+            let is_told = loop {
+                let line = tokio::select! {
+                    () = &mut stop => break true,
+                    line = lines.next_line() => line,
+                };
+                // Input that can't be read has ended.
+                let Ok(Some(line)) = line else {
+                    break false;
+                };
                 while running.try_join_next().is_some() {}
                 if line.trim().is_empty() {
                     continue;
@@ -580,7 +686,7 @@ pub async fn serve(
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
                     let error = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}});
                     let mut out = proxy.out.lock().await;
-                    write_line(&mut out, &error).await?;
+                    let _ = write_line(&mut out, &error).await;
                     continue;
                 };
                 let id = message.get("id").filter(|id| !id.is_null()).cloned();
@@ -591,9 +697,16 @@ pub async fn serve(
                 proxy.under_way.borrow_mut().insert(id.to_string(), false);
                 let proxy = proxy.clone();
                 running.spawn_local(async move { proxy.reply(id, message).await });
+            };
+            if !is_told {
+                let rest = async { while running.join_next().await.is_some() {} };
+                tokio::select! {
+                    () = &mut stop => {}
+                    _ = tokio::time::timeout(LAST_CALLS, rest) => {}
+                }
             }
-            let rest = async { while running.join_next().await.is_some() {} };
-            let _ = tokio::time::timeout(LAST_CALLS, rest).await;
+            running.shutdown().await;
+            proxy.release().await;
             anyhow::Ok(())
         })
         .await

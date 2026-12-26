@@ -6,6 +6,10 @@
 //! The tool that comes first is named by whoever starts this program, as are
 //! the few tools that are let through before it. Without one, nothing is held.
 //!
+//! Much of what that tool answers is the same in every workspace. An agent is
+//! given each long text once, and all of them again after a compaction. This
+//! program goes by what it has given the agent, never by what the agent says.
+//!
 //! This keeps the agent's session with the server, and all it holds there. It
 //! is no rule of the server: another connection is not held by it.
 
@@ -13,12 +17,22 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 /// The arguments the first tool is called with. Any other could ask for less
 /// than the whole text, such as one naming the version the agent has already
 /// read, and lost.
 const KEPT_ARGUMENTS: [&str; 2] = ["workspace", "instance"];
+
+/// The argument with which an agent asks for all of the texts again.
+pub const WHOLE: &str = "whole";
+
+/// A text or a list shorter than this many bytes is always given.
+const LONG: usize = 1000;
+
+/// Tells a text from every other, and from the same one in another place.
+type Print = [u8; 32];
 
 /// Why a call is held: what the agent has to do before it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +75,8 @@ pub struct Started {
     agent: String,
     workspace: Option<String>,
     compactions: u64,
+    /// The long texts the agent has from this workspace once it is answered.
+    has: HashSet<Print>,
 }
 
 /// What one agent has read.
@@ -70,6 +86,10 @@ struct Read {
     now: HashSet<Option<String>>,
     /// What it had read before its context was compacted, and not again since.
     lost: HashSet<Option<String>>,
+    /// The long texts in its context that still hold: those of the latest
+    /// answer for each workspace. One given before that and changed since is
+    /// not among them, though the agent can still see it.
+    texts: HashMap<Option<String>, HashSet<Print>>,
     compactions: u64,
 }
 
@@ -93,6 +113,31 @@ fn covers(read: &HashSet<Option<String>>, workspace: &Option<String>) -> bool {
     }
 }
 
+/// Shows `each` the long texts and lists in `value`, with where they stand,
+/// and answers whether it took one out. Names that begin with `_` are left
+/// alone: what a server adds to an answer, such as a notice, is always given.
+fn each_long(
+    value: &mut Value,
+    place: &mut Vec<String>,
+    each: &mut impl FnMut(&[String], &mut Value) -> bool,
+) -> bool {
+    match value {
+        Value::Object(fields) => {
+            let mut taken = false;
+            for (name, field) in fields {
+                if !name.starts_with('_') {
+                    place.push(name.clone());
+                    taken |= each_long(field, place, each);
+                    place.pop();
+                }
+            }
+            taken
+        }
+        Value::String(_) | Value::Array(_) if value.to_string().len() >= LONG => each(place, value),
+        _ => false,
+    }
+}
+
 impl GroundFirst {
     /// `first` is the tool that comes first, and `before` names the tools let
     /// through before it. Every agent starts as one that has read nothing.
@@ -106,6 +151,11 @@ impl GroundFirst {
 
     fn agents(&self) -> MutexGuard<'_, HashMap<String, Read>> {
         self.agents.lock().expect("agents lock")
+    }
+
+    /// The tool that comes first.
+    pub fn first(&self) -> Option<&str> {
+        self.first.as_deref()
     }
 
     /// Whether `tool` is the one that comes first.
@@ -146,12 +196,71 @@ impl GroundFirst {
         Value::Object(kept)
     }
 
+    /// Describes the first tool as an agent calls it here: with the arguments
+    /// that are passed on, and the one that asks for everything.
+    pub fn described(tool: &mut Value) {
+        let takes = tool.pointer_mut("/inputSchema/properties");
+        if let Some(takes) = takes.and_then(Value::as_object_mut) {
+            takes.retain(|name, _| KEPT_ARGUMENTS.contains(&name.as_str()));
+            let about = "Give me every text whole, also one I was given before. Only when you no longer have it: after a compaction you get all of them by yourself.";
+            takes.insert(
+                WHOLE.into(),
+                json!({"type": "boolean", "description": about}),
+            );
+        }
+    }
+
+    /// Takes out of the answer to `call` each long text the agent has in its
+    /// context, unless it wants the `whole`, and says so in its place. An
+    /// answer that is no JSON stays as it is.
+    pub fn once(&self, call: &mut Started, answer: &mut Value, whole: bool) {
+        let agents = self.agents();
+        let has = agents
+            .get(&call.agent)
+            .filter(|read| !whole && read.compactions == call.compactions)
+            .map(|read| &read.texts);
+        let (from, now_has) = (&call.workspace, &mut call.has);
+        let mut each = |place: &[String], text: &mut Value| {
+            let print: Print = Sha256::digest(json!([place, text]).to_string()).into();
+            let holds = |of: &&Option<String>| has.is_some_and(|has| has[*of].contains(&print));
+            let own = has.and_then(|has| has.get_key_value(from));
+            let own = own.map(|(of, _)| of).filter(holds);
+            let given = own.or_else(|| has?.keys().find(holds));
+            if given.is_none() || own.is_some() {
+                now_has.insert(print);
+            }
+            let Some(given) = given else {
+                return false;
+            };
+            let with = match given {
+                Some(workspace) => format!("the answer for the workspace `{workspace}`"),
+                None => "an earlier answer".into(),
+            };
+            *text = json!(format!(
+                "Unchanged: word for word what you were given with {with}, and your context was not compacted since. If you no longer have it, call this again with `{WHOLE}` set to true."
+            ));
+            true
+        };
+        if let Some(text) = answer.pointer_mut("/content/0/text") {
+            let told = text.as_str().map(serde_json::from_str::<Value>);
+            if let Some(Ok(mut told)) = told {
+                if each_long(&mut told, &mut Vec::new(), &mut each) {
+                    *text = json!(told.to_string());
+                }
+            }
+        }
+        if let Some(told) = answer.get_mut("structuredContent") {
+            each_long(told, &mut Vec::new(), &mut each);
+        }
+    }
+
     /// `agent` calls the first tool in `workspace`.
     pub fn started(&self, agent: &str, workspace: Option<&str>) -> Started {
         Started {
             agent: agent.to_string(),
             workspace: workspace.map(str::to_owned),
             compactions: self.agents().get(agent).map_or(0, |r| r.compactions),
+            has: HashSet::new(),
         }
     }
 
@@ -164,6 +273,7 @@ impl GroundFirst {
         if read.compactions != call.compactions {
             return false;
         }
+        read.texts.insert(call.workspace.clone(), call.has);
         read.lost.remove(&call.workspace);
         read.now.insert(call.workspace);
         true
@@ -174,6 +284,7 @@ impl GroundFirst {
         let mut agents = self.agents();
         let read = agents.entry(agent.to_string()).or_default();
         read.compactions += 1;
+        read.texts.clear();
         let gone = std::mem::take(&mut read.now);
         read.lost.extend(gone);
     }

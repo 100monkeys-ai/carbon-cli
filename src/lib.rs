@@ -34,6 +34,7 @@ pub mod materialize;
 pub mod mcp;
 pub mod oauth;
 pub mod output;
+pub mod own_run;
 pub mod own_tools;
 pub mod patch;
 pub mod reference;
