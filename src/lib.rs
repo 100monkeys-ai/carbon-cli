@@ -19,6 +19,7 @@ macro_rules! mcp_api_version {
 
 pub mod auth;
 pub mod broker;
+pub mod call_owner;
 pub mod catalog;
 pub mod cli;
 pub mod config;
