@@ -242,8 +242,31 @@ did what:
 - Nobody is asked before an agent writes a page. In a public workspace, anyone
   can read it at once.
 
-The Claude Code plugin in `repos/carbon-plugin` brings the hooks and starts the
-program. These names are for people to type:
+With `--harness codex` the program serves Codex instead of Claude Code:
+
+- Codex starts one program for all its agents only when that speaks MCP
+  `2026-07-28`. This program does, beside the older revisions.
+- The hook names the call, and the agent is the thread Codex itself puts on the
+  hook's message. What the message or the agent says about it is not read. Codex
+  does not say a helper's type, so `--helper-types` has no effect.
+- A plugin of Codex cannot ask you for a profile. The main agent works under the
+  one `carbon` uses, and helpers under the one that `CARBON_HELPERS` names in the
+  environment. Without it they work under the main agent's.
+- Codex cuts the middle out of a long answer without telling the program. So the
+  answer of the tool of `--first` comes in parts of at most 35,000 bytes, one
+  call each. In the middle of each part stands a code. The next part is given
+  for that code, and the agent's other calls are refused until every code came
+  back. After a compaction it all begins again, with new codes.
+- A code shows that the agent saw the middle of a part, not that it read every
+  word. An agent that has one script print two parts together may lose text
+  although it finds both codes. Each part asks it not to.
+- Long answers of other tools are passed on as they are. Codex marks where it
+  cuts them.
+- Whether you are asked before a call lands code is up to your Codex settings.
+  `--ask` there only refuses a call that would land code without a lane.
+
+The plugin in `repos/carbon-plugin` brings the hooks and starts the program, in
+Claude Code and in Codex. These names are for people to type:
 
 | Where | What you type |
 | --- | --- |
@@ -251,6 +274,7 @@ program. These names are for people to type:
 | In a shell, to see whether agents can be served | `carbon mcp proxy --agents --check`, with `--main <name>` for a profile that is not the one in use |
 | In Claude Code, once | `/plugin marketplace add 100monkeys-ai/carbon-plugin`, then `/plugin install carbon@100monkeys-ai` |
 | In Claude Code, to name other profiles | `/plugin configure carbon@100monkeys-ai`, then `/reload-plugins` |
+| In a shell, once, for Codex | `codex plugin marketplace add 100monkeys-ai/carbon-plugin`, then `codex plugin add carbon@100monkeys-ai` |
 
 The other options above are the plugin's to give, and the names of the tools are
 the agents' to use.

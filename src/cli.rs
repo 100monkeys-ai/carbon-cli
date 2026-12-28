@@ -357,7 +357,8 @@ pub struct ProxyArgs {
     #[arg(long, value_name = "PROFILE", requires = "agents")]
     pub main: Option<String>,
     /// The profile of helper agents (default: the main agent's; each helper
-    /// still has a session of its own).
+    /// still has a session of its own). With `--harness codex`, the environment
+    /// variable `CARBON_HELPERS` names it where this option does not.
     #[arg(long, value_name = "PROFILE", requires = "agents")]
     pub helpers: Option<String>,
     /// Profiles by a helper's type, as `type=profile`, separated by commas.
@@ -392,6 +393,12 @@ pub struct ProxyArgs {
     /// at once.
     #[arg(long, value_name = "TOOL", requires = "agents")]
     pub release: Option<String>,
+    /// The harness that starts this program: `claude-code` (the default) or
+    /// `codex`. It decides where the call's id and the agent are read from. For
+    /// `codex`, the answer of the tool that comes first is given in parts, one
+    /// call each.
+    #[arg(long, value_name = "NAME", requires = "agents")]
+    pub harness: Option<String>,
     /// Serve nobody: say whether this program can serve agents with the
     /// options given. Exit code 0 when every profile they name is there and
     /// has a seat grant; else 1, and what is missing. It reads no token and
@@ -5431,7 +5438,7 @@ async fn mcp_proxy_cmd(ctx: &Ctx) -> Result<ExitCode> {
 
 /// `carbon mcp proxy --agents` (Carbon Forge ADR-0249 D1).
 async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
-    use crate::agents::{Open, Profile, Profiles, serve, types};
+    use crate::agents::{Harness, Manner, Open, Profile, Profiles, serve, types};
     if ctx.token_stdin {
         bail!(
             "--agents reads the harness's messages from stdin, so it can't take a token from there: sign in with `carbon auth login`."
@@ -5447,15 +5454,25 @@ async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
         }
     };
     let main = named(given(a.main).unwrap_or_else(|| ctx.profile.clone()));
+    let harness = Harness::named(given(a.harness).as_deref())?;
+    // A plugin of Codex cannot ask the person for it, as one of Claude Code can.
+    let from_env = || match harness {
+        Harness::Codex => given(std::env::var("CARBON_HELPERS").ok()),
+        Harness::ClaudeCode => None,
+    };
+    let helpers = given(a.helpers).or_else(from_env);
     let profiles = Profiles {
-        helpers: given(a.helpers).map_or_else(|| main.clone(), named),
+        helpers: helpers.map_or_else(|| main.clone(), named),
         by_type: types(&a.helper_types.unwrap_or_default())?
             .into_iter()
             .map(|(kind, profile)| (kind, named(profile)))
             .collect(),
         main,
     };
-    let gate = crate::ground_first::GroundFirst::new(given(a.first), a.before);
+    let mut gate = crate::ground_first::GroundFirst::new(given(a.first), a.before);
+    if harness == Harness::Codex {
+        gate = gate.in_parts();
+    }
     let own = crate::own_tools::OwnTools::new(given(a.folder), given(a.runs));
     let ask = match given(a.ask).as_deref().map(str::trim) {
         None | Some("true") => true,
@@ -5482,7 +5499,8 @@ async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
         let ctx = ctx.clone();
         Box::pin(async move { ctx.agent_session(profile, session).await })
     });
-    serve(profiles, gate, own, ask, open, run, given(a.release)).await?;
+    let manner = Manner { harness, ask };
+    serve(profiles, gate, own, manner, open, run, given(a.release)).await?;
     ok()
 }
 

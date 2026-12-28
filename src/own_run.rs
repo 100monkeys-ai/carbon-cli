@@ -80,6 +80,12 @@ impl Run {
         format!("helper-{}-{}", self.name, short(helper))
     }
 
+    /// The name of the session of a main agent that is not the run's first,
+    /// where one program serves several sessions of a harness.
+    pub fn other_main(&self, agent: &str) -> String {
+        format!("main-{}-{}", self.name, short(agent))
+    }
+
     /// A session was opened under this name.
     pub fn has_opened(&self) {
         if let Some(file) = &self.file {

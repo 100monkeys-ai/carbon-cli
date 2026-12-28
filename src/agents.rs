@@ -26,7 +26,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Stdout};
 use tokio::sync::Mutex;
 use tokio::task::{JoinSet, LocalSet};
 
-use crate::call_owner::{Agent, CallOwners, WAIT};
+use crate::call_owner::{Agent, CallOwners, Refusal, WAIT};
 use crate::ground_first::{GroundFirst, Started, WHOLE};
 use crate::mcp::{self, McpClient, McpError};
 use crate::own_run::Run;
@@ -34,6 +34,17 @@ use crate::own_tools::{self, OwnTools};
 
 /// Where Claude Code puts the id of a tool call, in the call's `_meta`.
 const CALL_ID: &str = "claudecode/toolUseId";
+
+/// Where Codex puts it. A hook's own call has none.
+const CODEX_CALL_ID: &str = "callId";
+
+/// Where Codex puts the thread a call comes from, in the `_meta` of an agent's
+/// call and of a hook's: each agent has a thread of its own.
+const CODEX_THREAD: &str = "threadId";
+
+/// Where Codex puts the session of an agent's call: the thread of the session's
+/// main agent, for a helper and for a helper's helper too.
+const CODEX_SESSION: &str = "sessionId";
 
 /// What only the harness's hooks call: which agent makes a call, that a helper
 /// started, and that an agent's context was compacted. They are listed
@@ -83,8 +94,20 @@ const ASK_THE_PERSON: &str = "anthropic/requiresUserInteraction";
 /// agent whole. A longer one it puts in a file and shows the beginning.
 const WHOLE_ANSWER: (&str, u32) = ("anthropic/maxResultSizeChars", 500_000);
 
-/// The revisions of the protocol this program speaks with the harness.
+/// The revisions of the protocol this program speaks with a harness that says
+/// `initialize` first.
 const PROTOCOLS: [&str; 4] = ["2025-06-18", "2025-11-25", "2025-03-26", "2024-11-05"];
+
+/// The revision that has no `initialize`: the harness asks `server/discover`,
+/// and names the revision in each request. Codex shares one program among its
+/// agents only under this one.
+const NEWEST: &str = "2026-07-28";
+
+/// Where a request names its revision, in its `_meta`.
+const PROTOCOL: &str = "io.modelcontextprotocol/protocolVersion";
+
+/// The error for a revision this program does not speak.
+const UNSUPPORTED_PROTOCOL: i64 = -32022;
 
 /// How long calls under way may still take once the harness has gone.
 const LAST_CALLS: Duration = Duration::from_secs(10);
@@ -96,6 +119,92 @@ const LAST_WORD: Duration = Duration::from_secs(2);
 /// How long an agent goes on with a token that is good but due, after no new
 /// one could be had, before this program tries again. In seconds.
 const NEXT_TRY: i64 = 30;
+
+/// The harness this program serves: what it says about a call, and where.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Harness {
+    #[default]
+    ClaudeCode,
+    Codex,
+}
+
+impl Harness {
+    /// The harness of that name; Claude Code for none.
+    pub fn named(name: Option<&str>) -> Result<Self> {
+        match name.map(str::trim) {
+            None | Some("claude-code") => Ok(Self::ClaudeCode),
+            Some("codex") => Ok(Self::Codex),
+            Some(other) => bail!("--harness is `claude-code` or `codex`, not `{other}`"),
+        }
+    }
+
+    /// The id the harness gave a call.
+    fn call_id(self, params: &Value) -> Option<&str> {
+        match self {
+            Self::ClaudeCode => call_id(params),
+            Self::Codex => id_under(CODEX_CALL_ID, params),
+        }
+    }
+
+    /// What a hook said. Claude Code fills the agent into the message. A hook
+    /// of Codex cannot do that for a main agent, so there the agent is the
+    /// thread Codex itself puts on the message: the main agent where that is
+    /// the session. What the message says about the agent is not read.
+    fn said(self, params: &Value) -> Result<Value, Refusal> {
+        let mut said = params["arguments"].clone();
+        if self == Self::Codex {
+            let thread = text_in(&params["_meta"], CODEX_THREAD);
+            let (Some(thread), Some(session)) = (thread, text_in(&said, "session")) else {
+                return Err(Refusal::HookSaidTooLittle);
+            };
+            let helper = codex_helper(session, thread);
+            // The thread alone tells an agent from every other. A helper that
+            // is resumed keeps it, and may be given another session.
+            let known = json!({"session": thread, "agent": helper, "kind": ""});
+            let fields = said.as_object_mut().ok_or(Refusal::HookSaidTooLittle)?;
+            fields.extend(known.as_object().cloned().unwrap_or_default());
+        }
+        Ok(said)
+    }
+
+    /// Refuses a call that the harness itself puts down to another agent than
+    /// the hook named, or to none. Only Codex says it with the call.
+    fn confirm(self, params: &Value, agent: &Agent) -> Result<(), Refusal> {
+        if self == Self::ClaudeCode {
+            return Ok(());
+        }
+        let of = |key: &str| text_in(&params["_meta"], key);
+        let (Some(thread), Some(session)) = (of(CODEX_THREAD), of(CODEX_SESSION)) else {
+            return Err(Refusal::NotConfirmed);
+        };
+        let named = agent.id.as_deref().unwrap_or_default();
+        if agent.session == thread && named == codex_helper(session, thread) {
+            Ok(())
+        } else {
+            Err(Refusal::NotConfirmed)
+        }
+    }
+}
+
+/// The text under `key`: none where it is missing, empty or not filled in.
+fn text_in<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    let text = value[key].as_str()?;
+    (!text.is_empty() && !text.contains("${")).then_some(text)
+}
+
+/// A helper of Codex, by its thread; empty for a main agent, whose thread has
+/// the id of its session.
+fn codex_helper<'a>(session: &str, thread: &'a str) -> &'a str {
+    if session == thread { "" } else { thread }
+}
+
+/// How this program serves: which harness, and whether the person is asked
+/// before code lands or is pushed, or a site is published.
+#[derive(Debug, Clone, Copy)]
+pub struct Manner {
+    pub harness: Harness,
+    pub ask: bool,
+}
 
 /// A profile agents work under.
 #[derive(Debug, Clone, Default)]
@@ -181,19 +290,25 @@ struct Proxy {
     gate: GroundFirst,
     open: Open,
     own: OwnTools,
+    harness: Harness,
     /// Whether the person is asked before code lands or is pushed, or a site is
     /// published.
     ask: bool,
+    /// The first session of the harness whose main agent called.
+    first_session: RefCell<Option<String>>,
     /// Tells this run's sessions from those of another.
     run: Run,
     /// The server's tool that ends a session on its seat.
     release: Option<String>,
-    /// By [`key`]; the main agent has one place for the whole run, also after
-    /// a person cleared its context.
+    /// By [`key`]; Claude Code's main agent has one place for the whole run,
+    /// also after a person cleared its context. Codex may run several sessions
+    /// through one program, so there it is the main agent of the first.
     places: RefCell<HashMap<Option<String>, Rc<Place>>>,
     tools: Mutex<Option<Rc<Vec<Value>>>>,
     /// The harness has a stand-in in place of the server's tools.
     stands_in: Cell<bool>,
+    /// The harness speaks the newest revision of the protocol.
+    speaks_newest: Cell<bool>,
     /// The requests under way, and whether the harness has given one up.
     under_way: RefCell<HashMap<String, bool>>,
     out: Mutex<Stdout>,
@@ -240,7 +355,12 @@ fn is_offered(tool: &str) -> bool {
 /// The id the harness gave a call. One of another type than text counts as an
 /// empty one, never as none: only a hook's call has none.
 fn call_id(params: &Value) -> Option<&str> {
-    let id = params.get("_meta")?.get(CALL_ID)?;
+    id_under(CALL_ID, params)
+}
+
+/// The same under another name.
+fn id_under<'a>(name: &str, params: &'a Value) -> Option<&'a str> {
+    let id = params.get("_meta")?.get(name)?;
     Some(id.as_str().unwrap_or_default())
 }
 
@@ -254,6 +374,43 @@ fn hello(params: &Value) -> Value {
         "capabilities": {"tools": {"listChanged": true}},
         "serverInfo": {"name": "carbon", "version": env!("CARGO_PKG_VERSION")},
     })
+}
+
+/// The revisions this program speaks, the newest first.
+fn spoken() -> Vec<&'static str> {
+    [NEWEST].into_iter().chain(PROTOCOLS).collect()
+}
+
+/// The answer to `server/discover`. It does not promise word of a changed tool
+/// list: under this revision a harness has to subscribe for it, and nothing
+/// here takes a subscription.
+fn discovered() -> Value {
+    json!({
+        "supportedVersions": spoken(),
+        "capabilities": {"tools": {}},
+        "_meta": {"io.modelcontextprotocol/serverInfo": {
+            "name": "carbon", "version": env!("CARGO_PKG_VERSION")
+        }},
+    })
+}
+
+/// Gives the result of `method` what the newest revision asks of it: that it is
+/// complete and, for what a harness may keep, how long and for whom. The tools
+/// are those of one person's seat and may change, so nothing is kept.
+fn in_newest(method: &str, result: &mut Value) {
+    let Some(result) = result.as_object_mut() else {
+        return;
+    };
+    result.insert("resultType".into(), json!("complete"));
+    if ["server/discover", "tools/list"].contains(&method) {
+        result.insert("ttlMs".into(), json!(0));
+        result.insert("cacheScope".into(), json!("private"));
+    }
+}
+
+/// An answer that is one text.
+fn text_answer(text: &str) -> Value {
+    json!({"content": [{"type": "text", "text": text}]})
 }
 
 /// A refused call as the agent reads it: the sentence, then what the server
@@ -271,15 +428,28 @@ fn refusal(e: &anyhow::Error) -> Value {
 }
 
 impl Proxy {
+    /// Whether `agent` is the main agent of another session of the harness than
+    /// the first. In Claude Code a new session is the same agent, cleared.
+    fn is_another_main(&self, agent: &Agent) -> bool {
+        if self.harness == Harness::ClaudeCode || agent.id.is_some() {
+            return false;
+        }
+        let mut first = self.first_session.borrow_mut();
+        *first.get_or_insert_with(|| agent.session.clone()) != agent.session
+    }
+
     /// The place of `agent`; the main agent's for none.
     fn place(&self, agent: Option<&Agent>) -> Rc<Place> {
-        let helper = agent.filter(|a| a.id.is_some());
+        let other = agent.filter(|a| a.id.is_some() || self.is_another_main(a));
         let mut places = self.places.borrow_mut();
         places
-            .entry(helper.map(key))
+            .entry(other.map(key))
             .or_insert_with(|| {
-                let (profile, session) = match helper {
+                let (profile, session) = match other {
                     None => (&self.profiles.main, format!("main-{}", self.run.name)),
+                    Some(agent) if agent.id.is_none() => {
+                        (&self.profiles.main, self.run.other_main(&key(agent)))
+                    }
                     Some(agent) => (self.profiles.of(agent), self.run.helper(&key(agent))),
                 };
                 Rc::new(Place {
@@ -365,6 +535,9 @@ impl Proxy {
             if self.gate.is_first(&name) {
                 tell(tool, WHOLE_ANSWER.0, json!(WHOLE_ANSWER.1));
                 GroundFirst::described(tool);
+                if self.gate.gives_parts() {
+                    GroundFirst::described_in_parts(tool);
+                }
             }
             if self.ask && LANDING.contains(&form.as_str()) {
                 tell(tool, ASK_THE_PERSON, json!(true));
@@ -402,9 +575,10 @@ impl Proxy {
         }
     }
 
-    /// Tells the harness to list the tools again, now that they can be had.
+    /// Tells the harness to list the tools again, now that they can be had. In
+    /// the newest revision only a harness that subscribed may be told.
     async fn has_tools(&self) {
-        if self.stands_in.replace(false) {
+        if self.stands_in.replace(false) && !self.speaks_newest.get() {
             let news = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
             let mut out = self.out.lock().await;
             let _ = write_line(&mut out, &news).await;
@@ -456,13 +630,14 @@ impl Proxy {
     async fn call(&self, params: &Value) -> Result<(Value, Option<Started>)> {
         let tool = params["name"].as_str().unwrap_or_default();
         let sent = &params["arguments"];
-        let id = call_id(params);
+        let id = self.harness.call_id(params);
         if id.is_none() && FOR_HOOKS.contains(&tool) {
-            self.hook(tool, sent)?;
+            self.hook(tool, &self.harness.said(params)?)?;
             let done = json!({"content": [{"type": "text", "text": "{}"}]});
             return Ok((done, None));
         }
         let agent = self.owners.owner(id, sent).await?;
+        self.harness.confirm(params, &agent)?;
 
         let tools = self.tools(false).await?;
         self.has_tools().await;
@@ -509,6 +684,13 @@ impl Proxy {
                 "Refused: without `lane` this call lands at once, and the person wants to be asked before anything lands. Name an open lane in `lane`."
             );
         }
+        let in_parts = self.gate.is_first(tool) && self.gate.gives_parts();
+        if in_parts {
+            let step = self.gate.step(&agent, workspace.as_deref(), sent);
+            if let Some(part) = step.map_err(|refused| anyhow!("{refused}"))? {
+                return Ok((text_answer(&part), None));
+            }
+        }
         let mut started = None;
         if self.gate.is_first(tool) {
             arguments = GroundFirst::arguments(&arguments);
@@ -527,16 +709,33 @@ impl Proxy {
             let whole = sent[WHOLE] == true;
             self.gate.once(started, &mut answer, whole);
         }
+        if in_parts {
+            if let Some(started) = started.take() {
+                let part = self.gate.first_part(started, &answer);
+                let part = part.map_err(|refused| anyhow!("{refused}"))?;
+                return Ok((text_answer(&part), None));
+            }
+        }
         Ok((answer, started))
     }
 
     /// Answers one request of the harness.
     async fn reply(&self, id: Value, message: Value) {
         let params = &message["params"];
+        let method = message["method"].as_str().unwrap_or_default();
+        let revision = params["_meta"][PROTOCOL].as_str();
+        let is_newest = revision == Some(NEWEST);
+        if is_newest {
+            self.speaks_newest.set(true);
+        }
         let mut read = None;
-        let answer = match message["method"].as_str().unwrap_or_default() {
+        let answer = match method {
+            _ if revision.is_some_and(|r| !spoken().contains(&r)) => {
+                Err((UNSUPPORTED_PROTOCOL, "Unsupported protocol version".into()))
+            }
             "initialize" => Ok(hello(params)),
-            "ping" => Ok(json!({})),
+            "server/discover" => Ok(discovered()),
+            "ping" if !is_newest => Ok(json!({})),
             "tools/list" => Ok(self.listed().await),
             "tools/call" => Ok(match self.call(params).await {
                 Ok((answer, started)) => {
@@ -548,9 +747,18 @@ impl Proxy {
             other => Err((-32601, format!("there is no method `{other}` here"))),
         };
         let line = match answer {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Ok(mut result) => {
+                if is_newest {
+                    in_newest(method, &mut result);
+                }
+                json!({"jsonrpc": "2.0", "id": id, "result": result})
+            }
             Err((code, message)) => {
-                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+                let mut error = json!({"code": code, "message": message});
+                if code == UNSUPPORTED_PROTOCOL {
+                    error["data"] = json!({"requested": revision, "supported": spoken()});
+                }
+                json!({"jsonrpc": "2.0", "id": id, "error": error})
             }
         };
         let mut out = self.out.lock().await;
@@ -638,13 +846,12 @@ async fn told_to_stop() {
 
 /// Serves the harness on stdin and stdout until it goes or tells this program
 /// to stop; the sessions are then ended with `release`. Requests are answered
-/// side by side. With `ask`, the harness asks the person before code lands or
-/// is pushed, or a site is published.
+/// side by side.
 pub async fn serve(
     profiles: Profiles,
     gate: GroundFirst,
     own: OwnTools,
-    ask: bool,
+    manner: Manner,
     open: Open,
     run: Run,
     release: Option<String>,
@@ -655,12 +862,15 @@ pub async fn serve(
         gate,
         open,
         own,
-        ask,
+        harness: manner.harness,
+        ask: manner.ask,
+        first_session: RefCell::default(),
         run,
         release,
         places: RefCell::default(),
         tools: Mutex::new(None),
         stands_in: Cell::new(false),
+        speaks_newest: Cell::new(false),
         under_way: RefCell::default(),
         out: Mutex::new(tokio::io::stdout()),
     });

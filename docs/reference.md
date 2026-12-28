@@ -1080,7 +1080,7 @@ Options:
 
 - `--agents`: Serve all agents of one harness: each works in a session of its own on a seat, and its token is held in memory only. A hook of the harness must say which agent makes each call; without it the call is refused
 - `--main <PROFILE>`: The main agent's profile (default: the profile in use). It needs a seat grant, as every profile here. An empty text counts as not given, here and in the options below
-- `--helpers <PROFILE>`: The profile of helper agents (default: the main agent's; each helper still has a session of its own)
+- `--helpers <PROFILE>`: The profile of helper agents (default: the main agent's; each helper still has a session of its own). With `--harness codex`, the environment variable `CARBON_HELPERS` names it where this option does not
 - `--helper-types <TYPE=PROFILE>`: Profiles by a helper's type, as `type=profile`, separated by commas
 - `--first <TOOL>`: The tool each agent must call before any other, in each workspace, and again after its context was compacted. This program never calls it by itself
 - `--before <TOOL>`: A tool let through before the one that comes first; repeatable
@@ -1088,6 +1088,7 @@ Options:
 - `--ask <BOOL>`: Whether the harness asks you before code lands, is reviewed, approved, cut, rendered or pushed, a site is published, or a pipeline is started or resumed: `true` (the default) or `false`. With `false`, what the seat may do on the server decides alone
 - `--runs <TOOL>`: The server's tool that lists runs. With it, agents get a tool that waits until a run has ended
 - `--release <TOOL>`: The server's tool that ends a session on its seat. With it, this program ends the sessions it opened when it is told to stop, in the workspace of their profile, so that their places on the seat are free at once
+- `--harness <NAME>`: The harness that starts this program: `claude-code` (the default) or `codex`. It decides where the call's id and the agent are read from. For `codex`, the answer of the tool that comes first is given in parts, one call each
 - `--check`: Serve nobody: say whether this program can serve agents with the options given. Exit code 0 when every profile they name is there and has a seat grant; else 1, and what is missing. It reads no token and asks no server, so it does not see whether you are signed in
 
 ## `carbon changes`

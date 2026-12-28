@@ -73,6 +73,10 @@ pub enum Refusal {
     NamedTwice,
     #[error("Refused: the id of this call was used before.")]
     UsedBefore,
+    #[error(
+        "Refused: what the harness says about this call does not fit the agent the hook named for it, so nobody can say which agent made it. This version of the harness may not be supported."
+    )]
+    NotConfirmed,
     #[error("Refused: another plugin changed this call after the agent made it.")]
     Changed,
     #[error(

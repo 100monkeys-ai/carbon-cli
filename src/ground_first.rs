@@ -10,6 +10,9 @@
 //! given each long text once, and all of them again after a compaction. This
 //! program goes by what it has given the agent, never by what the agent says.
 //!
+//! Where the harness may cut a long answer without a word, the answer is given
+//! in parts ([`crate::in_parts`]), and counts once every part has been read.
+//!
 //! This keeps the agent's session with the server, and all it holds there. It
 //! is no rule of the server: another connection is not held by it.
 
@@ -20,6 +23,8 @@ use std::sync::{Mutex, MutexGuard};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+use crate::in_parts::{self, Parts};
+
 /// The arguments the first tool is called with. Any other could ask for less
 /// than the whole text, such as one naming the version the agent has already
 /// read, and lost.
@@ -27,6 +32,11 @@ const KEPT_ARGUMENTS: [&str; 2] = ["workspace", "instance"];
 
 /// The argument with which an agent asks for all of the texts again.
 pub const WHOLE: &str = "whole";
+
+/// The arguments with which an agent asks for a part, and gives back the code
+/// of one.
+const PART: &str = "part";
+const CODE: &str = "code";
 
 /// A text or a list shorter than this many bytes is always given.
 const LONG: usize = 1000;
@@ -40,6 +50,10 @@ pub struct Held {
     first: String,
     workspace: Option<String>,
     compacted: bool,
+    /// The answer comes in parts.
+    in_parts: bool,
+    /// The part whose code has to come back next, once the first was given.
+    waits_for: Option<usize>,
 }
 
 impl fmt::Display for Held {
@@ -49,6 +63,22 @@ impl fmt::Display for Held {
             Some(workspace) => format!(" for the workspace {workspace}"),
             None => String::new(),
         };
+        if self.in_parts {
+            let why = match self.waits_for {
+                Some(_) => format!("you have not read all of what `{first}` answers{of}"),
+                None if self.compacted => format!(
+                    "your context was compacted and what `{first}` answered{of} is gone from it"
+                ),
+                None => format!("you have not called `{first}`{of} yet"),
+            };
+            let with = self.waits_for.map_or_else(String::new, |part| {
+                format!(" with `{CODE}` set to the code in the middle of part {part}")
+            });
+            return write!(
+                f,
+                "Refused: {why}, so call `{first}`{of}{with}, do what each part says until it answers that you have read all of them, then make this call again."
+            );
+        }
         if self.compacted {
             write!(
                 f,
@@ -79,6 +109,13 @@ pub struct Started {
     has: HashSet<Print>,
 }
 
+/// An answer an agent is given in parts.
+struct Reading {
+    parts: Parts,
+    /// What counts once every part has been read.
+    call: Option<Started>,
+}
+
 /// What one agent has read.
 #[derive(Default)]
 struct Read {
@@ -90,13 +127,30 @@ struct Read {
     /// answer for each workspace. One given before that and changed since is
     /// not among them, though the agent can still see it.
     texts: HashMap<Option<String>, HashSet<Print>>,
+    /// The latest answer for each workspace, where it is given in parts.
+    parts: HashMap<Option<String>, Reading>,
     compactions: u64,
+}
+
+impl Read {
+    /// `call` was answered, and the agent has the answer. False when its
+    /// context was compacted meanwhile.
+    fn count(&mut self, call: Started) -> bool {
+        if self.compactions != call.compactions {
+            return false;
+        }
+        self.texts.insert(call.workspace.clone(), call.has);
+        self.lost.remove(&call.workspace);
+        self.now.insert(call.workspace);
+        true
+    }
 }
 
 /// What each agent has read, and what is held until it has.
 pub struct GroundFirst {
     first: Option<String>,
     before: Vec<String>,
+    gives_parts: bool,
     agents: Mutex<HashMap<String, Read>>,
 }
 
@@ -145,8 +199,22 @@ impl GroundFirst {
         Self {
             first,
             before,
+            gives_parts: false,
             agents: Mutex::default(),
         }
+    }
+
+    /// The same, giving the first tool's answer in parts.
+    pub fn in_parts(self) -> Self {
+        Self {
+            gives_parts: true,
+            ..self
+        }
+    }
+
+    /// Whether the first tool's answer is given in parts.
+    pub fn gives_parts(&self) -> bool {
+        self.gives_parts
     }
 
     fn agents(&self) -> MutexGuard<'_, HashMap<String, Read>> {
@@ -182,9 +250,12 @@ impl GroundFirst {
         if read.is_some_and(|r| covers(&r.now, &workspace)) {
             return Ok(());
         }
+        let reading = read.and_then(|r| r.parts.get(&workspace));
         Err(Held {
             first: first.clone(),
             compacted: read.is_some_and(|r| covers(&r.lost, &workspace)),
+            in_parts: self.gives_parts,
+            waits_for: reading.map(|r| r.parts.waits_for()),
             workspace,
         })
     }
@@ -208,6 +279,86 @@ impl GroundFirst {
                 json!({"type": "boolean", "description": about}),
             );
         }
+    }
+
+    /// Adds the arguments with which an agent gets an answer part by part.
+    pub fn described_in_parts(tool: &mut Value) {
+        let takes = tool.pointer_mut("/inputSchema/properties");
+        if let Some(takes) = takes.and_then(Value::as_object_mut) {
+            let part = "Which part of the answer to give. Leave it out for the first.";
+            takes.insert(PART.into(), json!({"type": "integer", "description": part}));
+            let code = "The code that stands in the middle of the part you read last.";
+            takes.insert(CODE.into(), json!({"type": "string", "description": code}));
+        }
+    }
+
+    /// What `agent` gets for a call of the first tool with the arguments `sent`
+    /// out of an answer it is reading in parts: a part, that it has read them
+    /// all, or a refusal. None when the server has to be asked.
+    pub fn step(
+        &self,
+        agent: &str,
+        workspace: Option<&str>,
+        sent: &Value,
+    ) -> Result<Option<String>, String> {
+        let first = self.first().unwrap_or_default();
+        let part = match &sent[PART] {
+            Value::Null => None,
+            Value::String(text) if text.trim().is_empty() => None,
+            Value::String(text) => Some(text.trim().parse().ok()),
+            other => Some(other.as_u64().and_then(|n| usize::try_from(n).ok())),
+        };
+        let part = match part {
+            Some(None) => return Err(format!("Refused: `{PART}` is a number, such as 2.")),
+            Some(part) => part,
+            None => None,
+        };
+        let code = sent[CODE].as_str().map(|c| c.trim().to_ascii_uppercase());
+        let code = code.filter(|code| !code.is_empty());
+        let starts = code.is_none() && part.is_none_or(|part| part == 1);
+        if starts && sent[WHOLE] == true {
+            return Ok(None);
+        }
+        let mut agents = self.agents();
+        let read = agents.entry(agent.to_string()).or_default();
+        let Some(reading) = read.parts.get_mut(&workspace.map(str::to_owned)) else {
+            if starts {
+                return Ok(None);
+            }
+            return Err(format!(
+                "Refused: there is no part of this answer in your context, so call `{first}` without `{PART}` and `{CODE}` to begin with the first."
+            ));
+        };
+        if starts && part.is_none() && reading.parts.are_read() {
+            return Ok(None);
+        }
+        let said = reading.parts.step(part, code.as_deref())?;
+        if reading.parts.are_read() {
+            if let Some(call) = reading.call.take() {
+                read.count(call);
+            }
+        }
+        Ok(Some(said))
+    }
+
+    /// The first part of `answer`, which the first tool gave to `call`. It
+    /// counts once the codes of all its parts came back.
+    pub fn first_part(&self, call: Started, answer: &Value) -> Result<String, String> {
+        let first = self.first().unwrap_or_default();
+        let mut parts = Parts::new(first, &in_parts::text_of(answer))
+            .map_err(|e| format!("Refused: no random codes can be had here: {e}"))?;
+        let mut agents = self.agents();
+        let read = agents.entry(call.agent.clone()).or_default();
+        if read.compactions != call.compactions {
+            return Err(format!(
+                "Refused: your context was compacted while `{first}` answered, so call it again."
+            ));
+        }
+        let part = parts.step(None, None)?;
+        let workspace = call.workspace.clone();
+        let call = Some(call);
+        read.parts.insert(workspace, Reading { parts, call });
+        Ok(part)
     }
 
     /// Takes out of the answer to `call` each long text the agent has in its
@@ -269,14 +420,7 @@ impl GroundFirst {
     /// the rest, so it does not count.
     pub fn answered(&self, call: Started) -> bool {
         let mut agents = self.agents();
-        let read = agents.entry(call.agent).or_default();
-        if read.compactions != call.compactions {
-            return false;
-        }
-        read.texts.insert(call.workspace.clone(), call.has);
-        read.lost.remove(&call.workspace);
-        read.now.insert(call.workspace);
-        true
+        agents.entry(call.agent.clone()).or_default().count(call)
     }
 
     /// The context of `agent` was compacted: it has read nothing any more.
@@ -285,6 +429,7 @@ impl GroundFirst {
         let read = agents.entry(agent.to_string()).or_default();
         read.compactions += 1;
         read.texts.clear();
+        read.parts.clear();
         let gone = std::mem::take(&mut read.now);
         read.lost.extend(gone);
     }
