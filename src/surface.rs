@@ -239,6 +239,7 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     ("exec", "none", false),
     ("spawn", "none", false),
     ("mcp proxy", "none", false),
+    ("mcp caller", "none", false),
 ];
 
 /// One output shape, parsed from its declaration.

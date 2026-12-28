@@ -9,12 +9,17 @@
 //! A code that comes back shows that the agent saw the place where it stood,
 //! not that it read every word. An agent that has one script print two parts
 //! can still lose text between their codes; each part asks it not to.
+//!
+//! Grok cuts a long answer too, at a smaller size.
 
 use serde_json::Value;
 
 /// The most bytes in a part, counted as JSON writes them: a harness may hand
 /// an answer on in that form, in which a quote or a line's end is two.
 pub const LIMIT: usize = 35_000;
+
+/// The same for Grok, which by default passes on 20,000 bytes.
+pub const GROK_LIMIT: usize = 19_000;
 
 /// What the words around the text and its code may take of that.
 const FRAME: usize = 2_000;
@@ -164,7 +169,12 @@ pub struct Parts {
 impl Parts {
     /// The parts of `text`, which the tool `first` answered, with new codes.
     pub fn new(first: &str, text: &str) -> Result<Self, getrandom::Error> {
-        let pieces = pieces(text, LIMIT - FRAME);
+        Self::of(first, text, LIMIT)
+    }
+
+    /// The same, with at most `most` bytes in a part.
+    pub fn of(first: &str, text: &str, most: usize) -> Result<Self, getrandom::Error> {
+        let pieces = pieces(text, most - FRAME);
         let all = pieces.len();
         let part = |(at, piece): (usize, &&str)| Part::new(first, at + 1, all, piece);
         Ok(Self {

@@ -150,7 +150,9 @@ impl Read {
 pub struct GroundFirst {
     first: Option<String>,
     before: Vec<String>,
-    gives_parts: bool,
+    /// The most bytes in a part, where the first tool's answer is given in
+    /// parts.
+    part: Option<usize>,
     agents: Mutex<HashMap<String, Read>>,
 }
 
@@ -199,22 +201,23 @@ impl GroundFirst {
         Self {
             first,
             before,
-            gives_parts: false,
+            part: None,
             agents: Mutex::default(),
         }
     }
 
-    /// The same, giving the first tool's answer in parts.
-    pub fn in_parts(self) -> Self {
+    /// The same, giving the first tool's answer in parts of at most `most`
+    /// bytes.
+    pub fn in_parts(self, most: usize) -> Self {
         Self {
-            gives_parts: true,
+            part: Some(most),
             ..self
         }
     }
 
     /// Whether the first tool's answer is given in parts.
     pub fn gives_parts(&self) -> bool {
-        self.gives_parts
+        self.part.is_some()
     }
 
     fn agents(&self) -> MutexGuard<'_, HashMap<String, Read>> {
@@ -254,7 +257,7 @@ impl GroundFirst {
         Err(Held {
             first: first.clone(),
             compacted: read.is_some_and(|r| covers(&r.lost, &workspace)),
-            in_parts: self.gives_parts,
+            in_parts: self.gives_parts(),
             waits_for: reading.map(|r| r.parts.waits_for()),
             workspace,
         })
@@ -345,7 +348,8 @@ impl GroundFirst {
     /// counts once the codes of all its parts came back.
     pub fn first_part(&self, call: Started, answer: &Value) -> Result<String, String> {
         let first = self.first().unwrap_or_default();
-        let mut parts = Parts::new(first, &in_parts::text_of(answer))
+        let most = self.part.unwrap_or(in_parts::LIMIT);
+        let mut parts = Parts::of(first, &in_parts::text_of(answer), most)
             .map_err(|e| format!("Refused: no random codes can be had here: {e}"))?;
         let mut agents = self.agents();
         let read = agents.entry(call.agent.clone()).or_default();

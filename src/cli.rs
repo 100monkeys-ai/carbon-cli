@@ -341,7 +341,16 @@ pub enum McpCmd {
     /// ADR-0234 D6). Runs under a child's profile; the `.mcp.json` that
     /// `carbon spawn` writes runs it. With `--agents` it serves all agents of
     /// one harness instead, each in a session of its own.
-    Proxy(ProxyArgs),
+    Proxy(Box<ProxyArgs>),
+    /// For a hook of Grok: reads on stdin what Grok says of a call, and answers
+    /// the call's arguments with a ticket that names its agent. `carbon mcp
+    /// proxy --agents --harness grok` takes the ticket out again. After a
+    /// compaction it notes that. Where it fails, the call must be refused.
+    Caller {
+        /// The folder of the tickets, a full path: the same as for `--tickets`.
+        #[arg(value_name = "FOLDER")]
+        folder: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -393,12 +402,16 @@ pub struct ProxyArgs {
     /// at once.
     #[arg(long, value_name = "TOOL", requires = "agents")]
     pub release: Option<String>,
-    /// The harness that starts this program: `claude-code` (the default) or
-    /// `codex`. It decides where the call's id and the agent are read from. For
-    /// `codex`, the answer of the tool that comes first is given in parts, one
-    /// call each.
+    /// The harness that starts this program: `claude-code` (the default),
+    /// `codex` or `grok`. It decides where the call's id and the agent are read
+    /// from. For `codex` and `grok`, the answer of the tool that comes first is
+    /// given in parts, one call each.
     #[arg(long, value_name = "NAME", requires = "agents")]
     pub harness: Option<String>,
+    /// The folder where `carbon mcp caller` leaves a ticket for each call, a
+    /// full path. `--harness grok` needs it, and no other harness takes it.
+    #[arg(long, value_name = "FOLDER", requires = "agents")]
+    pub tickets: Option<String>,
     /// Serve nobody: say whether this program can serve agents with the
     /// options given. Exit code 0 when every profile they name is there and
     /// has a seat grant; else 1, and what is missing. It reads no token and
@@ -1852,6 +1865,9 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             | Command::Version
             | Command::Upgrade(_)
             | Command::Changes(_)
+            | Command::Mcp {
+                cmd: McpCmd::Caller { .. }
+            }
     ) || matches!(
         &cli.command,
         Command::Api {
@@ -1948,8 +1964,9 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         Command::Exec(a) => exec_cmd(&ctx, a).await,
         Command::Spawn(a) => spawn_cmd(&ctx, a).await,
         Command::Mcp { cmd } => match cmd {
-            McpCmd::Proxy(a) if a.agents => agents_cmd(&ctx, a).await,
+            McpCmd::Proxy(a) if a.agents => agents_cmd(&ctx, *a).await,
             McpCmd::Proxy(_) => mcp_proxy_cmd(&ctx).await,
+            McpCmd::Caller { folder } => caller_cmd(&folder),
         },
         Command::External(args) => extension_cmd(&ctx, args).await,
     }
@@ -5458,7 +5475,7 @@ async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
     // A plugin of Codex cannot ask the person for it, as one of Claude Code can.
     let from_env = || match harness {
         Harness::Codex => given(std::env::var("CARBON_HELPERS").ok()),
-        Harness::ClaudeCode => None,
+        Harness::ClaudeCode | Harness::Grok => None,
     };
     let helpers = given(a.helpers).or_else(from_env);
     let profiles = Profiles {
@@ -5469,9 +5486,15 @@ async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
             .collect(),
         main,
     };
-    let mut gate = crate::ground_first::GroundFirst::new(given(a.first), a.before);
-    if harness == Harness::Codex {
-        gate = gate.in_parts();
+    let gate = crate::ground_first::GroundFirst::new(given(a.first), a.before);
+    let gate = match harness {
+        Harness::ClaudeCode => gate,
+        Harness::Codex => gate.in_parts(crate::in_parts::LIMIT),
+        Harness::Grok => gate.in_parts(crate::in_parts::GROK_LIMIT),
+    };
+    let tickets = given(a.tickets).map(PathBuf::from);
+    if tickets.is_some() != (harness == Harness::Grok) {
+        bail!("--tickets goes with `--harness grok`, and only with it");
     }
     let own = crate::own_tools::OwnTools::new(given(a.folder), given(a.runs));
     let ask = match given(a.ask).as_deref().map(str::trim) {
@@ -5499,8 +5522,21 @@ async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
         let ctx = ctx.clone();
         Box::pin(async move { ctx.agent_session(profile, session).await })
     });
-    let manner = Manner { harness, ask };
+    let manner = Manner {
+        harness,
+        ask,
+        tickets,
+    };
     serve(profiles, gate, own, manner, open, run, given(a.release)).await?;
+    ok()
+}
+
+/// `carbon mcp caller` (Carbon Forge ADR-0249 D2).
+fn caller_cmd(folder: &std::path::Path) -> Result<ExitCode> {
+    let said = std::io::read_to_string(std::io::stdin())?;
+    if let Some(told) = crate::call_tickets::hook(folder, &said)? {
+        println!("{told}");
+    }
     ok()
 }
 

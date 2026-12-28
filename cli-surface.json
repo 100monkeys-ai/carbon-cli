@@ -1987,7 +1987,8 @@
     {
       "command": "carbon mcp",
       "subcommands": [
-        "proxy"
+        "proxy",
+        "caller"
       ]
     },
     {
@@ -2060,12 +2061,31 @@
         },
         {
           "multiple": false,
+          "name": "--tickets",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
           "name": "--check",
           "required": false,
           "takes_value": false
         }
       ],
       "command": "carbon mcp proxy",
+      "json": "none",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<FOLDER>",
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon mcp caller",
       "json": "none",
       "json_checked": false
     },

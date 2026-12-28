@@ -4,8 +4,8 @@
 //! The harness starts it once and gives it every agent's calls. Each agent
 //! gets a session of its own on a seat, under a token that is held here in
 //! memory and nowhere else. Which agent made a call is known from the
-//! harness's hook ([`crate::call_owner`]); a call whose agent is not certain is
-//! refused.
+//! harness's hook ([`crate::call_owner`], and for Grok [`crate::call_tickets`]);
+//! a call whose agent is not certain is refused.
 //!
 //! What the server asks of an agent stays the agent's to do. This program
 //! hands every text on whole, a long one of what comes first only once until
@@ -16,6 +16,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Duration;
@@ -27,6 +28,7 @@ use tokio::sync::Mutex;
 use tokio::task::{JoinSet, LocalSet};
 
 use crate::call_owner::{Agent, CallOwners, Refusal, WAIT};
+use crate::call_tickets;
 use crate::ground_first::{GroundFirst, Started, WHOLE};
 use crate::mcp::{self, McpClient, McpError};
 use crate::own_run::Run;
@@ -126,6 +128,7 @@ pub enum Harness {
     #[default]
     ClaudeCode,
     Codex,
+    Grok,
 }
 
 impl Harness {
@@ -134,15 +137,34 @@ impl Harness {
         match name.map(str::trim) {
             None | Some("claude-code") => Ok(Self::ClaudeCode),
             Some("codex") => Ok(Self::Codex),
-            Some(other) => bail!("--harness is `claude-code` or `codex`, not `{other}`"),
+            Some("grok") => Ok(Self::Grok),
+            Some(other) => bail!("--harness is `claude-code`, `codex` or `grok`, not `{other}`"),
         }
     }
 
-    /// The id the harness gave a call.
+    /// A tool as this harness is to see it. Grok leaves out one whose name has
+    /// a dot.
+    fn lists(self, tool: &Value) -> Value {
+        let mut tool = tool.clone();
+        if self == Self::Grok {
+            let name = one_form(tool["name"].as_str().unwrap_or_default());
+            tool["name"] = json!(name);
+        }
+        tool
+    }
+
+    /// Whether this harness calls `tool` by `name`.
+    fn calls(self, tool: &Value, name: &str) -> bool {
+        let own = tool["name"].as_str().unwrap_or_default();
+        own == name || (self == Self::Grok && one_form(own) == name)
+    }
+
+    /// The id the harness gave a call. Grok gives none.
     fn call_id(self, params: &Value) -> Option<&str> {
         match self {
             Self::ClaudeCode => call_id(params),
             Self::Codex => id_under(CODEX_CALL_ID, params),
+            Self::Grok => None,
         }
     }
 
@@ -170,7 +192,7 @@ impl Harness {
     /// Refuses a call that the harness itself puts down to another agent than
     /// the hook named, or to none. Only Codex says it with the call.
     fn confirm(self, params: &Value, agent: &Agent) -> Result<(), Refusal> {
-        if self == Self::ClaudeCode {
+        if self != Self::Codex {
             return Ok(());
         }
         let of = |key: &str| text_in(&params["_meta"], key);
@@ -200,10 +222,12 @@ fn codex_helper<'a>(session: &str, thread: &'a str) -> &'a str {
 
 /// How this program serves: which harness, and whether the person is asked
 /// before code lands or is pushed, or a site is published.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Manner {
     pub harness: Harness,
     pub ask: bool,
+    /// The folder where Grok's hooks leave the tickets of calls.
+    pub tickets: Option<PathBuf>,
 }
 
 /// A profile agents work under.
@@ -291,6 +315,10 @@ struct Proxy {
     open: Open,
     own: OwnTools,
     harness: Harness,
+    tickets: Option<PathBuf>,
+    /// How often each agent's context had been compacted at its last call, by
+    /// [`key`]. Only Grok's tickets say it.
+    compactions: RefCell<HashMap<String, u64>>,
     /// Whether the person is asked before code lands or is pushed, or a site is
     /// published.
     ask: bool,
@@ -301,8 +329,8 @@ struct Proxy {
     /// The server's tool that ends a session on its seat.
     release: Option<String>,
     /// By [`key`]; Claude Code's main agent has one place for the whole run,
-    /// also after a person cleared its context. Codex may run several sessions
-    /// through one program, so there it is the main agent of the first.
+    /// also after a person cleared its context. Codex and Grok may run several
+    /// sessions through one program, so there it is the main agent of the first.
     places: RefCell<HashMap<Option<String>, Rc<Place>>>,
     tools: Mutex<Option<Rc<Vec<Value>>>>,
     /// The harness has a stand-in in place of the server's tools.
@@ -562,7 +590,10 @@ impl Proxy {
         let tools = self.tools(true).await;
         self.stands_in.set(tools.is_err());
         match tools {
-            Ok(tools) => json!({"tools": *tools}),
+            Ok(tools) => {
+                let tools: Vec<Value> = tools.iter().map(|t| self.harness.lists(t)).collect();
+                json!({ "tools": tools })
+            }
             Err(e) => {
                 let mut tool = json!({
                     "name": self.gate.first().unwrap_or(own_tools::MATERIALIZE),
@@ -625,25 +656,46 @@ impl Proxy {
         answer
     }
 
+    /// The agent of a call from Grok, by its ticket, which is taken out of
+    /// `sent`. The ticket also says whether its context was compacted.
+    fn ticketed(&self, folder: &Path, tool: &str, sent: &mut Value) -> Result<Agent> {
+        let named = call_tickets::take(folder, tool, sent)?;
+        let agent = key(&named.agent);
+        let mut seen = self.compactions.borrow_mut();
+        let before = seen.insert(agent.clone(), named.compactions);
+        if before.is_some_and(|n| n != named.compactions) {
+            self.gate.compacted(&agent);
+        }
+        Ok(named.agent)
+    }
+
     /// One tool call. With the answer to what comes first, the note that the
     /// agent has it, to be given once it is on its way.
     async fn call(&self, params: &Value) -> Result<(Value, Option<Started>)> {
         let tool = params["name"].as_str().unwrap_or_default();
-        let sent = &params["arguments"];
-        let id = self.harness.call_id(params);
-        if id.is_none() && FOR_HOOKS.contains(&tool) {
-            self.hook(tool, &self.harness.said(params)?)?;
-            let done = json!({"content": [{"type": "text", "text": "{}"}]});
-            return Ok((done, None));
-        }
-        let agent = self.owners.owner(id, sent).await?;
-        self.harness.confirm(params, &agent)?;
+        let mut sent = params["arguments"].clone();
+        let agent = if let Some(folder) = &self.tickets {
+            self.ticketed(folder, tool, &mut sent)?
+        } else {
+            let id = self.harness.call_id(params);
+            if id.is_none() && FOR_HOOKS.contains(&tool) {
+                self.hook(tool, &self.harness.said(params)?)?;
+                let done = json!({"content": [{"type": "text", "text": "{}"}]});
+                return Ok((done, None));
+            }
+            let agent = self.owners.owner(id, &sent).await?;
+            self.harness.confirm(params, &agent)?;
+            agent
+        };
+        let sent = &sent;
 
         let tools = self.tools(false).await?;
         self.has_tools().await;
-        let Some(described) = tools.iter().find(|t| t["name"] == tool) else {
+        let Some(described) = tools.iter().find(|t| self.harness.calls(t, tool)) else {
             bail!("Refused: there is no tool `{tool}` here.");
         };
+        // From here on by the server's own name.
+        let tool = described["name"].as_str().unwrap_or(tool);
         let takes = |name: &str| described["inputSchema"]["properties"].get(name).is_some();
         let place = self.place(Some(&agent));
         let mut arguments = sent.as_object().cloned().unwrap_or_default();
@@ -863,6 +915,8 @@ pub async fn serve(
         open,
         own,
         harness: manner.harness,
+        tickets: manner.tickets,
+        compactions: RefCell::default(),
         ask: manner.ask,
         first_session: RefCell::default(),
         run,

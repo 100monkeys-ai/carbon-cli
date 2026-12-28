@@ -265,8 +265,27 @@ With `--harness codex` the program serves Codex instead of Claude Code:
 - Whether you are asked before a call lands code is up to your Codex settings.
   `--ask` there only refuses a call that would land code without a lane.
 
+With `--harness grok` it serves Grok:
+
+- Grok says nothing about the agent with a call, but it tells its hooks. So the
+  hook is `carbon mcp caller`. Before each call it leaves a ticket in the folder
+  of `--tickets` and puts the ticket's name into the call. The program takes both
+  away again. A ticket holds once, for one agent, one tool and one input.
+- A call without a good ticket is refused, and so is one of more than 128 KiB:
+  Grok shows a hook only a part of it.
+- The folder is open to your user only. A ticket holds no token, and of the
+  call's input only a digest.
+- **An agent with a shell, or one that may write files anywhere, can forge a
+  ticket and so act under another agent's name.** Agents are told apart, not
+  walled off from each other.
+- The answer of the tool of `--first` comes in parts, as for Codex, but of at
+  most 19,000 bytes.
+- Tools are listed as `lanes_get`, not `lanes.get`: Grok leaves out a name with a
+  dot.
+- Whether you are asked before a call lands code is up to your Grok settings.
+
 The plugin in `repos/carbon-plugin` brings the hooks and starts the program, in
-Claude Code and in Codex. These names are for people to type:
+Claude Code, in Codex and in Grok. These names are for people to type:
 
 | Where | What you type |
 | --- | --- |
@@ -275,6 +294,7 @@ Claude Code and in Codex. These names are for people to type:
 | In Claude Code, once | `/plugin marketplace add 100monkeys-ai/carbon-plugin`, then `/plugin install carbon@100monkeys-ai` |
 | In Claude Code, to name other profiles | `/plugin configure carbon@100monkeys-ai`, then `/reload-plugins` |
 | In a shell, once, for Codex | `codex plugin marketplace add 100monkeys-ai/carbon-plugin`, then `codex plugin add carbon@100monkeys-ai` |
+| In a shell, once, for Grok | `grok plugin install 100monkeys-ai/carbon-plugin#grok --trust` |
 
 The other options above are the plugin's to give, and the names of the tools are
 the agents' to use.

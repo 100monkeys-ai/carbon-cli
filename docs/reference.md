@@ -1088,8 +1088,21 @@ Options:
 - `--ask <BOOL>`: Whether the harness asks you before code lands, is reviewed, approved, cut, rendered or pushed, a site is published, or a pipeline is started or resumed: `true` (the default) or `false`. With `false`, what the seat may do on the server decides alone
 - `--runs <TOOL>`: The server's tool that lists runs. With it, agents get a tool that waits until a run has ended
 - `--release <TOOL>`: The server's tool that ends a session on its seat. With it, this program ends the sessions it opened when it is told to stop, in the workspace of their profile, so that their places on the seat are free at once
-- `--harness <NAME>`: The harness that starts this program: `claude-code` (the default) or `codex`. It decides where the call's id and the agent are read from. For `codex`, the answer of the tool that comes first is given in parts, one call each
+- `--harness <NAME>`: The harness that starts this program: `claude-code` (the default), `codex` or `grok`. It decides where the call's id and the agent are read from. For `codex` and `grok`, the answer of the tool that comes first is given in parts, one call each
+- `--tickets <FOLDER>`: The folder where `carbon mcp caller` leaves a ticket for each call, a full path. `--harness grok` needs it, and no other harness takes it
 - `--check`: Serve nobody: say whether this program can serve agents with the options given. Exit code 0 when every profile they name is there and has a seat grant; else 1, and what is missing. It reads no token and asks no server, so it does not see whether you are signed in
+
+### `carbon mcp caller`
+
+For a hook of Grok: reads on stdin what Grok says of a call, and answers the call's arguments with a ticket that names its agent. `carbon mcp proxy --agents --harness grok` takes the ticket out again. After a compaction it notes that. Where it fails, the call must be refused
+
+```text
+carbon mcp caller [OPTIONS] <FOLDER>
+```
+
+Arguments:
+
+- `<FOLDER>` (required): The folder of the tickets, a full path: the same as for `--tickets`
 
 ## `carbon changes`
 
