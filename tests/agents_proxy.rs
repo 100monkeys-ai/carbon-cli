@@ -576,8 +576,10 @@ async fn a_program_told_to_stop_gives_its_seats_back() {
         match signal {
             Some(signal) => {
                 let pid = child.id().unwrap().to_string();
-                let mut kill = Command::new("kill");
-                assert!(kill.args([signal, &pid]).status().await.unwrap().success());
+                // The shell's own `kill`: a slim image has no program of that name.
+                let mut kill = Command::new("sh");
+                kill.args(["-c", "kill \"$1\" \"$2\"", "sh", signal, &pid]);
+                assert!(kill.status().await.unwrap().success());
             }
             None => drop(to),
         }
