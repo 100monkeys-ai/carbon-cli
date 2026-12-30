@@ -2717,13 +2717,16 @@ async fn upgrade_cmd(ctx: &Ctx, a: UpgradeArgs) -> Result<ExitCode> {
         "signed": false,
     });
     // The index lists a release only once the site is deployed after its cut,
-    // so its newest may be older than this carbon. While this carbon speaks
+    // so its newest may be older than this carbon. While this carbon accepts
     // the server's MAJOR, only --to goes back to an older one.
-    let api_major = |v: &str| mcp::parse_semver(v).map(|v| v.0);
+    let accepted = server_api
+        .as_deref()
+        .and_then(mcp::parse_semver)
+        .is_some_and(|v| mcp::MCP_API_MAJORS.contains(&v.0));
     if a.path.is_none()
         && a.to.is_none()
         && mcp::parse_semver(&chosen.version) < mcp::parse_semver(current)
-        && server_api.as_deref().and_then(api_major) == api_major(mcp::MCP_API_VERSION)
+        && accepted
     {
         v["installed"] = json!(false);
         emit(ctx.json, &v, |v| {
@@ -5478,11 +5481,16 @@ async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
         Harness::ClaudeCode | Harness::Grok => None,
     };
     let helpers = given(a.helpers).or_else(from_env);
+    let all = ctx.config.profiles.iter();
+    let seated = all.filter(|(_, own)| own.grant.is_some());
     let profiles = Profiles {
         helpers: helpers.map_or_else(|| main.clone(), named),
         by_type: types(&a.helper_types.unwrap_or_default())?
             .into_iter()
             .map(|(kind, profile)| (kind, named(profile)))
+            .collect(),
+        by_name: seated
+            .map(|(name, _)| (name.clone(), named(name.clone())))
             .collect(),
         main,
     };

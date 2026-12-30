@@ -238,7 +238,7 @@ async fn version_server_newer_proceeds() {
 async fn version_server_older_proceeds() {
     // A x.0.0 has no older x.y.z; pretend the client is newer by comparing directly.
     assert!(matches!(
-        carbon_cli::mcp::compat("1.2.0", Some("1.1.5")),
+        carbon_cli::mcp::compat("1.2.0", &[1], Some("1.1.5")),
         Compat::ServerOlder { .. }
     ));
     let mock = Mock::builder()
@@ -253,17 +253,41 @@ async fn version_server_older_proceeds() {
 
 #[tokio::test]
 async fn version_major_mismatch_is_refused() {
-    let e = verdict_for(Some(&bump((1, 0, 0))), false)
-        .await
-        .unwrap_err();
+    let e = verdict_for(Some("6.0.0"), false).await.unwrap_err();
     assert!(matches!(e, McpError::Incompatible { .. }), "{e}");
     assert!(e.to_string().contains("--ignore-version"));
 }
 
 #[tokio::test]
 async fn version_major_mismatch_proceeds_with_ignore_version() {
-    let v = verdict_for(Some(&bump((1, 0, 0))), true).await.unwrap();
+    let v = verdict_for(Some("6.0.0"), true).await.unwrap();
     assert!(matches!(v, Compat::MajorMismatch { .. }), "{v:?}");
+}
+
+/// This carbon works with servers of two MAJORs, so that people can upgrade
+/// it before their server moves (ADR-0004 D4, Update of 2026-12-29). The one
+/// before them and the one after are refused as ever.
+#[tokio::test]
+async fn servers_of_4_x_and_5_x_are_accepted_and_3_x_and_6_x_refused() {
+    for server in ["4.0.0", "4.2.0", "4.99.0", "5.0.0", "5.3.1"] {
+        let v = verdict_for(Some(server), false)
+            .await
+            .unwrap_or_else(|e| panic!("{server}: {e}"));
+        assert!(
+            !matches!(v, Compat::MajorMismatch { .. }),
+            "{server}: {v:?}"
+        );
+    }
+    for server in ["3.99.0", "6.0.0"] {
+        let e = verdict_for(Some(server), false).await.unwrap_err();
+        assert!(matches!(e, McpError::Incompatible { .. }), "{server}: {e}");
+        assert!(
+            e.to_string().contains(&format!(
+                "the server speaks Carbon MCP API {server}, a different major version from this carbon"
+            )),
+            "{e}"
+        );
+    }
 }
 
 #[tokio::test]

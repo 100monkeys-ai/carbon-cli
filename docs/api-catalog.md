@@ -44,7 +44,7 @@ token that holds every SCM tool (the full preset). Not offered to this token:
 archives.push, archives.set_remote, …
 ```
 
-A server of another major version (reached with `--ignore-version`) may define
+A server of another major version than the catalog's may define
 another set of tools, and is captured as it marks them.
 
 ## Compare two API versions
@@ -147,6 +147,14 @@ What each Carbon MCP API version changed from the one before it, since 1.17.0,
 the version `carbon` 1.11.0 spoke. Each server's own catalog page keeps the
 whole history.
 
+- **4.2.0** (MINOR, optional arguments added). `clearances.request`,
+  `lanes.land` and `trees.set_visibility` take an optional `explanation`
+  (`what`, `if_yes`, `if_no`) and `advice` (`answer`, `why`): the plain words a
+  person reads first when the call waits for their answer. A call that waits
+  for nobody needs neither. The descriptions of the `regex` arguments of
+  `trees.apply_patch` and `trees.grep` name RE2, which has no lookaround and no
+  backreferences; that is 4.1.1, a PATCH that no `carbon` carried. The tools
+  are those of 4.1.0.
 - **4.1.0** (MINOR, Jeshua's word, ADR-0004 D7; carbon-scm ITEM-49). The tools
   of 4.0.0 as `carbon` 5.0.0 carries them and Carbon Forge serves them
   (`catalog_sha256` `38a68b75…`), under a new version. Release cut 4.0.0

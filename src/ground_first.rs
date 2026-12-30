@@ -33,6 +33,9 @@ const KEPT_ARGUMENTS: [&str; 2] = ["workspace", "instance"];
 /// The argument with which an agent asks for all of the texts again.
 pub const WHOLE: &str = "whole";
 
+/// The argument with which an agent names the seat it is on.
+pub const SEAT: &str = "seat";
+
 /// The arguments with which an agent asks for a part, and gives back the code
 /// of one.
 const PART: &str = "part";
@@ -271,7 +274,8 @@ impl GroundFirst {
     }
 
     /// Describes the first tool as an agent calls it here: with the arguments
-    /// that are passed on, and the one that asks for everything.
+    /// that are passed on, the one that asks for everything, and the one that
+    /// names the agent's seat.
     pub fn described(tool: &mut Value) {
         let takes = tool.pointer_mut("/inputSchema/properties");
         if let Some(takes) = takes.and_then(Value::as_object_mut) {
@@ -281,6 +285,8 @@ impl GroundFirst {
                 WHOLE.into(),
                 json!({"type": "boolean", "description": about}),
             );
+            let seat = "The name of the seat you were started on, where you were told one. Give it in your very first call: you keep that seat.";
+            takes.insert(SEAT.into(), json!({"type": "string", "description": seat}));
         }
     }
 

@@ -208,6 +208,12 @@ did what:
   type, under `--helper-types`. Each is a profile with a seat grant. A profile
   without one is refused: an agent never acts as you. With one profile, every
   helper has its own session on the same seat, up to the seat's cap.
+- An agent can also name its seat itself: with `seat`, the name of a profile, in
+  its first call of the tool that `--first` names. So one chat can start agents
+  on several seats, by naming the seat in what it tells each of them. Without a
+  profile of that name the call is refused. An agent keeps the seat it has, and
+  the main agent takes no other. After a restart of this program a helper names
+  its seat again and gets its own session back.
 - Your sign-in is exchanged for a token for each agent. The tokens are held in
   this program's memory and are written nowhere.
 - Told to stop, the program ends the sessions it opened, with the server's tool

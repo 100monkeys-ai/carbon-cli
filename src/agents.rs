@@ -29,7 +29,7 @@ use tokio::task::{JoinSet, LocalSet};
 
 use crate::call_owner::{Agent, CallOwners, Refusal, WAIT};
 use crate::call_tickets;
-use crate::ground_first::{GroundFirst, Started, WHOLE};
+use crate::ground_first::{self, GroundFirst, Started, WHOLE};
 use crate::mcp::{self, McpClient, McpError};
 use crate::own_run::Run;
 use crate::own_tools::{self, OwnTools};
@@ -246,6 +246,8 @@ pub struct Profiles {
     pub helpers: Profile,
     /// By a helper's type, where it has a profile of its own.
     pub by_type: HashMap<String, Profile>,
+    /// Every profile with a seat, for an agent that names its seat.
+    pub by_name: HashMap<String, Profile>,
 }
 
 impl Profiles {
@@ -489,6 +491,40 @@ impl Proxy {
             .clone()
     }
 
+    /// The place of an agent that names the `seat` it is on: under the profile
+    /// of that name. An agent with a session keeps the seat it has.
+    async fn place_on(&self, agent: &Agent, seat: &str) -> Result<Rc<Place>> {
+        let before = self.place(Some(agent));
+        let own = &before.profile.name;
+        if own == seat {
+            return Ok(before);
+        }
+        if agent.id.is_none() {
+            bail!(
+                "Refused: you are the main agent and work on the seat `{own}`, so you can't take the seat `{seat}`."
+            );
+        }
+        if before.opened.lock().await.is_some() {
+            bail!(
+                "Refused: you work on the seat `{own}` already, so you can't take the seat `{seat}`."
+            );
+        }
+        let Some(profile) = self.profiles.by_name.get(seat) else {
+            bail!(
+                "Refused: you named the seat `{seat}`, and there is no profile of that name with a seat grant here."
+            );
+        };
+        let agent = key(agent);
+        let place = Rc::new(Place {
+            profile: profile.clone(),
+            session: self.run.helper(&agent),
+            opened: Mutex::new(None),
+        });
+        let mut places = self.places.borrow_mut();
+        places.insert(Some(agent), place.clone());
+        Ok(place)
+    }
+
     /// The session at `place`: the one that is open, or a new one when none
     /// is, when its token is about to end, or when the server `refused` it. A
     /// token that is still good serves on where no new one can be had.
@@ -697,7 +733,12 @@ impl Proxy {
         // From here on by the server's own name.
         let tool = described["name"].as_str().unwrap_or(tool);
         let takes = |name: &str| described["inputSchema"]["properties"].get(name).is_some();
-        let place = self.place(Some(&agent));
+        let seat = sent[ground_first::SEAT].as_str().map_or("", str::trim);
+        let place = if self.gate.is_first(tool) && !seat.is_empty() {
+            self.place_on(&agent, seat).await?
+        } else {
+            self.place(Some(&agent))
+        };
         let mut arguments = sent.as_object().cloned().unwrap_or_default();
         let mut workspace = None;
         if takes("workspace") {
@@ -1072,6 +1113,7 @@ mod tests {
             main: named("lead"),
             helpers: named("hand"),
             by_type: HashMap::from([("Explore".to_string(), named("reader"))]),
+            by_name: HashMap::new(),
         };
         let of = |id, kind| profiles.of(&agent("s", id, kind)).name.clone();
         assert_eq!(of(None, None), "lead");

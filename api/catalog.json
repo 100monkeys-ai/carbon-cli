@@ -1,6 +1,6 @@
 {
-  "api_version": "4.1.0",
-  "catalog_sha256": "38a68b75a5b893d4745662012da0e22f122f4cf9299bcb50fe7a3ca748ccbe34",
+  "api_version": "4.2.0",
+  "catalog_sha256": "c580e638ec5d94b139693fffb83391300f9535739c4d8016392ea1bda60baa83",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-06-18",
@@ -1198,10 +1198,49 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "advice": {
+            "additionalProperties": false,
+            "description": "Required when the call waits for a person: the answer you recommend, and why.",
+            "properties": {
+              "answer": {
+                "description": "The answer you recommend: accept or reject.",
+                "maxLength": 2000,
+                "type": "string"
+              },
+              "why": {
+                "description": "Your reason, in one sentence. If you are not sure, say of what.",
+                "maxLength": 2000,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
           "description": {
             "description": "Markdown, at most 16384 characters.",
             "maxLength": 16384,
             "type": "string"
+          },
+          "explanation": {
+            "additionalProperties": false,
+            "description": "Required when the call waits for a person, who reads it first. Plain English for someone who has not read the record: 1 to 3 sentences a part, 20 to 300 characters, no code, no key without what it is, not the record’s own wording.",
+            "properties": {
+              "if_no": {
+                "description": "What rejecting it leaves as it is, or loses.",
+                "maxLength": 2000,
+                "type": "string"
+              },
+              "if_yes": {
+                "description": "What accepting it changes for the person.",
+                "maxLength": 2000,
+                "type": "string"
+              },
+              "what": {
+                "description": "What this is and why it comes up now.",
+                "maxLength": 2000,
+                "type": "string"
+              }
+            },
+            "type": "object"
           },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
@@ -2331,6 +2370,23 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "advice": {
+            "additionalProperties": false,
+            "description": "Required when the call waits for a person: the answer you recommend, and why.",
+            "properties": {
+              "answer": {
+                "description": "The answer you recommend: accept or reject.",
+                "maxLength": 2000,
+                "type": "string"
+              },
+              "why": {
+                "description": "Your reason, in one sentence. If you are not sure, say of what.",
+                "maxLength": 2000,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
           "dry_run": {
             "type": "boolean"
           },
@@ -2338,6 +2394,28 @@
             "description": "The composition hash (R5.35) of what you tested, as lanes.get answers it: refused, naming the changesets that moved the trunk under the lane, when the lane or the trunk under it changed since.",
             "pattern": "^[0-9a-f]{64}$",
             "type": "string"
+          },
+          "explanation": {
+            "additionalProperties": false,
+            "description": "Required when the call waits for a person, who reads it first. Plain English for someone who has not read the record: 1 to 3 sentences a part, 20 to 300 characters, no code, no key without what it is, not the record’s own wording.",
+            "properties": {
+              "if_no": {
+                "description": "What rejecting it leaves as it is, or loses.",
+                "maxLength": 2000,
+                "type": "string"
+              },
+              "if_yes": {
+                "description": "What accepting it changes for the person.",
+                "maxLength": 2000,
+                "type": "string"
+              },
+              "what": {
+                "description": "What this is and why it comes up now.",
+                "maxLength": 2000,
+                "type": "string"
+              }
+            },
+            "type": "object"
           },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
@@ -4229,7 +4307,7 @@
                   "type": "string"
                 },
                 "regex": {
-                  "description": "patch only: old_string is a JavaScript regex; default false.",
+                  "description": "patch only: old_string is an RE2 regex (no lookaround or backreferences); default false.",
                   "type": "boolean"
                 },
                 "regex_flags": {
@@ -4666,7 +4744,7 @@
             "type": "string"
           },
           "regex": {
-            "description": "A JavaScript regular expression to find in each line, at most 1024 bytes. Pass this or q.",
+            "description": "An RE2 regular expression (no lookaround or backreferences) to find in each line, at most 1024 bytes. Pass this or q.",
             "maxLength": 1024,
             "type": "string"
           },
@@ -5023,6 +5101,45 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "advice": {
+            "additionalProperties": false,
+            "description": "Required when the call waits for a person: the answer you recommend, and why.",
+            "properties": {
+              "answer": {
+                "description": "The answer you recommend: accept or reject.",
+                "maxLength": 2000,
+                "type": "string"
+              },
+              "why": {
+                "description": "Your reason, in one sentence. If you are not sure, say of what.",
+                "maxLength": 2000,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "explanation": {
+            "additionalProperties": false,
+            "description": "Required when the call waits for a person, who reads it first. Plain English for someone who has not read the record: 1 to 3 sentences a part, 20 to 300 characters, no code, no key without what it is, not the record’s own wording.",
+            "properties": {
+              "if_no": {
+                "description": "What rejecting it leaves as it is, or loses.",
+                "maxLength": 2000,
+                "type": "string"
+              },
+              "if_yes": {
+                "description": "What accepting it changes for the person.",
+                "maxLength": 2000,
+                "type": "string"
+              },
+              "what": {
+                "description": "What this is and why it comes up now.",
+                "maxLength": 2000,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,

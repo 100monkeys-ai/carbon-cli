@@ -1445,6 +1445,25 @@ async fn a_major_mismatch_refuses_unless_ignored() {
     assert_eq!(r.code, 0, "{}", r.stderr);
 }
 
+/// A command runs on a server of the other MAJOR this carbon accepts, and one
+/// notice says that the versions differ (ADR-0004 D4, Update of 2026-12-29).
+#[tokio::test]
+async fn a_5_x_server_is_warned_of_and_served() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .server_version(Some("5.0.0"))
+        .start(|_, _| echo())
+        .await;
+    let r = carbon(&mock.url, &["-w", "ws", "lane", "get", "x"], &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(mock.tool_calls().len(), 1);
+    assert!(
+        !r.stderr.contains("different major version"),
+        "{}",
+        r.stderr
+    );
+}
+
 #[tokio::test]
 async fn a_server_without_a_semver_warns_once_and_proceeds() {
     let mock = Mock::builder()

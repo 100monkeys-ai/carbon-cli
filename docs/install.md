@@ -26,11 +26,11 @@ Linux x86_64 and aarch64 (static, musl), macOS universal, Windows x86_64. Each
 release lists SHA-256 checksums in `SHA256SUMS`:
 
 ```sh
-curl -LO https://github.com/100monkeys-ai/carbon-cli/releases/download/nn/5.5.0/carbon-5.5.0-x86_64-unknown-linux-musl.tar.gz
-curl -LO https://github.com/100monkeys-ai/carbon-cli/releases/download/nn/5.5.0/SHA256SUMS
+curl -LO https://github.com/100monkeys-ai/carbon-cli/releases/download/nn/5.6.0/carbon-5.6.0-x86_64-unknown-linux-musl.tar.gz
+curl -LO https://github.com/100monkeys-ai/carbon-cli/releases/download/nn/5.6.0/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
-tar xzf carbon-5.5.0-x86_64-unknown-linux-musl.tar.gz
-install carbon-5.5.0-x86_64-unknown-linux-musl/carbon* ~/.local/bin/
+tar xzf carbon-5.6.0-x86_64-unknown-linux-musl.tar.gz
+install carbon-5.6.0-x86_64-unknown-linux-musl/carbon* ~/.local/bin/
 ```
 
 The archive holds `carbon` and, beside it, each extension the release carries,
@@ -48,8 +48,8 @@ platform, from GitHub Releases:
 
 ```sh
 carbon upgrade               # the newest release that speaks the server's Carbon MCP API MAJOR
-carbon upgrade --to 5.5.0    # this release
-carbon upgrade --to 5.5.0 --path ~/bin/carbon   # replace another file
+carbon upgrade --to 5.6.0    # this release
+carbon upgrade --to 5.6.0 --path ~/bin/carbon   # replace another file
 ```
 
 It reads which release speaks which Carbon MCP API version from the release
@@ -67,7 +67,7 @@ and older replaced `carbon` alone: after upgrading from one of them, run
 `carbon upgrade` once more.
 
 Without `--to` it never installs an older release in place of a `carbon` that
-speaks the server's MAJOR. The index lists a release only once carbon-scm.com
+accepts the server's MAJOR. The index lists a release only once carbon-scm.com
 has been deployed after its cut, so for a while its newest may be older than
 the `carbon` you run.
 
@@ -134,7 +134,7 @@ when that surface changes. Each `carbon` speaks one Carbon MCP API version,
 the `api_version` of its `api/catalog.json`. `carbon --version` prints both:
 
 ```text
-carbon 5.5.0 (Carbon MCP API 4.1.0)
+carbon 5.6.0 (Carbon MCP API 4.2.0)
 ```
 
 After `initialize`, `carbon` reads the Carbon MCP API version the server
@@ -147,10 +147,16 @@ as `server.version`, for an extension that checks its vendor's API by it:
 | Server advertises | What carbon does |
 | --- | --- |
 | the same version | proceeds |
-| same MAJOR, newer MINOR/PATCH | warns once on stderr (*`carbon upgrade` installs the newest carbon that speaks it*) and proceeds |
-| same MAJOR, older | warns once and proceeds; typed commands still check the server's `tools/list` |
-| another MAJOR | refuses, naming the release that speaks the server's MAJOR and the command that installs it (`carbon upgrade --to X.Y.Z`); `--ignore-version` proceeds anyway, at your own risk |
+| 4.x or 5.x, newer than this `carbon`'s version | warns once on stderr (*`carbon upgrade` installs the newest carbon that speaks it*) and proceeds |
+| 4.x or 5.x, older | warns once and proceeds; typed commands still check the server's `tools/list` |
+| any other MAJOR | refuses, naming the release that speaks the server's MAJOR and the command that installs it (`carbon upgrade --to X.Y.Z`); `--ignore-version` proceeds anyway, at your own risk |
 | no `_meta["carbon-scm.com/api"]`, or not a semantic version | warns once that the server does not advertise a Carbon MCP API version, and proceeds |
+
+This `carbon` accepts servers of two MAJORs, 4.x and 5.x, so you can upgrade it
+before your server moves from one to the other. Its commands are those of the
+one version it speaks. The release index names every MAJOR a release accepts as
+`api_majors`; a release without the field accepts the MAJOR of its
+`api_version` alone.
 
 "Once" means once per server and advertised version, not once per command:
 carbon remembers the notices it has shown in `<user cache dir>/carbon/version-notices`

@@ -4,8 +4,8 @@
 //! and the one command to run, with a stable code under `--json`, and
 //! `carbon upgrade` installs a release checked against its SHA256SUMS.
 //!
-//! The server is one MAJOR ahead of this carbon (a 2.x carbon facing a 3.x
-//! server, while this carbon speaks 2.x), so the tests hold at every version.
+//! The server is two MAJORs ahead of this carbon, which accepts its own MAJOR
+//! and one beside it, so the tests hold at every version.
 
 mod common;
 
@@ -90,6 +90,11 @@ fn major() -> u64 {
     carbon_cli::mcp::parse_semver(carbon_cli::mcp::MCP_API_VERSION)
         .unwrap()
         .0
+}
+
+/// A Carbon MCP API MAJOR this carbon does not accept.
+fn foreign_major() -> u64 {
+    major() + 2
 }
 
 /// A release entry whose assets are served under `/dl/<version>/` on `site`.
@@ -241,7 +246,7 @@ fn installed_carbon() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn next_major() -> String {
-    format!("{}.0.0", major() + 1)
+    format!("{}.0.0", foreign_major())
 }
 
 #[tokio::test]
@@ -320,7 +325,7 @@ async fn with_no_release_for_the_servers_major_the_refusal_says_so() {
     assert!(
         r.stderr.contains(&format!(
             "No carbon release speaks Carbon MCP API {}.x yet",
-            major() + 1
+            foreign_major()
         )),
         "{}",
         r.stderr
@@ -330,7 +335,7 @@ async fn with_no_release_for_the_servers_major_the_refusal_says_so() {
 #[tokio::test]
 async fn upgrade_installs_the_release_for_the_servers_major_and_checks_it() {
     let next = next_major();
-    let older = format!("{}.9.0", major() + 1);
+    let older = format!("{}.9.0", foreign_major());
     let site = site_with(
         |s| {
             vec![
@@ -374,6 +379,58 @@ async fn upgrade_installs_the_release_for_the_servers_major_and_checks_it() {
     assert!(r.stdout.contains("matches SHA256SUMS"), "{}", r.stdout);
     assert!(r.stdout.contains("not signed"), "{}", r.stdout);
     assert_eq!(std::fs::read(&target).unwrap(), b"#!new carbon binary\n");
+}
+
+/// A release that accepts two MAJORs names both as `api_majors`, beside the
+/// one version its catalog has (ADR-0004 D4, Update of 2026-12-29). It is
+/// chosen for a server of either. An entry without the field, as every
+/// release before it has, or with null, accepts its `api_version`'s MAJOR.
+#[tokio::test]
+async fn a_release_that_accepts_the_servers_major_beside_its_own_is_chosen() {
+    let next = next_major();
+    let own = format!("{}.0.0", major());
+    let bridge = "98.1.0";
+    let site = site_with(
+        |s| {
+            let mut two = entry(s, bridge, &own);
+            two["api_majors"] = json!([major(), foreign_major()]);
+            let mut none = entry(s, "98.3.0", &own);
+            none["api_majors"] = Value::Null;
+            vec![
+                none,
+                entry(s, "98.2.0", &own),
+                two,
+                entry(s, "98.0.0", &next),
+            ]
+        },
+        &[(bridge, b"#!a carbon for both\n")],
+        None,
+    )
+    .await;
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .server_version(Some(&next))
+        .start(|_, _| echo())
+        .await;
+    let r = carbon(
+        &mock.url,
+        &site,
+        &["-w", "ws", "--json", "lane", "get", "x"],
+    )
+    .await;
+    assert_eq!(r.code, 1);
+    let v: Value = serde_json::from_str(&r.stdout).expect(&r.stdout);
+    assert_eq!(v["upgrade_to"], bridge);
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("carbon");
+    std::fs::write(&target, b"old").unwrap();
+    let t = target.to_str().unwrap();
+    let r = carbon(&mock.url, &site, &["upgrade", "--path", t, "--json"]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).expect(&r.stdout);
+    assert_eq!(v["to"], bridge);
+    assert_eq!(std::fs::read(&target).unwrap(), b"#!a carbon for both\n");
 }
 
 /// carbon-scm ITEM-45: a release carries its extensions beside `carbon`
@@ -502,6 +559,35 @@ async fn upgrade_without_a_version_never_installs_an_older_release() {
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(r.stdout.contains("newer than"), "{}", r.stdout);
     assert!(r.stdout.contains("--to 0.0.1"), "{}", r.stdout);
+}
+
+/// The same on a server of either MAJOR this carbon accepts: it works there,
+/// so the older release the index still lists is no upgrade.
+#[tokio::test]
+async fn upgrade_never_goes_back_on_a_server_of_either_major() {
+    for api in ["4.0.0", "5.0.0"] {
+        let site = site_with(
+            |s| vec![entry(s, "0.0.1", api)],
+            &[("0.0.1", b"an older carbon")],
+            None,
+        )
+        .await;
+        let mock = Mock::builder()
+            .tools(CARBON_TOOLS)
+            .server_version(Some(api))
+            .start(|_, _| echo())
+            .await;
+        let (_dir, exe) = installed_carbon();
+        let r = carbon_at(&exe, None, &mock.url, &site, &["upgrade", "--json"]).await;
+        assert_eq!(r.code, 0, "{api}: {}", r.stderr);
+        let out: Value = serde_json::from_str(&r.stdout).expect(&r.stdout);
+        assert_eq!(out["installed"], false, "{api}");
+        assert_ne!(
+            std::fs::metadata(&exe).unwrap().len(),
+            b"an older carbon".len() as u64,
+            "{api}: the running carbon stays"
+        );
+    }
 }
 
 #[tokio::test]

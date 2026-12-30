@@ -21,6 +21,14 @@ const HAND: &str = "6f1c2a3b-0000-4000-8000-0000000000a2";
 /// The grant of a seat that holds one session at a time.
 const SINGLE: &str = "6f1c2a3b-0000-4000-8000-0000000000a3";
 const MAIN: &str = "";
+const FIRST: [&str; 2] = ["--first", "cortex.ground"];
+/// Further seats a person has a profile for, and their grants.
+const SEATS: &[(&str, &str)] = &[
+    ("north", "6f1c2a3b-0000-4000-8000-0000000000b1"),
+    ("south", "6f1c2a3b-0000-4000-8000-0000000000b2"),
+    ("north-hand", "6f1c2a3b-0000-4000-8000-0000000000b3"),
+    ("south-hand", "6f1c2a3b-0000-4000-8000-0000000000b4"),
+];
 /// `stars.list_mine` is one that takes no workspace.
 const TOOLS: &[&str] = &[
     "cortex.ground",
@@ -113,9 +121,11 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
     let takes = json!({"type": "object", "properties": {"workspace": {"type": "string"}}});
     let writes = json!({"type": "object", "properties": {
         "workspace": {"type": "string"}, "lane": {"type": "string"}}});
+    let tokens: Vec<String> = (1..=9).map(|n| format!("exch_{n}")).collect();
+    let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let mut builder = Mock::builder()
         .tools(TOOLS)
-        .accept(&["exch_1", "exch_2", "exch_3", "exch_4", "exch_5", "exch_6"])
+        .accept(&tokens)
         .revoked(revoked)
         .schema("trees.apply_patch", writes);
     for tool in ["cortex.ground", "notices.ack", "lanes.get", "lanes.land"] {
@@ -263,16 +273,16 @@ struct Harness {
 impl Harness {
     fn start(dir: &Path, url: &str, args: &[&str]) -> Self {
         let config = dir.join("config.toml");
-        std::fs::write(
-            &config,
-            format!(
-                "[profiles.lead]\nserver = \"{url}\"\nworkspace = \"w-home\"\ngrant = \"{LEAD}\"\n\
-                 [profiles.hand]\nserver = \"{url}\"\ngrant = \"{HAND}\"\n\
-                 [profiles.single]\nserver = \"{url}\"\ngrant = \"{SINGLE}\"\n\
-                 [profiles.person]\nserver = \"{url}\"\n"
-            ),
-        )
-        .unwrap();
+        let mut profiles = format!(
+            "[profiles.lead]\nserver = \"{url}\"\nworkspace = \"w-home\"\ngrant = \"{LEAD}\"\n\
+             [profiles.hand]\nserver = \"{url}\"\ngrant = \"{HAND}\"\n\
+             [profiles.single]\nserver = \"{url}\"\ngrant = \"{SINGLE}\"\n\
+             [profiles.person]\nserver = \"{url}\"\n"
+        );
+        for (name, grant) in SEATS {
+            profiles += &format!("[profiles.{name}]\nserver = \"{url}\"\ngrant = \"{grant}\"\n");
+        }
+        std::fs::write(&config, profiles).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_carbon"));
         cmd.args(["--profile", "lead", "mcp", "proxy", "--agents"])
             .args(args);
@@ -906,6 +916,123 @@ async fn a_refusal_of_the_servers_reaches_the_agent_with_all_it_says() {
     assert!(text(&answer).contains("No lane `none`."), "{answer}");
     let beside = answer["content"][1]["text"].as_str().unwrap();
     assert!(beside.contains("unknown"), "{answer}");
+}
+
+/// One chat, two coordinators it started, and two workers of each. On one
+/// thread the server's exchanges are in the order of its tokens.
+#[tokio::test]
+async fn seven_agents_at_once_each_work_on_the_seat_they_name() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &FIRST);
+    let listed = h.ask("tools/list", json!({})).await;
+    let takes = &listed["result"]["tools"][0]["inputSchema"]["properties"];
+    assert_eq!(takes["seat"]["type"], "string", "{takes}");
+    let agents = [
+        (MAIN, "lead"),
+        ("c1", "north"),
+        ("c2", "south"),
+        ("w1", "north-hand"),
+        ("w2", "north-hand"),
+        ("w3", "south-hand"),
+        ("w4", "south-hand"),
+    ];
+    for tool in ["cortex.ground", "lanes.get"] {
+        let mut under_way = Vec::new();
+        for (agent, seat) in agents {
+            let arguments = match tool {
+                "lanes.get" => json!({"workspace": "w-5", "label": agent}),
+                _ => json!({"workspace": "w-5", "seat": seat}),
+            };
+            under_way.push(h.begin(agent, tool, arguments).await);
+        }
+        for n in under_way {
+            let answer = h.answer(n).await["result"].take();
+            assert!(!is_refused(&answer), "{answer}");
+        }
+    }
+    // The server hears nothing of the argument.
+    for (_, sent) in calls(&mock, "cortex.ground") {
+        assert_eq!(sent, json!({"workspace": "w-5"}));
+    }
+
+    let exchanges = calls(&mock, "tokens.exchange");
+    let mut labels: Vec<&Value> = Vec::new();
+    for (token, lane) in calls(&mock, "lanes.get") {
+        let n: usize = token.replace("exch_", "").parse().unwrap();
+        let opened = &exchanges[n - 1].1;
+        let (_, seat) = agents.iter().find(|(a, _)| lane["label"] == *a).unwrap();
+        let named = SEATS.iter().find(|(name, _)| name == seat);
+        let grant = named.map_or(LEAD, |(_, grant)| *grant);
+        assert_eq!(opened["grant"], grant, "{lane}: {opened}");
+        assert!(!labels.contains(&&opened["session_label"]), "{opened}");
+        labels.push(&opened["session_label"]);
+    }
+    assert_eq!((labels.len(), exchanges.len()), (7, 7));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_keeps_its_seat_and_gets_no_other_than_it_names() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &FIRST);
+    let none = "no profile of that name";
+    for (agent, seat, why) in [
+        (MAIN, "north", "the main agent"),
+        (MAIN, "lead", ""),
+        ("a1", "nowhere", none),
+        // This one is there and has no seat.
+        ("a1", "person", none),
+        ("a1", "north", ""),
+        ("a1", "north", ""),
+        ("a1", "south", "already"),
+        ("a1", "nowhere", "already"),
+    ] {
+        let ground = json!({"workspace": "w-5", "seat": seat});
+        let answer = h.call(agent, "cortex.ground", ground).await;
+        assert_eq!(is_refused(&answer), !why.is_empty(), "{seat}: {answer}");
+        assert!(text(&answer).contains(why), "{seat}: {answer}");
+        let is_named = text(&answer).contains(&format!("`{seat}`"));
+        assert_eq!(is_named, !why.is_empty(), "{seat}: {answer}");
+    }
+    h.compacted("a1").await;
+    let again = json!({"workspace": "w-5", "seat": "north"});
+    let answer = h.call("a1", "cortex.ground", again).await;
+    assert!(!is_refused(&answer), "{answer}");
+    let answer = h.reads("a1", "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    // One session for each of the two, and nothing sent for what was refused.
+    let exchanges = calls(&mock, "tokens.exchange");
+    let grants: Vec<&Value> = exchanges.iter().map(|(_, sent)| &sent["grant"]).collect();
+    assert_eq!(grants, [LEAD, SEATS[0].1]);
+    assert_eq!(calls(&mock, "cortex.ground").len(), 4);
+}
+
+/// A helper that names no seat works where it did before.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_a_helper_that_names_its_seat_gets_its_own_session_back() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let args = [FIRST, ["--helper-types", "Explore=hand"]].concat();
+    for _ in 0..2 {
+        let mut h = Harness::start(dir.path(), &mock.url, &args);
+        for seat in [json!("north"), Value::Null] {
+            let agent = if seat.is_null() { "a2" } else { "a1" };
+            let ground = json!({"workspace": "w-5", "seat": seat});
+            let answer = h.call(agent, "cortex.ground", ground).await;
+            assert!(!is_refused(&answer), "{answer}");
+        }
+        h.child.kill().await.unwrap();
+    }
+    let exchanges = calls(&mock, "tokens.exchange");
+    let opened: Vec<(&Value, &Value)> = exchanges
+        .iter()
+        .map(|(_, sent)| (&sent["grant"], &sent["session_label"]))
+        .collect();
+    assert_eq!(opened.len(), 6, "{opened:?}");
+    assert_eq!(opened[..3], opened[3..]);
+    assert_eq!(opened[1].0, SEATS[0].1);
+    assert_eq!(opened[2].0, HAND);
 }
 
 /// The folder for copies as the program is told of it.

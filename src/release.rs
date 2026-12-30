@@ -61,6 +61,11 @@ pub struct Release {
     /// The Carbon MCP API version it speaks (its `api/catalog.json`).
     #[serde(default)]
     pub api_version: Option<String>,
+    /// The MAJORs of that API whose servers it accepts (its
+    /// `release/api-majors.json`), or none for a release cut before the file
+    /// existed, which accepts `api_version`'s alone.
+    #[serde(default)]
+    pub api_majors: Option<Vec<u64>>,
     /// When it was cut (RFC 3339).
     #[serde(default)]
     pub date: Option<String>,
@@ -89,6 +94,15 @@ fn semver_of(r: &Release) -> Option<(u64, u64, u64)> {
     parse_semver(&r.version)
 }
 
+impl Release {
+    /// Whether it works with a server of this Carbon MCP API MAJOR.
+    pub fn accepts(&self, major: u64) -> bool {
+        let own = self.api_version.as_deref().and_then(parse_semver);
+        let named = self.api_majors.iter().flatten().any(|m| *m == major);
+        named || own.is_some_and(|v| v.0 == major)
+    }
+}
+
 impl Index {
     /// Parse and check an index document.
     pub fn parse(bytes: &[u8]) -> Result<Index> {
@@ -109,16 +123,11 @@ impl Index {
         self.releases.iter().find(|r| semver_of(r) == Some(want))
     }
 
-    /// The newest release whose Carbon MCP API version has this MAJOR.
+    /// The newest release that works with a server of this MAJOR.
     pub fn newest_speaking(&self, major: u64) -> Option<&Release> {
         self.releases
             .iter()
-            .filter(|r| {
-                r.api_version
-                    .as_deref()
-                    .and_then(parse_semver)
-                    .is_some_and(|v| v.0 == major)
-            })
+            .filter(|r| r.accepts(major))
             .filter(|r| semver_of(r).is_some())
             .max_by_key(|r| semver_of(r))
     }
@@ -533,6 +542,7 @@ mod tests {
         Release {
             version: version.into(),
             api_version: api.map(str::to_owned),
+            api_majors: None,
             date: None,
             cut: Some(version.into()),
             assets_url: format!("https://example.invalid/{version}/"),
@@ -564,6 +574,26 @@ mod tests {
             .map(|r| r.version.as_str())
             .collect();
         assert_eq!(b, ["2.9.0", "2.10.0", "3.0.0"]);
+    }
+
+    #[test]
+    fn a_release_that_accepts_two_majors_is_chosen_for_either() {
+        let both = Release {
+            api_majors: Some(vec![4, 5]),
+            ..rel("5.6.0", Some("4.2.0"))
+        };
+        let mut idx = Index {
+            format: INDEX_FORMAT.into(),
+            releases: vec![rel("5.5.0", Some("4.1.0")), both],
+        };
+        assert_eq!(idx.newest_speaking(4).unwrap().version, "5.6.0");
+        assert_eq!(idx.newest_speaking(5).unwrap().version, "5.6.0");
+        assert!(idx.newest_speaking(3).is_none());
+        assert!(idx.newest_speaking(6).is_none());
+        // An index that names one MAJOR a release is read as before.
+        idx.releases[1].api_majors = None;
+        assert_eq!(idx.newest_speaking(4).unwrap().version, "5.6.0");
+        assert!(idx.newest_speaking(5).is_none());
     }
 
     #[test]

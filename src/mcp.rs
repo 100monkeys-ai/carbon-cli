@@ -96,6 +96,13 @@ mod notices {
 /// an API version is not bumped for a CLI change.
 pub const MCP_API_VERSION: &str = crate::mcp_api_version!();
 
+/// The MAJORs of the Carbon MCP API whose servers this binary works with
+/// (ADR-0004 D4, Update of 2026-12-29): the one of [`MCP_API_VERSION`] and
+/// the one beside it, so that people can upgrade before their server moves.
+/// `release/api-majors.json` names the same ones for the release index.
+/// Taking one away moves the CLI's own MAJOR.
+pub const MCP_API_MAJORS: [u64; 2] = [4, 5];
+
 /// The most seconds one command waits out the server's rate limit (HTTP 429)
 /// in all (zaru ITEM-1071); `0` never waits.
 pub const RATE_LIMIT_WAIT_ENV: &str = "CARBON_RATE_LIMIT_WAIT";
@@ -347,11 +354,11 @@ pub type Renew = Box<dyn Fn(Token) -> Pin<Box<dyn Future<Output = Result<Token, 
 pub enum Compat {
     /// The server advertises exactly this client's version.
     Equal { server: String },
-    /// Same major version; the server is newer.
+    /// A major version this client accepts; the server is newer.
     ServerNewer { server: String },
-    /// Same major version; the server is older.
+    /// A major version this client accepts; the server is older.
     ServerOlder { server: String },
-    /// A different major version.
+    /// A major version this client does not accept.
     MajorMismatch { server: String },
     /// The `initialize` result's `_meta["carbon-scm.com/api"]` is absent or
     /// not a semantic version.
@@ -374,8 +381,15 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// Compare this client's Carbon MCP API version with what a server advertises.
-pub fn compat(client: &str, server: Option<&str>) -> Compat {
+/// Compare what a server advertises with this carbon's Carbon MCP API version
+/// and the MAJORs it accepts.
+pub fn compat_here(server: Option<&str>) -> Compat {
+    compat(MCP_API_VERSION, &MCP_API_MAJORS, server)
+}
+
+/// Compare a client's Carbon MCP API version, and the MAJORs it accepts, with
+/// what a server advertises.
+pub fn compat(client: &str, majors: &[u64], server: Option<&str>) -> Compat {
     let Some(server_raw) = server else {
         return Compat::NotAdvertised { server: None };
     };
@@ -385,7 +399,7 @@ pub fn compat(client: &str, server: Option<&str>) -> Compat {
         };
     };
     let server = server_raw.to_string();
-    if c.0 != s.0 {
+    if !majors.contains(&s.0) {
         Compat::MajorMismatch { server }
     } else if s == c {
         Compat::Equal { server }
@@ -590,10 +604,10 @@ impl McpClient {
         Ok(result)
     }
 
-    /// Refuse a server of another MAJOR unless `--ignore-version`, and warn of
-    /// any other difference (ADR-0004 D4).
+    /// Refuse a server of a MAJOR this carbon does not accept unless
+    /// `--ignore-version`, and warn of any other difference (ADR-0004 D4).
     fn check_version(&self, server: Option<&str>) -> Result<(), McpError> {
-        let verdict = compat(MCP_API_VERSION, server);
+        let verdict = compat_here(server);
         if let Compat::MajorMismatch { server } = &verdict {
             if !self.opts.ignore_version {
                 return Err(McpError::Incompatible {
@@ -659,10 +673,7 @@ impl McpClient {
     /// Keep the session just opened. One of another MAJOR, used at the
     /// caller's own risk, is not kept: every run says so again.
     fn keep_session(&self, api: Option<String>) {
-        let mismatch = matches!(
-            compat(MCP_API_VERSION, api.as_deref()),
-            Compat::MajorMismatch { .. }
-        );
+        let mismatch = matches!(compat_here(api.as_deref()), Compat::MajorMismatch { .. });
         let kept = match self.session_id() {
             Some(session) if !mismatch => Some(Kept {
                 session,
@@ -723,7 +734,7 @@ impl McpClient {
     pub async fn version_check(&self) -> Result<(Option<String>, Compat), McpError> {
         let init = self.initialize().await?;
         let server = server_api_version(init).map(str::to_owned);
-        let verdict = compat(MCP_API_VERSION, server.as_deref());
+        let verdict = compat_here(server.as_deref());
         Ok((server, verdict))
     }
 
@@ -1667,45 +1678,94 @@ mod tests {
     #[test]
     fn compat_branches() {
         assert_eq!(
-            compat("1.2.3", Some("1.2.3")),
+            compat("1.2.3", &[1], Some("1.2.3")),
             Compat::Equal {
                 server: "1.2.3".into()
             }
         );
         assert_eq!(
-            compat("1.2.3", Some("1.3.0")),
+            compat("1.2.3", &[1], Some("1.3.0")),
             Compat::ServerNewer {
                 server: "1.3.0".into()
             }
         );
         assert_eq!(
-            compat("1.2.3", Some("1.2.4")),
+            compat("1.2.3", &[1], Some("1.2.4")),
             Compat::ServerNewer {
                 server: "1.2.4".into()
             }
         );
         assert_eq!(
-            compat("1.2.3", Some("1.1.9")),
+            compat("1.2.3", &[1], Some("1.1.9")),
             Compat::ServerOlder {
                 server: "1.1.9".into()
             }
         );
         assert_eq!(
-            compat("1.2.3", Some("2.0.0")),
+            compat("1.2.3", &[1], Some("2.0.0")),
             Compat::MajorMismatch {
                 server: "2.0.0".into()
             }
         );
         assert_eq!(
-            compat("1.2.3", Some("9b1c2d3")),
+            compat("1.2.3", &[1], Some("9b1c2d3")),
             Compat::NotAdvertised {
                 server: Some("9b1c2d3".into())
             }
         );
         assert_eq!(
-            compat("1.2.3", None),
+            compat("1.2.3", &[1], None),
             Compat::NotAdvertised { server: None }
         );
+    }
+
+    #[test]
+    fn a_client_that_accepts_two_majors_refuses_every_other() {
+        let of = |server: &str| compat("4.2.0", &[4, 5], Some(server));
+        let server = |v: &str| v.to_string();
+        assert_eq!(
+            of("5.0.0"),
+            Compat::ServerNewer {
+                server: server("5.0.0")
+            }
+        );
+        assert_eq!(
+            of("4.1.0"),
+            Compat::ServerOlder {
+                server: server("4.1.0")
+            }
+        );
+        for other in ["3.6.0", "6.0.0"] {
+            assert_eq!(
+                of(other),
+                Compat::MajorMismatch {
+                    server: server(other)
+                }
+            );
+        }
+        // The client that carries the newer catalog accepts the older server.
+        assert_eq!(
+            compat("5.0.0", &[4, 5], Some("4.2.0")),
+            Compat::ServerOlder {
+                server: server("4.2.0")
+            }
+        );
+    }
+
+    /// The site reads the file at each release cut for `/cli/releases.json`.
+    #[test]
+    fn the_release_names_the_majors_this_carbon_accepts() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../release/api-majors.json")).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "format": "carbon-release-api-majors/1",
+                "api_majors": MCP_API_MAJORS,
+            })
+        );
+        let own = parse_semver(MCP_API_VERSION).unwrap().0;
+        assert!(MCP_API_MAJORS.contains(&own), "{own}");
     }
 
     #[test]
