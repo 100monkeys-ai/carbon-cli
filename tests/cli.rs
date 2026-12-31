@@ -208,7 +208,12 @@ async fn a_held_call_prints_the_notice_and_exits_with_its_own_code() {
 async fn a_write_refused_for_its_base_exits_with_its_own_code() {
     for (rpc, name, exit, hint) in [
         (-32004, "stale_base", 4, "hint: nothing was written; read"),
-        (-32602, "base_required", 5, "hint: nothing was written; name"),
+        (
+            -32602,
+            "base_required",
+            5,
+            "hint: nothing was written; name",
+        ),
     ] {
         let mock = Mock::builder()
             .tools(CARBON_TOOLS)
