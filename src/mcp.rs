@@ -196,7 +196,12 @@ pub enum McpError {
     /// (Carbon Forge, zaru ITEM-1814). It is no answer of the tool's, so no
     /// command reads it as one.
     #[error("{tool} was not carried out: the server answered a notice in place of its result")]
-    Held { tool: String, notice: Value },
+    Held {
+        tool: String,
+        notice: Value,
+        /// The notice as the server wrote it, its first words first.
+        said: String,
+    },
     #[error(
         "the server does not offer the tool `{0}` (checked against its tools/list); `carbon tools` lists what it offers"
     )]
@@ -262,6 +267,19 @@ impl McpError {
         matches!(self, McpError::Http { status: 401, .. })
     }
 
+    /// What the server said when it refused a call because the session has not
+    /// acknowledged a notice (Carbon Forge ADR-0225); None for another error.
+    pub fn notice_refusal(&self) -> Option<&str> {
+        match self {
+            McpError::Rpc {
+                message,
+                data: Some(data),
+                ..
+            } if data["fields"]["notices"] == "unacknowledged" => Some(message),
+            _ => None,
+        }
+    }
+
     /// True when the server no longer knows the session the request named, or
     /// no longer speaks the protocol revision it was opened in. It says so
     /// before it reads the request, so the request may be sent again.
@@ -303,6 +321,10 @@ impl McpError {
 
 /// The JSON-RPC code of a tool the server has not for the caller.
 const METHOD_NOT_FOUND: i64 = -32601;
+/// The key under which Carbon Forge puts the notices that wait for the session,
+/// and the call that clears them, into each answer (ADR-0225).
+pub const WAITING_NOTICES: &str = "_notices_actionable";
+
 /// The JSON-RPC code of arguments the tool's schema does not take.
 const INVALID_PARAMS: i64 = -32602;
 /// How Carbon Forge answers a session it no longer has.
@@ -481,6 +503,8 @@ pub struct McpClient {
     last_rider: Mutex<Option<String>>,
     /// The riders kept for [`McpClient::take_riders`], in place of stderr.
     riders: Option<Mutex<Vec<String>>>,
+    /// The [`WAITING_NOTICES`] of the newest answer, held where riders are.
+    waiting: Mutex<Option<Value>>,
     /// What goes into the `_meta` of each tool call.
     carried: Mutex<Carried>,
 }
@@ -531,6 +555,7 @@ impl McpClient {
             renew: None,
             last_rider: Mutex::new(None),
             riders: None,
+            waiting: Mutex::new(None),
             carried: Mutex::default(),
         })
     }
@@ -571,6 +596,12 @@ impl McpClient {
         held.map_or_else(Vec::new, |riders| {
             std::mem::take(&mut *riders.lock().expect("riders lock"))
         })
+    }
+
+    /// The notices that waited as of the newest answer, once: for a program
+    /// that builds an answer of its own from the server's.
+    pub fn take_waiting_notices(&self) -> Option<Value> {
+        self.waiting.lock().expect("waiting lock").take()
     }
 
     /// Whether an earlier run left this token a session to resume.
@@ -909,7 +940,12 @@ impl McpClient {
         for rider in tool_result_riders(&result) {
             self.show_rider(rider);
         }
-        parse_tool_result(name, result)
+        let answer = parse_tool_result(name, result)?;
+        if self.riders.is_some() && answer.is_object() {
+            let waiting = answer.get(WAITING_NOTICES).filter(|n| !n.is_null());
+            *self.waiting.lock().expect("waiting lock") = waiting.cloned();
+        }
+        Ok(answer)
     }
 
     /// Call a tool and answer what the server sent as it came, the texts it
@@ -1346,9 +1382,15 @@ pub fn parse_tool_result(tool: &str, result: Value) -> Result<Value, McpError> {
         });
     }
     if payload.get("notice_instead_of_result") == Some(&Value::Bool(true)) {
+        let said = if text.is_empty() {
+            payload.to_string()
+        } else {
+            text
+        };
         return Err(McpError::Held {
             tool: tool.to_string(),
             notice: payload,
+            said,
         });
     }
     Ok(payload)

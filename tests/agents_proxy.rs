@@ -6,7 +6,7 @@ mod common;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -2302,6 +2302,427 @@ async fn a_server_that_knows_no_short_answer_refuses_no_call_for_it() {
     let given = h.call(MAIN, "items.claim", asks).await;
     assert!(is_refused(&given), "{given}");
     assert_eq!(calls(&mock, "items.claim").len(), 3);
+}
+
+const UNACKNOWLEDGED: &str = "This session has made 10 tool calls since a notice reached it without notices.ack: NOTE-5; clear it with notices.ack";
+
+/// What a server puts into each answer while a notice waits.
+fn waiting() -> Value {
+    json!({"pending": 1, "notices": [{"key": "NOTE-5", "text": "Look at this"}],
+        "clear_with": {"tool": "notices.ack",
+            "arguments": {"workspace": "w-5", "notices": ["NOTE-5"], "answer": "ack"}}})
+}
+
+/// A server where a notice waits from the look at the runs with the number
+/// `at` on, or from the start for 0, until it is acknowledged. While it waits,
+/// `most` calls are answered and every further one is refused, as Carbon Forge
+/// does it. The run `run-1` ends once the notice is acknowledged.
+async fn server_with_a_notice(at: usize, most: usize) -> Mock {
+    #[derive(Default)]
+    struct Seen {
+        looks: usize,
+        counted: usize,
+        is_acknowledged: bool,
+    }
+    Mock::builder()
+        .tools(TOOLS)
+        .accept(&["exch_1"])
+        .start(move |base, blobs| {
+            let seen = Mutex::new(Seen::default());
+            let (hash, size) = (blob_hash(b"code\n"), 5);
+            let url = serve_blob_into(&blobs, &base, &hash, b"code\n");
+            let entries = [ManifestEntry::file("code.txt", "100644", &hash, size)];
+            let manifest = manifest_hash(&entries).unwrap();
+            let mut wire = serde_json::to_value(&entries).unwrap();
+            wire[0]["url"] = json!(url);
+            handler(move |name, args| {
+                let mut seen = seen.lock().unwrap();
+                if name == "tokens.exchange" {
+                    return Reply::Json(json!({
+                        "access_token": "exch_1",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "grant": {"id": args["grant"], "seat": "worker"},
+                        "session": {"id": "s-1", "label": args["session_label"]}
+                    }));
+                }
+                if name == "notices.ack" {
+                    seen.is_acknowledged = true;
+                    return Reply::Json(json!({"acknowledged": 1}));
+                }
+                if name == "pipelines.runs" {
+                    seen.looks += 1;
+                }
+                let waits = !seen.is_acknowledged && seen.looks >= at;
+                if waits {
+                    if seen.counted == most {
+                        let fields = json!({"notices": "unacknowledged"});
+                        return Reply::Rpc(
+                            -32000,
+                            UNACKNOWLEDGED.into(),
+                            json!({ "fields": fields }),
+                        );
+                    }
+                    seen.counted += 1;
+                }
+                let finished_at = seen.is_acknowledged.then_some("2026-12-30T10:00:00Z");
+                let mut answer = match name {
+                    "pipelines.runs" => json!({"runs": [
+                        {"id": "run-1", "finished_at": finished_at, "conclusion": "success"}
+                    ]}),
+                    "trees.materialize" => json!({
+                        "tree_id": "t-1", "path": "repos/x", "manifest_sha256": manifest,
+                        "revision_id": 7, "entries": wire, "next_offset": null,
+                        "through": null, "composition_hash": null
+                    }),
+                    "snapshots.materialize" => json!({
+                        "snapshot_id": "snap-1", "next_offset": null,
+                        "entries": [{"kind": "tree", "entity_id": "t-1", "path": "repos/x"}]
+                    }),
+                    "trees.get" => json!({
+                        "archive_remote": {"host": "github", "remote": "https://github.com/o/x.git"},
+                        "entries": [], "next_offset": null
+                    }),
+                    _ => json!({"tool": name}),
+                };
+                if waits {
+                    answer["_notices_actionable"] = waiting();
+                }
+                Reply::Json(answer)
+            })
+        })
+        .await
+}
+
+fn watch_of_run_1(seconds: u32) -> Value {
+    json!({"workspace": "w-5", "run": "run-1", "seconds": seconds})
+}
+
+/// Each look counts as a call of the agent's session. A watch that went on
+/// past a notice used up the calls the agent has left to answer it, and then
+/// failed although the run went on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_ends_with_the_notice_that_arrives_and_a_new_one_goes_on() {
+    let mock = server_with_a_notice(2, 10).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &["--runs", "pipelines.runs"]);
+    let answer = told(&h.call(MAIN, "watch", watch_of_run_1(60)).await);
+    assert_eq!(answer["ended"], false);
+    assert_eq!(answer["run"]["id"], "run-1");
+    assert_eq!(answer["_notices_actionable"], waiting());
+    // The program lends a notice no weight of its own.
+    let next = answer["next"].as_str().unwrap();
+    assert!(next.contains("no approval"), "{next}");
+    assert!(!next.contains("act on it"), "{next}");
+    // One look before the notice, and one that brought it.
+    assert_eq!(calls(&mock, "pipelines.runs").len(), 2);
+    // The program answers no notice in the agent's place.
+    assert!(calls(&mock, "notices.ack").is_empty());
+
+    let clear = waiting()["clear_with"]["arguments"].take();
+    let answer = h.call(MAIN, "notices.ack", clear).await;
+    assert!(!is_refused(&answer), "{answer}");
+    let answer = told(&h.call(MAIN, "watch", watch_of_run_1(60)).await);
+    assert_eq!(answer["ended"], true);
+    assert_eq!(answer["run"]["conclusion"], "success");
+    for key in ["_notices_actionable", "next"] {
+        assert!(answer.get(key).is_none(), "{answer}");
+    }
+}
+
+/// Other calls of the session may use up what is left between two looks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_refused_for_a_notice_answers_the_run_as_it_last_saw_it() {
+    let mock = server_with_a_notice(2, 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &["--runs", "pipelines.runs"]);
+    let answer = told(&h.call(MAIN, "watch", watch_of_run_1(60)).await);
+    assert_eq!(answer["ended"], false);
+    assert_eq!(answer["run"]["id"], "run-1");
+    // The server's words stand apart from the program's.
+    assert_eq!(answer["refused"], UNACKNOWLEDGED);
+    let next = answer["next"].as_str().unwrap();
+    assert!(next.contains("no approval"), "{next}");
+    assert!(!next.contains(UNACKNOWLEDGED), "{next}");
+    // One that saw nothing yet has nothing to answer: it is refused.
+    let answer = h.call(MAIN, "watch", watch_of_run_1(60)).await;
+    assert!(is_refused(&answer), "{answer}");
+    assert!(text(&answer).contains(UNACKNOWLEDGED), "{answer}");
+    assert_eq!(calls(&mock, "pipelines.runs").len(), 3);
+}
+
+/// The rule stays whole for an agent's own calls, and a look is one of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_eleventh_call_past_a_notice_is_refused_as_before() {
+    let mock = server_with_a_notice(1, 10).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &["--runs", "pipelines.runs"]);
+    told(&h.call(MAIN, "watch", watch_of_run_1(60)).await);
+    for _ in 0..9 {
+        let answer = h.reads(MAIN, "w-5").await;
+        assert!(!is_refused(&answer), "{answer}");
+    }
+    let answer = h.reads(MAIN, "w-5").await;
+    assert!(is_refused(&answer), "{answer}");
+    assert!(text(&answer).contains(UNACKNOWLEDGED), "{answer}");
+}
+
+/// A server puts the notices that wait into its answer itself. A tool that
+/// builds an answer of its own from it must not lose them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_programs_own_tools_hand_on_the_notices_that_wait() {
+    let mock = server_with_a_notice(0, 100).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let mut h = Harness::start(dir.path(), &mock.url, &["--folder", &folder]);
+    let tree = json!({"tree": "repos/x", "name": "x", "workspace": "w-5"});
+    let patch = json!({"workspace": "w-5", "tree": "repos/x", "lane": "fix/x", "intent": "add",
+        "operations": [{"op": "remove", "entry_path": "y"}]});
+    let hash = "d".repeat(64);
+    let land = json!({"workspace": "w-5", "lane": "fix/x", "intent": "it works",
+        "composition_hash": hash});
+    for (tool, arguments) in [("materialize", tree), ("patch", patch), ("land", land)] {
+        let answer = h.call(MAIN, tool, arguments).await;
+        assert_eq!(told(&answer)["_notices_actionable"], waiting(), "{tool}");
+        let times = answer.to_string().matches("_notices_actionable").count();
+        assert_eq!(times, 1, "{tool}: {answer}");
+    }
+    // A refusal of the program's own, after the server has answered.
+    let publish = json!({"workspace": "w-5", "cut": "v1", "trees": []});
+    let answer = h.call(MAIN, "publish", publish).await;
+    assert!(is_refused(&answer), "{answer}");
+    let beside = answer["content"][1]["text"].as_str().expect("the notices");
+    let beside: Value = serde_json::from_str(beside).unwrap();
+    assert_eq!(beside["_notices_actionable"], waiting());
+    // `discard` asks the server nothing, so it has none to hand on.
+    let answer = h.call(MAIN, "discard", json!({"name": "x"})).await;
+    assert_eq!(told(&answer), json!({"discarded": "x"}));
+}
+
+/// Waits until the server has answered `n` looks at the runs.
+async fn looked(mock: &Mock, n: usize) {
+    while calls(mock, "pipelines.runs").len() < n {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The server notes a look before it answers it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_ends_with_the_session_it_began_in() {
+    let revoked = Revoked::default();
+    let mock = server(revoked.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &["--runs", "pipelines.runs"]);
+    let watch = h.begin(MAIN, "watch", watch_of_run_1(60)).await;
+    looked(&mock, 1).await;
+    revoked.lock().unwrap().push("exch_1".into());
+    let answer = told(&h.answer(watch).await["result"]);
+    assert_eq!(calls(&mock, "tokens.exchange").len(), 1);
+    assert_eq!(answer["ended"], false);
+    assert_eq!(answer["run"]["id"], "run-1");
+    let next = answer["next"].as_str().unwrap();
+    assert!(next.contains("session"), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_the_harness_gave_up_looks_no_more() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &["--runs", "pipelines.runs"]);
+    let watch = h.begin(MAIN, "watch", watch_of_run_1(60)).await;
+    looked(&mock, 1).await;
+    let given_up = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": watch}});
+    h.write(given_up).await;
+    // The next look would come after five seconds.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert_eq!(calls(&mock, "pipelines.runs").len(), 1);
+    let answer = h.reads(MAIN, "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    assert!(!h.early.contains_key(&watch));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_has_three_watches_at_once_at_most() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["--runs", "pipelines.runs", "--helpers", "hand"];
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    // This run does not end.
+    let run = |seconds: u32| json!({"workspace": "w-5", "run": "run-9", "seconds": seconds});
+    let mut watches = Vec::new();
+    for _ in 0..3 {
+        watches.push(h.begin(MAIN, "watch", run(8)).await);
+    }
+    looked(&mock, 3).await;
+    let answer = h.call(MAIN, "watch", run(0)).await;
+    assert!(is_refused(&answer), "{answer}");
+    assert!(text(&answer).contains("3 watches"), "{answer}");
+    // Another agent has its own.
+    told(&h.call("a1", "watch", run(0)).await);
+    for watch in watches {
+        told(&h.answer(watch).await["result"]);
+    }
+    told(&h.call(MAIN, "watch", run(0)).await);
+}
+
+/// What a server answers in place of every result until the agent closes it.
+fn broadcast() -> Value {
+    json!({"message": "NOT CARRIED OUT: \"The server restarts at noon.\"",
+        "notice_instead_of_result": true,
+        "close_with": {"tool": "broadcasts.ack", "arguments": {"broadcasts": ["b-1"]}}})
+}
+
+/// A server that gives [`broadcast`] in place of every result once it has
+/// answered `n` calls of `tool`, until the agent closes it. The run `run-1`
+/// ends once that is done.
+async fn server_with_a_broadcast(tool: &'static str, n: usize) -> Mock {
+    let tools = [TOOLS, &["broadcasts.ack"]].concat();
+    Mock::builder()
+        .tools(&tools)
+        .accept(&["exch_1"])
+        .start(move |_, _| {
+            let answered = AtomicUsize::new(0);
+            let is_closed = AtomicBool::new(false);
+            handler(move |name, args| {
+                if name == "tokens.exchange" {
+                    return Reply::Json(json!({
+                        "access_token": "exch_1",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "grant": {"id": args["grant"], "seat": "worker"},
+                        "session": {"id": "s-1", "label": args["session_label"]}
+                    }));
+                }
+                if name == "broadcasts.ack" {
+                    is_closed.store(true, Ordering::SeqCst);
+                    return Reply::Json(json!({"closed": 1}));
+                }
+                let is_closed = is_closed.load(Ordering::SeqCst);
+                if !is_closed && answered.load(Ordering::SeqCst) >= n {
+                    return Reply::Json(broadcast());
+                }
+                if name == tool {
+                    answered.fetch_add(1, Ordering::SeqCst);
+                }
+                let finished_at = is_closed.then_some("2026-12-30T10:00:00Z");
+                Reply::Json(match name {
+                    "pipelines.runs" => json!({"runs": [
+                        {"id": "run-1", "finished_at": finished_at, "conclusion": "success"}
+                    ]}),
+                    "snapshots.materialize" => json!({
+                        "snapshot_id": "snap-1", "next_offset": null,
+                        "entries": [
+                            {"kind": "tree", "entity_id": "t-1", "path": "repos/x"},
+                            {"kind": "tree", "entity_id": "t-2", "path": "repos/y"}
+                        ]
+                    }),
+                    "trees.get" => {
+                        let tree = args["path_or_id"].as_str().unwrap();
+                        json!({"archive_remote": {"host": "github", "remote": remote_of(tree)},
+                            "entries": [], "next_offset": null})
+                    }
+                    _ => json!({"tool": name}),
+                })
+            })
+        })
+        .await
+}
+
+fn remote_of(tree: &str) -> String {
+    format!("https://github.com/o/{}.git", tree.replace("repos/", ""))
+}
+
+/// The agent has to read the notice, and how to close it, whichever tool it
+/// called. The program does neither in its place, and sends nothing again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_programs_own_tools_answer_a_notice_in_place_of_a_result_whole() {
+    let mock = server_with_a_broadcast("", 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let args = ["--folder", &folder, "--runs", "pipelines.runs"];
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let hash = "d".repeat(64);
+    let patch = json!({"workspace": "w-5", "tree": "repos/x", "lane": "fix/x", "intent": "add",
+        "operations": [{"op": "remove", "entry_path": "y"}]});
+    let cases = [
+        (
+            "materialize",
+            "trees.materialize",
+            json!({"workspace": "w-5", "tree": "repos/x", "name": "x"}),
+        ),
+        ("patch", "trees.apply_patch", patch.clone()),
+        (
+            "land",
+            "lanes.land",
+            json!({"workspace": "w-5", "lane": "fix/x", "intent": "it works",
+                "composition_hash": hash}),
+        ),
+        (
+            "publish",
+            "snapshots.materialize",
+            json!({"workspace": "w-5", "cut": "v1", "trees": []}),
+        ),
+        ("watch", "pipelines.runs", watch_of_run_1(60)),
+    ];
+    for (tool, asks, arguments) in cases {
+        let answer = h.call(MAIN, tool, arguments).await;
+        assert_eq!(told(&answer), broadcast(), "{tool}");
+        // Which call it was, and which one the agent makes again.
+        let after = answer["content"][1]["text"].as_str().expect("what it was");
+        assert!(after.contains(asks), "{tool}: {after}");
+        assert!(after.contains(&format!("`{tool}`")), "{tool}: {after}");
+        assert!(after.contains("no approval"), "{tool}: {after}");
+        assert_eq!(calls(&mock, asks).len(), 1, "{tool}");
+    }
+    assert!(!Path::new(&folder).join("x").exists());
+    assert!(calls(&mock, "broadcasts.ack").is_empty());
+
+    let close = broadcast()["close_with"]["arguments"].take();
+    let answer = h.call(MAIN, "broadcasts.ack", close).await;
+    assert!(!is_refused(&answer), "{answer}");
+    let answer = told(&h.call(MAIN, "patch", patch).await);
+    assert_eq!(answer["tool"], "trees.apply_patch");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_ends_with_a_notice_in_place_of_a_look() {
+    let mock = server_with_a_broadcast("pipelines.runs", 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &["--runs", "pipelines.runs"]);
+    let answer = told(&h.call(MAIN, "watch", watch_of_run_1(60)).await);
+    assert_eq!(answer["ended"], false);
+    assert_eq!(answer["run"]["id"], "run-1");
+    assert_eq!(answer["notice"], broadcast());
+    let next = answer["next"].as_str().unwrap();
+    assert!(next.contains("no approval"), "{next}");
+    assert_eq!(calls(&mock, "pipelines.runs").len(), 2);
+    assert!(calls(&mock, "broadcasts.ack").is_empty());
+
+    let close = broadcast()["close_with"]["arguments"].take();
+    h.call(MAIN, "broadcasts.ack", close).await;
+    let answer = told(&h.call(MAIN, "watch", watch_of_run_1(60)).await);
+    assert_eq!(answer["ended"], true);
+    assert!(answer.get("notice").is_none(), "{answer}");
+}
+
+/// The notice says that nothing was done, which is true of one call of the
+/// server's only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publish_that_meets_a_notice_midway_says_what_was_pushed() {
+    let mock = server_with_a_broadcast("archives.push", 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &[]);
+    let trees = ["repos/x", "repos/y"].map(|t| json!({"tree": t, "remote": remote_of(t)}));
+    let publish = json!({"workspace": "w-5", "cut": "v1", "trees": trees});
+    let answer = h.call(MAIN, "publish", publish).await;
+    assert_eq!(told(&answer), broadcast());
+    let pushed = calls(&mock, "archives.push");
+    assert_eq!(pushed.len(), 1);
+    let before = format!("Pushed before that: {}", pushed[0].1["tree"].as_str().unwrap());
+    let after = answer["content"][1]["text"].as_str().expect("what it was");
+    assert!(after.contains(&before), "{after}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

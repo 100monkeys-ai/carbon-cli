@@ -278,6 +278,17 @@ did what:
   and `discard` deletes such a copy. `patch` changes code on a lane, `land` lands a lane if it still is what
   was tested, `publish` pushes the trees of a cut that the agent names, each with
   its remote, and `watch` waits until a run has ended (with `--runs <tool>`).
+- `watch` also ends, without an error, as soon as a notice waits for the agent.
+  It answers the run as it last saw it and the notice. Each of its looks counts
+  as a call of the agent's, and a server may refuse calls while a notice is not
+  acknowledged. After the acknowledgement the agent can watch again.
+- A server may give a notice to every caller in place of a result until the caller
+  closes it. These tools then answer that notice whole and not as an error, and
+  say which call it stands for and what was done before it. A `watch` under way
+  ends with it and the run as it last saw it. The program never closes the notice
+  and never sends the call again: both are the agent's.
+- A `watch` ends with the session it began in, and stops when the harness gives
+  its call up. An agent has three at once at most.
 - These tools touch no file outside that folder. A link that leads out of a copy
   is not written, and a copy you made yourself is never discarded. `patch` takes
   new files from the folder, but none of a copy.

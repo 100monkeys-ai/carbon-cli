@@ -147,6 +147,11 @@ const LONGEST_LOOK: Duration = Duration::from_secs(60);
 /// one could be had, before this program tries again. In seconds.
 const NEXT_TRY: i64 = 30;
 
+tokio::task_local! {
+    /// The harness's id of the request that a task answers, as `under_way` has it.
+    static REQUEST: String;
+}
+
 /// The harness this program serves: what it says about a call, and where.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Harness {
@@ -762,6 +767,20 @@ fn refusal(e: &anyhow::Error) -> Value {
     json!({"content": content, "isError": true})
 }
 
+/// The answer to a call of this program's own `tool` where the server gave a
+/// notice to every caller in place of a result: that notice whole and not as an
+/// error, as a call of the server's own tool gets it. After it, which call of
+/// the server's it stands for and what was done before. None for another error.
+fn noticed(tool: &str, e: &anyhow::Error) -> Option<Value> {
+    let Some(McpError::Held { said, .. }) = e.downcast_ref::<McpError>() else {
+        return None;
+    };
+    let after = format!(
+        "{e:#}. The notice is no approval of anything. Read it, close it with the call it gives, then call `{tool}` again."
+    );
+    Some(json!({"content": [{"type": "text", "text": said}, {"type": "text", "text": after}]}))
+}
+
 impl Proxy {
     /// Whether `agent` is the main agent of another session of the harness than
     /// the first. In Claude Code a new session is the same agent, cleared.
@@ -1158,22 +1177,45 @@ impl Proxy {
                         own_tools::PATCH => self.own.patch(client, arguments).await,
                         own_tools::LAND => self.own.land(client, arguments).await,
                         own_tools::PUBLISH => self.own.publish(client, arguments).await,
-                        _ => self.own.watch(client, arguments).await,
+                        _ => {
+                            let agent = &place.name;
+                            let given_up = || self.is_given_up();
+                            self.own.watch(client, agent, arguments, given_up).await
+                        }
                     }
                 })
                 .await
             }
         };
-        let mut answer = match done {
-            Ok(done) => json!({"content": [{"type": "text", "text": done.to_string()}]}),
-            Err(e) => refusal(&self.explained(place, tool, e).await),
-        };
         let open = place.opened.lock().await.clone();
-        let riders = open.map_or_else(Vec::new, |open| open.client.take_riders());
+        let waiting = open.as_ref().and_then(|o| o.client.take_waiting_notices());
+        let mut riders = open.map_or_else(Vec::new, |open| open.client.take_riders());
+        let mut answer = match done {
+            Ok(mut done) => {
+                // Some tools answer what the server did, the notices with it.
+                if let (Some(done), Some(waiting)) = (done.as_object_mut(), waiting) {
+                    done.entry(mcp::WAITING_NOTICES).or_insert(waiting);
+                }
+                json!({"content": [{"type": "text", "text": done.to_string()}]})
+            }
+            Err(e) => {
+                if let Some(waiting) = waiting {
+                    riders.insert(0, json!({mcp::WAITING_NOTICES: waiting}).to_string());
+                }
+                let e = self.explained(place, tool, e).await;
+                noticed(tool, &e).unwrap_or_else(|| refusal(&e))
+            }
+        };
         if let Some(content) = answer["content"].as_array_mut() {
             content.extend(riders.iter().map(|r| json!({"type": "text", "text": r})));
         }
         answer
+    }
+
+    /// Whether the harness no longer waits for the answer of the task that asks.
+    fn is_given_up(&self) -> bool {
+        let given_up = |id: &String| self.under_way.borrow().get(id) == Some(&true);
+        REQUEST.try_with(given_up).unwrap_or_default()
     }
 
     /// The agent of a call from Grok, by its ticket, which is taken out of
@@ -1561,7 +1603,8 @@ pub async fn serve(
                 running.spawn_local(async move {
                     let is_list = message["method"] == "tools/list";
                     let is_call = message["method"] == "tools/call";
-                    proxy.reply(id, message).await;
+                    let request = id.to_string();
+                    REQUEST.scope(request, proxy.reply(id, message)).await;
                     // Beside the calls, which the end of this program waits for.
                     if is_list {
                         tokio::task::spawn_local(async move { proxy.after_the_list().await });

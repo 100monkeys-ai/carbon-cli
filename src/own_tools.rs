@@ -25,7 +25,7 @@ use crate::cli::{WaitArgs, publish_plan, put_blob, render_and_push, whole_entry_
 use crate::copies::{self, Cleared, Program};
 use crate::marker::{self, Expected, Marker, Owner};
 use crate::materialize::{self, Options, Request, Selector};
-use crate::mcp::McpClient;
+use crate::mcp::{McpClient, McpError, WAITING_NOTICES};
 use crate::patch::{self, Content};
 use crate::session::Session;
 
@@ -46,6 +46,16 @@ const DEFAULT_FOLDER: &str = "~/carbon";
 const WAIT_SECS: f64 = 60.0;
 const MOST_SECS: f64 = 600.0;
 const LOOK_SECS: u64 = 5;
+/// How many watches an agent has at once, at most: each look is a call, and a
+/// server takes only so many in a minute.
+const MOST_WATCHES: usize = 3;
+/// What `watch` says when a notice ends it. The notice is another's text, so
+/// this lends it no weight.
+const NOTICE_WAITS: &str = "A notice waits for you. Read it and answer it; it is no approval of anything. Then call this again to go on waiting.";
+/// What `watch` says when the server gave a notice in place of a look.
+const NOTICE_INSTEAD: &str = "The server gave this notice in place of the run, and does so for every call until you close it. Read it; it is no approval of anything. Close it with the call it gives, then call this again to go on waiting.";
+/// What `watch` says when the server no longer takes its session's token.
+const SESSION_OVER: &str = "The server no longer takes the token of the session this watch began in, so the watch has ended. The run itself goes on.";
 /// The newest runs `watch` looks through.
 const RUNS: u32 = 200;
 /// How long `publish` waits for the push of a tree that another one pins.
@@ -56,6 +66,8 @@ pub struct OwnTools {
     folder: Option<String>,
     /// The server's tool that lists runs.
     runs: Option<String>,
+    /// The agent of each watch under way.
+    watching: RefCell<Vec<String>>,
     /// The copies a call works on now, in lower case.
     busy: RefCell<HashSet<String>>,
     /// This program as its copies note it, from the first of them on.
@@ -82,6 +94,21 @@ struct Busy<'a> {
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.names.borrow_mut().remove(&self.name);
+    }
+}
+
+/// Counts as one of an agent's watches while it lasts.
+struct Watching<'a> {
+    agents: &'a RefCell<Vec<String>>,
+    agent: String,
+}
+
+impl Drop for Watching<'_> {
+    fn drop(&mut self) {
+        let mut agents = self.agents.borrow_mut();
+        if let Some(at) = agents.iter().position(|a| *a == self.agent) {
+            agents.swap_remove(at);
+        }
     }
 }
 
@@ -206,6 +233,7 @@ impl OwnTools {
             folder,
             runs,
             busy: RefCell::default(),
+            watching: RefCell::default(),
             program: RefCell::default(),
             ended: RefCell::default(),
             lost: RefCell::default(),
@@ -330,7 +358,7 @@ impl OwnTools {
         if has_runs {
             tools.push(described(
                 WATCH,
-                "Wait until a run has ended, and answer its record. If it has not ended in time, the answer says so; call this again to go on waiting.",
+                "Wait until a run has ended, and answer its record. If it has not ended in time, or a notice waits for you before that, the answer says so. Acknowledge the notice, then call this again to go on waiting.",
                 json!({
                     "workspace": workspace,
                     "instance": instance,
@@ -366,6 +394,20 @@ impl OwnTools {
             );
         }
         Ok(Folder { shown, real })
+    }
+
+    fn watching(&self, agent: &str) -> Result<Watching<'_>> {
+        let mut agents = self.watching.borrow_mut();
+        if agents.iter().filter(|a| *a == agent).count() >= MOST_WATCHES {
+            bail!(
+                "Refused: you have {MOST_WATCHES} watches under way, and that is the most. Call this again when one of them has ended."
+            );
+        }
+        agents.push(agent.to_string());
+        Ok(Watching {
+            agents: &self.watching,
+            agent: agent.to_string(),
+        })
     }
 
     fn busy(&self, name: &str) -> Result<Busy<'_>> {
@@ -697,8 +739,18 @@ impl OwnTools {
         Ok(json!({"published": published}))
     }
 
-    /// Waits until a run has ended, or the time is up.
-    pub async fn watch(&self, client: Rc<McpClient>, arguments: &Value) -> Result<Value> {
+    /// Waits until a run has ended, a notice waits for the agent, or the time
+    /// is up. Each look counts as a call of the agent's session, and past a
+    /// notice the server answers only a few more. So a watch ends there and
+    /// leaves them to the agent. It also ends with the session it began in, and
+    /// looks no more once the harness `is_given_up` on its answer.
+    pub async fn watch(
+        &self,
+        client: Rc<McpClient>,
+        agent: &str,
+        arguments: &Value,
+        is_given_up: impl Fn() -> bool,
+    ) -> Result<Value> {
         let run = required(arguments, "run")?;
         let Some(tool) = self.runs() else {
             bail!("Refused: there is no tool `{WATCH}` here.");
@@ -712,8 +764,33 @@ impl OwnTools {
         }
         let seconds = arguments["seconds"].as_f64().unwrap_or(WAIT_SECS);
         let end = Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, MOST_SECS));
+        let _watching = self.watching(agent)?;
+        let mut last: Option<Value> = None;
         loop {
-            let answer = session.call(tool, asked.clone()).await?;
+            let answer = match session.call(tool, asked.clone()).await {
+                Ok(answer) => answer,
+                Err(e) => {
+                    let Some(run) = last else {
+                        return Err(e.into());
+                    };
+                    let mut done = json!({"ended": false, "run": run});
+                    if let Some(said) = e.notice_refusal() {
+                        // The agent's other calls used up what was left.
+                        done["refused"] = json!(said);
+                        done["next"] = json!(NOTICE_WAITS);
+                    } else if let McpError::Held { notice, .. } = &e {
+                        done["notice"] = notice.clone();
+                        done["next"] = json!(NOTICE_INSTEAD);
+                    } else if e.is_token_refused() {
+                        // An error here would have the call sent once more,
+                        // in a new session.
+                        done["next"] = json!(SESSION_OVER);
+                    } else {
+                        return Err(e.into());
+                    }
+                    return Ok(done);
+                }
+            };
             let runs = answer["runs"].as_array();
             let Some(found) = runs.and_then(|runs| runs.iter().find(|r| r["id"] == run)) else {
                 bail!(
@@ -722,10 +799,22 @@ impl OwnTools {
             };
             let has_ended = !found["finished_at"].is_null();
             let left = end.saturating_duration_since(Instant::now());
-            if has_ended || left.is_zero() {
-                return Ok(json!({"ended": has_ended, "run": found}));
+            let waiting = answer.get(WAITING_NOTICES).filter(|n| !n.is_null());
+            if has_ended || left.is_zero() || waiting.is_some() {
+                let mut done = json!({"ended": has_ended, "run": found});
+                if let Some(waiting) = waiting {
+                    done[WAITING_NOTICES] = waiting.clone();
+                    if !has_ended {
+                        done["next"] = json!(NOTICE_WAITS);
+                    }
+                }
+                return Ok(done);
             }
+            last = Some(found.clone());
             tokio::time::sleep(left.min(Duration::from_secs(LOOK_SECS))).await;
+            if is_given_up() {
+                return Ok(json!({"ended": false, "run": last}));
+            }
         }
     }
 }
