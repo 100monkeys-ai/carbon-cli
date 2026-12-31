@@ -277,6 +277,54 @@ did what:
   a sentence that says so, and with the notices that came beside the long text.
   All other calls go on. The server has answered by then, so what the call
   changes may be done.
+- **Helpers can be made to work only from items,** with `--work-from-items true`.
+  It is off without that option, and holds as long as the program runs. A helper
+  of a type that `--start` names then starts only with that option's text, with
+  its seat and its item filled in. The other fields of the start say nothing of
+  their own: its description is the seat or the item, and its name the seat. The
+  item has to be open and assigned to the seat; where the server does not say so
+  within 50 seconds, or the turn in which the start was made is over by then, the
+  start is refused. A helper starts others of these types only once it works
+  itself and has a session, and only on seats under its own; the main agent
+  starts one on any seat that has a profile. The helper names both in its first
+  call, and the item then shows as what its session works from. An agent
+  is sent only the text of `--message`. A helper of another type still starts,
+  and gets no answer. A workflow is refused.
+- A hook of the harness asks this program before each start, message and
+  workflow, and others say when a helper begins to run, which helper came of a
+  start, that a start failed or was denied, and when an agent's turn ends. Each
+  start that was let through serves one helper: the one the harness reports for
+  it and, until it does, the first of its type that begins to run after it. The
+  helper has to name the seat and item of its start. A start is counted by the
+  id of its call, once. One that failed or was denied serves none, and neither
+  does one that was not reported when the turn it was made in ends. Any other
+  helper can only make its first call. This program keeps the starts
+  in memory, so after its restart helpers have to be started anew. A helper is
+  known by its id, also after you cleared the main agent's context.
+- A type of helper is known by the letters and digits of its name, with or
+  without the plugin's. A type of your own with the same short name, such as
+  `worker` beside `carbon:worker`, can't be told from the plugin's and is held
+  like it. The profile of a worker's seat has to name its workspace, and so has
+  that of any seat on which a helper starts another.
+- While either setting holds messages back, no helper of any type may have the
+  name `main` or another agent's id. A start then begins a new helper, and never
+  goes on with one that ran before: that one goes on when it is sent the text of
+  `--message`, unless its start is over. Where the main agent's profile has no
+  seat, nobody gets an answer, and nothing is refused here.
+- **Whether a helper may write to the agent that started it** is a setting of
+  its own, `--write-to-starter`. It is allowed without that option, and holds
+  whatever the other setting is. A hook after each start tells this program
+  which agent started which helper, by the harness's ids. Any other message goes
+  by the setting above. The helper reads beside the answer of `--first` how that
+  agent is named. Where it is not allowed, a message to a name is refused too,
+  because it could be that agent's. The starter is not known of a helper in the
+  foreground, which has no need to write up: what it says last goes to that
+  agent. It is not known either where two agents were reported. Then a helper
+  is refused its own words with `--work-from-items true`, and nothing without.
+- The text of `--message` goes through whatever the two settings are.
+- The item is set by the agent that started the helper: the server lets only a
+  seat above another one set what its sessions work from. So a helper on the
+  same seat as the agent that started it can't have an item.
 - No agent is offered a tool that makes or ends tokens.
 - Agents get tools of this program's own. `materialize` writes a read-only copy
   of a code tree, or of a lane up to a checkpoint, into the folder of `--folder`,

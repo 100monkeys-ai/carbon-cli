@@ -252,7 +252,7 @@ fn filled(message: &Value, key: &str) -> Result<Option<String>, Refusal> {
 
 /// A call's input as an object: as it is, or from JSON text, as a hook sends
 /// it. No input is an empty one. None for anything else.
-fn input_of(value: Option<&Value>) -> Option<Value> {
+pub(crate) fn input_of(value: Option<&Value>) -> Option<Value> {
     match value? {
         Value::Null => Some(json!({})),
         Value::String(text) => serde_json::from_str(text).ok().filter(Value::is_object),

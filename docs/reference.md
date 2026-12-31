@@ -1103,6 +1103,13 @@ Options:
 - `--runs <TOOL>`: The server's tool that lists runs. With it, agents get a tool that waits until a run has ended
 - `--release <TOOL>`: The server's tool that ends a session on its seat. With it, this program ends the sessions it opened when it is told to stop, in the workspace of their profile, so that their places on the seat are free at once
 - `--harness <NAME>`: The harness that starts this program: `claude-code` (the default), `codex` or `grok`. It decides where the call's id and the agent are read from. For `codex` and `grok`, the answer of the tool that comes first is given in parts, one call each
+- `--start <TYPE=TEXT>`: A type of helper that works from an item or runs a seat, and the one text it starts with, as `type=text`; repeatable. In the text, `<seat>` stands for the name of its seat and `<item>` for its item. It needs `--first` and the four options after it, and holds with `--work-from-items true`
+- `--message <TEXT>`: The one message an agent can then be sent
+- `--seats <TOOL>`: The server's tool that reads a seat. With it, a helper's item is checked to be its own seat's, and not that of another seat with the same name
+- `--item <TOOL>`: The server's tool that reads an item
+- `--brief <TOOL>`: The server's tool that sets a session's brief. With it, a helper's item shows as what its session works from
+- `--work-from-items <BOOL>`: Whether helpers work only from items: `true` or `false` (the default). With `true`, a helper of a type that `--start` names starts only with its text, an agent is sent only the text of `--message`, a helper of another type gets no answer, and a workflow is refused
+- `--write-to-starter <BOOL>`: Whether a helper may write in its own words to the agent that started it: `true` (the default) or `false`. It holds whatever `--work-from-items` is
 - `--tickets <FOLDER>`: The folder where `carbon mcp caller` leaves a ticket for each call, a full path. `--harness grok` needs it, and no other harness takes it
 - `--check`: Serve nobody: say whether this program can serve agents with the options given. Exit code 0 when every profile they name is there and has a seat grant; else 1, and what is missing. It reads no token and asks no server, so it does not see whether you are signed in
 

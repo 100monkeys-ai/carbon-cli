@@ -431,6 +431,38 @@ pub struct ProxyArgs {
     /// given in parts, one call each.
     #[arg(long, value_name = "NAME", requires = "agents")]
     pub harness: Option<String>,
+    /// A type of helper that works from an item or runs a seat, and the one
+    /// text it starts with, as `type=text`; repeatable. In the text, `<seat>`
+    /// stands for the name of its seat and `<item>` for its item. It needs
+    /// `--first` and the four options after it, and holds with
+    /// `--work-from-items true`.
+    #[arg(long, value_name = "TYPE=TEXT", requires = "agents")]
+    pub start: Vec<String>,
+    /// The one message an agent can then be sent.
+    #[arg(long, value_name = "TEXT", requires = "agents")]
+    pub message: Option<String>,
+    /// The server's tool that reads a seat. With it, a helper's item is checked
+    /// to be its own seat's, and not that of another seat with the same name.
+    #[arg(long, value_name = "TOOL", requires = "agents")]
+    pub seats: Option<String>,
+    /// The server's tool that reads an item.
+    #[arg(long, value_name = "TOOL", requires = "agents")]
+    pub item: Option<String>,
+    /// The server's tool that sets a session's brief. With it, a helper's item
+    /// shows as what its session works from.
+    #[arg(long, value_name = "TOOL", requires = "agents")]
+    pub brief: Option<String>,
+    /// Whether helpers work only from items: `true` or `false` (the default).
+    /// With `true`, a helper of a type that `--start` names starts only with its
+    /// text, an agent is sent only the text of `--message`, a helper of another
+    /// type gets no answer, and a workflow is refused.
+    #[arg(long, value_name = "BOOL", requires = "agents")]
+    pub work_from_items: Option<String>,
+    /// Whether a helper may write in its own words to the agent that started
+    /// it: `true` (the default) or `false`. It holds whatever
+    /// `--work-from-items` is.
+    #[arg(long, value_name = "BOOL", requires = "agents")]
+    pub write_to_starter: Option<String>,
     /// The folder where `carbon mcp caller` leaves a ticket for each call, a
     /// full path. `--harness grok` needs it, and no other harness takes it.
     #[arg(long, value_name = "FOLDER", requires = "agents")]
@@ -1693,7 +1725,8 @@ impl Ctx {
         })?;
         client.initialize().await?;
         let (renew_at, ends_at) = (held.renew_at, held.expires_at);
-        let opened = crate::agents::Opened::new(client, renew_at, ends_at, held.seat);
+        let opened = crate::agents::Opened::new(client, renew_at, ends_at, held.seat)
+            .in_session(held.session);
         Ok(opened)
     }
 
@@ -5665,11 +5698,30 @@ async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
         bail!("--tickets goes with `--harness grok`, and only with it");
     }
     let own = crate::own_tools::OwnTools::new(given(a.folder), given(a.runs));
-    let ask = match given(a.ask).as_deref().map(str::trim) {
-        None | Some("true") => true,
-        Some("false") => false,
-        Some(other) => bail!("--ask is `true` or `false`, not `{other}`"),
+    let is_on = |option: &str, text: Option<String>, left_out: bool| {
+        match given(text).as_deref().map(str::trim) {
+            None => Ok(left_out),
+            Some("true") => Ok(true),
+            Some("false") => Ok(false),
+            Some(other) => Err(anyhow!("{option} is `true` or `false`, not `{other}`")),
+        }
     };
+    let orders = crate::orders::Orders::new(
+        a.start,
+        given(a.message),
+        given(a.seats),
+        given(a.item),
+        given(a.brief),
+        is_on("--work-from-items", a.work_from_items, false)?,
+        is_on("--write-to-starter", a.write_to_starter, true)?,
+    )?;
+    if orders.is_some() && (harness != Harness::ClaudeCode || gate.first().is_none()) {
+        bail!("--start goes with --first, and with no other harness than `claude-code`");
+    }
+    // Without a seat for the main agent nobody gets an answer, so there is
+    // nothing to hold.
+    let orders = orders.filter(|_| ctx.seat_of(&profiles.main.name).is_ok());
+    let ask = is_on("--ask", a.ask, true)?;
     if a.check {
         for profile in [&profiles.main, &profiles.helpers]
             .into_iter()
@@ -5694,6 +5746,7 @@ async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
         harness,
         ask,
         tickets,
+        orders,
     };
     serve(profiles, gate, own, manner, open, run, given(a.release)).await?;
     ok()

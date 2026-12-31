@@ -590,6 +590,25 @@ impl McpClient {
         *self.carried.lock().expect("carried lock") = carried;
     }
 
+    /// Shows the riders of an answer [`Self::forward`] gave, or holds them, for
+    /// a program that keeps that answer to itself. Holds its waiting notices too.
+    pub fn keep_riders(&self, answer: &Value) {
+        for rider in tool_result_riders(answer) {
+            self.show_rider(rider);
+        }
+        if let Ok(answer) = parse_tool_result("", answer.clone()) {
+            self.keep_waiting(&answer);
+        }
+    }
+
+    /// Holds the notices that wait as of `answer`, where riders are held.
+    fn keep_waiting(&self, answer: &Value) {
+        if self.riders.is_some() && answer.is_object() {
+            let waiting = answer.get(WAITING_NOTICES).filter(|n| !n.is_null());
+            *self.waiting.lock().expect("waiting lock") = waiting.cloned();
+        }
+    }
+
     /// The riders held since the last call of this, each once.
     pub fn take_riders(&self) -> Vec<String> {
         let held = self.riders.as_ref();
@@ -941,10 +960,7 @@ impl McpClient {
             self.show_rider(rider);
         }
         let answer = parse_tool_result(name, result)?;
-        if self.riders.is_some() && answer.is_object() {
-            let waiting = answer.get(WAITING_NOTICES).filter(|n| !n.is_null());
-            *self.waiting.lock().expect("waiting lock") = waiting.cloned();
-        }
+        self.keep_waiting(&answer);
         Ok(answer)
     }
 

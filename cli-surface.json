@@ -2121,6 +2121,48 @@
           "takes_value": true
         },
         {
+          "multiple": true,
+          "name": "--start",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--message",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--seats",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--item",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--brief",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--work-from-items",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--write-to-starter",
+          "required": false,
+          "takes_value": true
+        },
+        {
           "multiple": false,
           "name": "--tickets",
           "required": false,

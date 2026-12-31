@@ -29,12 +29,13 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Stdout};
 use tokio::sync::Mutex;
 use tokio::task::{JoinSet, LocalSet};
 
-use crate::call_owner::{Agent, CallOwners, Refusal, WAIT};
+use crate::call_owner::{self, Agent, CallOwners, Refusal, WAIT};
 use crate::call_tickets;
 use crate::carried::Carried;
 use crate::ground_first::{self, GroundFirst, Started, WHOLE};
 use crate::list_age::ListAge;
 use crate::mcp::{self, McpClient, McpError};
+use crate::orders::{self, Item, Orders, Work};
 use crate::own_run::Run;
 use crate::own_tools::{self, OwnTools};
 use crate::short_answers;
@@ -55,9 +56,18 @@ const CODEX_THREAD: &str = "threadId";
 const CODEX_SESSION: &str = "sessionId";
 
 /// What only the harness's hooks call: which agent makes a call, that a helper
-/// started or has finished, and that an agent's context was compacted. They are
-/// listed nowhere, and an agent that calls one is told there is no such tool.
-const FOR_HOOKS: [&str; 4] = ["name_caller", "helper_started", "helper_ended", "compacted"];
+/// started or has finished, which agent started it, that a start failed or was
+/// denied, that an agent's turn ended, and that its context was compacted. They
+/// are listed nowhere, and an agent that calls one is told there is no such tool.
+const FOR_HOOKS: [&str; 7] = [
+    "name_caller",
+    "helper_started",
+    "helper_ended",
+    "helper_begun",
+    "start_failed",
+    "turn_ended",
+    "compacted",
+];
 
 /// Told once to a helper that goes on after its end.
 const COPIES_GONE: &str = "The copies of code you made were deleted when you finished, so make a new one if you still need it.";
@@ -143,6 +153,11 @@ const FIRST_PAUSE: Duration = Duration::from_millis(250);
 /// The same for the tools, while the harness has a stand-in for them.
 const FIRST_LOOK: Duration = Duration::from_secs(5);
 const LONGEST_LOOK: Duration = Duration::from_secs(60);
+
+/// How long a start waits for the server's word on its seat and its item. The
+/// harness's hook waits 60 seconds for this program, and the agent is to read
+/// why.
+const START_CHECK: Duration = Duration::from_secs(50);
 
 /// How long an agent goes on with a token that is good but due, after no new
 /// one could be had, before this program tries again. In seconds.
@@ -259,6 +274,9 @@ pub struct Manner {
     pub ask: bool,
     /// The folder where Grok's hooks leave the tickets of calls.
     pub tickets: Option<PathBuf>,
+    /// What helpers start with and are written to with, and whether they work
+    /// only from items.
+    pub orders: Option<Orders>,
 }
 
 /// A profile agents work under.
@@ -319,6 +337,8 @@ pub struct Opened {
     ends_at: i64,
     /// The seat, as the server names it.
     seat: Option<String>,
+    /// The server's id of the session.
+    session: Option<String>,
 }
 
 impl Opened {
@@ -328,7 +348,13 @@ impl Opened {
             renew_at: Cell::new(renew_at),
             ends_at,
             seat,
+            session: None,
         }
+    }
+
+    /// The same, with the server's id of the session.
+    pub fn in_session(self, session: Option<String>) -> Self {
+        Self { session, ..self }
     }
 }
 
@@ -622,6 +648,7 @@ struct Proxy {
     own: OwnTools,
     harness: Harness,
     tickets: Option<PathBuf>,
+    orders: Option<Orders>,
     /// How often each agent's context had been compacted at its last call, by
     /// [`key`]. Only Grok's tickets say it.
     compactions: RefCell<HashMap<String, u64>>,
@@ -655,9 +682,45 @@ struct Proxy {
 }
 
 /// One text for an agent: its session and its id as two values, so that no
-/// two agents share it, whatever the harness puts into either.
+/// two agents share it, whatever the harness puts into either. A helper goes by
+/// its id alone: it runs on when a person clears the main agent's context, and
+/// the harness then names another session.
 fn key(agent: &Agent) -> String {
-    json!([agent.session, agent.id]).to_string()
+    match &agent.id {
+        Some(id) => helper_key(id),
+        None => json!([agent.session, null]).to_string(),
+    }
+}
+
+/// The same for a helper, by the harness's id.
+fn helper_key(id: &str) -> String {
+    json!([null, id]).to_string()
+}
+
+/// Names the workspace of `profile` in the arguments of a call.
+fn at_home(profile: &Profile, arguments: &mut Value) {
+    let named = [
+        ("workspace", &profile.workspace),
+        ("instance", &profile.instance),
+    ];
+    for (key, value) in named {
+        if let Some(value) = value {
+            arguments[key] = json!(value);
+        }
+    }
+}
+
+/// Refuses a `seat`, named `name`, that is not under the seat `above`. They are
+/// compared by their ids.
+fn check_under(name: &str, seat: &Value, above: &Value) -> Result<()> {
+    let id = above["id"].as_str();
+    let mut chain = seat["chain"].as_array().into_iter().flatten();
+    if id.is_some() && chain.any(|one| one["kind"] == "seat" && one["id"].as_str() == id) {
+        return Ok(());
+    }
+    bail!(
+        "The seat `{name}` is not under that of the helper that makes this start, and a helper starts others only on seats under its own."
+    )
 }
 
 /// A tool's name in one form: servers and harnesses write `a.b` or `a_b`.
@@ -687,6 +750,7 @@ fn tell(tool: &mut Value, key: &str, value: Value) {
 fn is_offered(tool: &str) -> bool {
     let tool = one_form(tool);
     !tool.starts_with("tokens_")
+        && tool != orders::CHECK
         && !NOT_OFFERED.contains(&tool.as_str())
         && !FOR_HOOKS.contains(&tool.as_str())
         && !own_tools::NAMES.contains(&tool.as_str())
@@ -922,6 +986,9 @@ impl Proxy {
             if self.gate.is_first(&name) {
                 tell(tool, WHOLE_ANSWER.0, json!(WHOLE_ANSWER.1));
                 GroundFirst::described(tool);
+                if self.orders.is_some() {
+                    orders::described(tool);
+                }
                 if self.gate.gives_parts() {
                     GroundFirst::described_in_parts(tool);
                 }
@@ -1144,7 +1211,26 @@ impl Proxy {
     async fn hook(&self, tool: &str, said: &Value) -> Result<()> {
         match tool {
             "name_caller" => self.owners.name(said, None)?,
-            "helper_started" => self.owners.helper_started(said, None)?,
+            "helper_started" => {
+                self.owners.helper_started(said, None)?;
+                if let Some(orders) = &self.orders {
+                    let helper = Agent::reported(said)?;
+                    orders.appears(key(&helper), helper.kind.as_deref());
+                }
+            }
+            "helper_begun" => self.begun(said)?,
+            "start_failed" => {
+                let call = text_in(said, "id").ok_or(Refusal::HookSaidTooLittle)?;
+                if let Some(orders) = &self.orders {
+                    orders.fails(call);
+                }
+            }
+            "turn_ended" => {
+                let by = Agent::reported(said)?;
+                if let Some(orders) = &self.orders {
+                    orders.turn_ends(&self.starter(&by));
+                }
+            }
             "helper_ended" => {
                 let agent = Agent::reported(said)?;
                 let name = self.helper(&agent);
@@ -1160,6 +1246,37 @@ impl Proxy {
             _ => self.gate.compacted(&key(&Agent::reported(said)?)),
         }
         Ok(())
+    }
+
+    /// What the hook after a start says: the start's call, the agent that made
+    /// it, and the harness's answer, which has the new helper's id. For a helper
+    /// in the background it comes at once, for another one when it has ended. An
+    /// answer without an id says only that the start ran: that helper's starter
+    /// is then not known.
+    fn begun(&self, said: &Value) -> Result<()> {
+        let by = Agent::reported(said)?;
+        let response = call_owner::input_of(said.get("response"));
+        let helper = response.as_ref().and_then(|r| text_in(r, "agentId"));
+        let Some(orders) = &self.orders else {
+            return Ok(());
+        };
+        if let Some(call) = text_in(said, "id") {
+            orders.ran(call, helper.map(helper_key).as_deref());
+        }
+        if let Some(helper) = helper {
+            orders.started(helper, by.id);
+        }
+        Ok(())
+    }
+
+    /// The agent that makes a start, or whose turn ends. Claude Code's main agent
+    /// is one, also after a person cleared its context.
+    fn starter(&self, agent: &Agent) -> String {
+        if agent.id.is_none() && self.harness == Harness::ClaudeCode {
+            String::new()
+        } else {
+            key(agent)
+        }
     }
 
     /// One call of a tool of this program's own, answered with what the server
@@ -1285,6 +1402,10 @@ impl Proxy {
             self.ticketed(folder, tool, &mut sent)?
         } else {
             let id = self.harness.call_id(params);
+            if id.is_none() && tool == orders::CHECK {
+                self.check_order(&self.harness.said(params)?).await?;
+                return Ok((text_answer("{}"), None));
+            }
             if id.is_none() && FOR_HOOKS.contains(&tool) {
                 self.hook(tool, &self.harness.said(params)?).await?;
                 let done = json!({"content": [{"type": "text", "text": "{}"}]});
@@ -1304,14 +1425,23 @@ impl Proxy {
         };
         // From here on by the server's own name.
         let tool = described["name"].as_str().unwrap_or(tool);
+        let takes_work = self.held(&agent, tool)?;
         let takes = |name: &str| described["inputSchema"]["properties"].get(name).is_some();
         let seat = sent[ground_first::SEAT].as_str().map_or("", str::trim);
+        // Without its seat it would get a session on another, and keep that.
+        if takes_work && seat.is_empty() && self.is_new(&agent) {
+            bail!("Refused: name the seat you were started on in `seat`, word for word.");
+        }
         let place = if self.gate.is_first(tool) && !seat.is_empty() {
             self.place_on(&agent, seat).await?
         } else {
             self.place(Some(&agent))
         };
         let _under_way = UnderWay::at(&place);
+        if takes_work {
+            let named = &sent[orders::ITEM];
+            self.take_work(&agent, &place, named).await?;
+        }
         let mut arguments = sent.as_object().cloned().unwrap_or_default();
         let mut workspace = None;
         if takes("workspace") {
@@ -1337,6 +1467,7 @@ impl Proxy {
             workspace = Some(named);
         }
 
+        let helper = agent.id.clone();
         let agent = key(&agent);
         self.gate
             .check(&agent, tool, workspace.as_deref())
@@ -1388,7 +1519,410 @@ impl Proxy {
                 return Ok((text_answer(&part), None));
             }
         }
+        // What the server added to an answer this program kept to itself.
+        let open = place.opened.lock().await.clone();
+        let waiting = open.as_ref().and_then(|o| o.client.take_waiting_notices());
+        let mut riders = open.map_or_else(Vec::new, |open| open.client.take_riders());
+        let has_them = answer.to_string().contains(mcp::WAITING_NOTICES);
+        if let Some(waiting) = waiting.filter(|_| !has_them) {
+            riders.push(json!({mcp::WAITING_NOTICES: waiting}).to_string());
+        }
+        // Beside what comes first a helper reads how to reach the agent that
+        // started it, where it may write to it.
+        let up = helper
+            .filter(|_| is_the_text && self.gate.is_first(tool))
+            .and_then(|helper| self.orders.as_ref()?.way_up(&helper))
+            .map(|parent| {
+                format!(
+                    "To write to the agent that started you, call `SendMessage` with `{parent}` as `to`. What has to last goes on the record."
+                )
+            });
+        let content = answer.get_mut("content").and_then(Value::as_array_mut);
+        if let Some(content) = content {
+            let beside = riders.into_iter().chain(up);
+            content.extend(beside.map(|text| json!({"type": "text", "text": text})));
+        }
         Ok((answer, started))
+    }
+
+    /// One call of this program's own in the session at `place`, to learn or to
+    /// set something. What the server adds to the answer is for the agent, and
+    /// goes with the next answer it gets.
+    async fn asked(&self, place: &Rc<Place>, tool: &str, arguments: Value) -> Result<Value> {
+        self.send(place, |open| {
+            let arguments = arguments.clone();
+            async move {
+                let answer = open.client.forward(tool, arguments).await?;
+                open.client.keep_riders(&answer);
+                anyhow::Ok(mcp::parse_tool_result(tool, answer)?)
+            }
+        })
+        .await
+    }
+
+    /// The place of the agent with this name as a [`Self::starter`]: the main
+    /// agent's, or that of a helper with a session of its own. A helper without
+    /// one has no other agent's in its stead.
+    async fn place_of(&self, by: &str) -> Result<Rc<Place>> {
+        if by.is_empty() {
+            return Ok(self.place(None));
+        }
+        let own = self.places.borrow().get(&Some(by.to_string())).cloned();
+        if let Some(own) = own {
+            // One that is being opened is waited for.
+            let has_session = own.opened.lock().await.is_some();
+            if has_session {
+                return Ok(own);
+            }
+        }
+        bail!(
+            "The helper that makes this start has no session of its own yet: its first call, of `{}`, has to be answered before.",
+            self.gate.first().unwrap_or_default()
+        )
+    }
+
+    /// The same for a start that was checked already. The agent that made it may
+    /// have finished since, and its session with it: then it gets one again, which
+    /// ends after this call.
+    async fn place_again(&self, by: &str) -> Result<Rc<Place>> {
+        let own = self.places.borrow().get(&Some(by.to_string())).cloned();
+        if let Some(own) = own {
+            let is_open = own.opened.lock().await.is_some();
+            if !is_open && own.had_session.get() {
+                self.opened(&own, None).await?;
+                if own.calls.get() == 0 {
+                    own.has_finished.set(true);
+                }
+                return Ok(own);
+            }
+        }
+        self.place_of(by).await
+    }
+
+    /// Refuses an `item` that is not open or not assigned to a seat named
+    /// `seat`, as the session at `place` reads it. Answers that seat's id.
+    async fn check_item(
+        &self,
+        orders: &Orders,
+        place: &Rc<Place>,
+        item: &Item,
+        seat: &str,
+    ) -> Result<Option<String>> {
+        let named = json!({"workspace": item.workspace, "item": item.key});
+        let read = self.asked(place, &orders.item, named).await?;
+        let read = &read["item"];
+        let state = read["state_category"].as_str();
+        let state = state.or(read["state"].as_str()).unwrap_or("unknown");
+        if !["open", "active"].contains(&state) {
+            bail!("The item {item} is not open: its state is {state}.");
+        }
+        let assigned = &read["assigned_seat"];
+        match assigned["label"].as_str() {
+            Some(label) if label == seat => Ok(assigned["id"].as_str().map(str::to_owned)),
+            Some(label) => {
+                bail!("The item {item} is assigned to the seat `{label}`, not to `{seat}`.")
+            }
+            None => bail!("The item {item} is assigned to no seat."),
+        }
+    }
+
+    /// The `seat` in the workspace of `profile`, as the session at `place`
+    /// reads it.
+    async fn seat_of(
+        &self,
+        orders: &Orders,
+        place: &Rc<Place>,
+        profile: &Profile,
+        seat: &str,
+    ) -> Result<Value> {
+        let mut named = json!({"seat": seat});
+        at_home(profile, &mut named);
+        let mut read = self.asked(place, &orders.seats, named).await?;
+        Ok(read["seat"].take())
+    }
+
+    /// The seat that the session at `place` really has, as the one at `reader`
+    /// reads it. A profile may name another workspace than that of its grant,
+    /// with a seat of the same name, so the seat has to list the session.
+    async fn seat_it_has(
+        &self,
+        orders: &Orders,
+        reader: &Rc<Place>,
+        place: &Rc<Place>,
+    ) -> Result<Value> {
+        let mut open = self.opened(place, None).await?;
+        let mut is_second = false;
+        loop {
+            let name = open.seat.as_deref().unwrap_or(&place.profile.name);
+            let seat = self.seat_of(orders, reader, &place.profile, name).await?;
+            // It may have got a new session meanwhile.
+            let now = self.opened(place, None).await?;
+            let session = now.session.as_deref();
+            let is_it = |one: &Value| session.is_some() && one["id"].as_str() == session;
+            let listed = seat["sessions"].as_array();
+            if listed.is_some_and(|all| all.iter().any(is_it)) {
+                return Ok(seat);
+            }
+            // A list from before that can't have it, so the seat is read again.
+            if is_second || now.session == open.session {
+                bail!(
+                    "The seat `{name}` in the workspace of the profile `{}` does not have this session. Say so to the person: the profile may name another workspace than that of its grant.",
+                    place.profile.name
+                );
+            }
+            is_second = true;
+            open = now;
+        }
+    }
+
+    /// Refuses the `seat` in the workspace of `profile` where it is not under
+    /// that of the helper at `place`, as that one reads them. They are compared
+    /// by their ids.
+    async fn check_seat(
+        &self,
+        orders: &Orders,
+        place: &Rc<Place>,
+        profile: &Profile,
+        seat: &str,
+    ) -> Result<()> {
+        let own = self.seat_it_has(orders, place, place).await?;
+        let other = self.seat_of(orders, place, profile, seat).await?;
+        check_under(seat, &other, &own)
+    }
+
+    /// The same for the helper at `place`, which the agent `by` started: the
+    /// seat it really got counts, whatever its profile is called. The main agent
+    /// starts one on any seat.
+    async fn check_seat_it_has(&self, orders: &Orders, place: &Rc<Place>, by: &str) -> Result<()> {
+        if by.is_empty() {
+            return Ok(());
+        }
+        let by = self.place_again(by).await?;
+        let above = self.seat_it_has(orders, &by, &by).await?;
+        let own = self.seat_it_has(orders, &by, place).await?;
+        let name = own["label"].as_str().unwrap_or(&place.profile.name);
+        check_under(name, &own, &above)
+    }
+
+    /// What a hook asks before an agent starts a helper, writes to one or runs
+    /// a workflow. The main agent and a helper are held alike.
+    async fn check_order(&self, said: &Value) -> Result<()> {
+        let Some(orders) = &self.orders else {
+            return Ok(());
+        };
+        let by = Agent::reported(said)?;
+        let input = call_owner::input_of(said.get("input")).ok_or(Refusal::HookSaidTooLittle)?;
+        let what = said["what"].as_str().unwrap_or_default();
+        if !["start", "message", "workflow"].contains(&what) {
+            return Err(Refusal::HookSaidTooLittle.into());
+        }
+        if what == "message" {
+            return orders.check_message(by.id.as_deref(), &input);
+        }
+        if what == "start" {
+            orders.check_new(&input)?;
+        }
+        if !orders.holds {
+            return Ok(());
+        }
+        if what == "workflow" {
+            bail!(
+                "Refused: no workflow runs here, because helpers work only from items. Start a helper of the type {} for each item instead.",
+                orders.kinds()
+            );
+        }
+        // One of another type starts without a question to the server.
+        let Some(work) = orders.start(&input)? else {
+            return Ok(());
+        };
+        let call = text_in(said, "id").ok_or(Refusal::HookSaidTooLittle)?;
+        let seat = &work.seat;
+        let Some(profile) = self.profiles.by_name.get(seat) else {
+            bail!(
+                "Refused: you named the seat `{seat}`, and there is no profile of that name with a seat grant here."
+            );
+        };
+        // The main agent acts for the person, on any seat that has a profile.
+        let is_helper = by.id.is_some();
+        // Seats are compared by their ids, which are read in the workspace.
+        let home = profile.workspace.as_deref().unwrap_or_default();
+        if (work.item.is_some() || is_helper) && home.trim().is_empty() {
+            bail!(
+                "Refused: the profile `{seat}` names no workspace, so nobody can tell its seat from another of that name. Say so to the person: the profile needs its workspace."
+            );
+        }
+        let by = self.starter(&by);
+        let works = || !is_helper || matches!(orders.work_of(&by), Some(Ok(_)));
+        if !works() {
+            bail!(
+                "Refused: a helper starts others only once it works from its own start. Call `{}` first, with what you were started with.",
+                self.gate.first().unwrap_or_default()
+            );
+        }
+        let turn = orders.turns_of(&by);
+        let checked = async {
+            let place = self.place_of(&by).await?;
+            if is_helper {
+                self.check_seat(orders, &place, profile, seat).await?;
+            }
+            if let Some(item) = &work.item {
+                self.check_item(orders, &place, item, seat).await?;
+            }
+            anyhow::Ok(())
+        };
+        let Ok(checked) = tokio::time::timeout(START_CHECK, checked).await else {
+            bail!(
+                "Refused: the server did not say in time whether a helper can start on the seat `{seat}` with what you named. Start it again."
+            );
+        };
+        checked.map_err(|e| anyhow!("Refused: {e:#}"))?;
+        // Meanwhile the agent may have been stopped, and then nothing starts.
+        if self.is_given_up() || orders.turns_of(&by) != turn {
+            bail!("Refused: the turn in which you started this helper is over. Start it again.");
+        }
+        if !works() {
+            bail!("Refused: the start you work from yourself is over, so you can't start others.");
+        }
+        orders.begin(call.to_string(), work, by);
+        Ok(())
+    }
+
+    /// Whether `agent` has not yet said what it works from.
+    fn is_new(&self, agent: &Agent) -> bool {
+        let orders = self.orders.as_ref();
+        orders.is_some_and(|orders| orders.work_of(&key(agent)).is_none())
+    }
+
+    /// Refuses a helper's call of `tool` where helpers work only from items and
+    /// this one does not. Answers whether the call says what it works from.
+    fn held(&self, agent: &Agent, tool: &str) -> Result<bool> {
+        let orders = self.orders.as_ref().filter(|orders| orders.holds);
+        let Some(orders) = orders.filter(|_| agent.id.is_some()) else {
+            return Ok(false);
+        };
+        let Some(has_item) = orders.has_item(agent.kind.as_deref()) else {
+            bail!(
+                "Refused: only helpers of the type {} get an answer here, and you are of another. Say so to the agent that started you.",
+                orders.kinds()
+            );
+        };
+        if self.gate.is_first(tool) {
+            return Ok(true);
+        }
+        let why = match orders.work_of(&key(agent)) {
+            Some(Ok(_)) => return Ok(false),
+            Some(Err(why)) => why,
+            None => "You have not said yet what you were started on.".to_string(),
+        };
+        let first = self.gate.first().unwrap_or_default();
+        let names = if has_item {
+            "the `seat` and the `item`"
+        } else {
+            "the `seat`"
+        };
+        bail!(
+            "Refused: helpers work only from what they were started on. {why} Call `{first}` with {names} you were started with. If that is what you did, say so to the agent that started you and stop."
+        )
+    }
+
+    /// A helper says with its first call what it was started on. Where it can't
+    /// work from that, it is no error of that call: the helper reads what comes
+    /// first, and its other calls say why they are refused.
+    async fn take_work(&self, agent: &Agent, place: &Rc<Place>, named: &Value) -> Result<()> {
+        let Some(orders) = &self.orders else {
+            return Ok(());
+        };
+        let named = named.as_str().map_or("", str::trim);
+        match orders.work_of(&key(agent)) {
+            Some(Ok(Some(has))) if !named.is_empty() && named != has.to_string() => {
+                bail!("Refused: you work on the item {has}, so you can't take the item `{named}`.")
+            }
+            Some(Ok(_)) => return Ok(()),
+            _ => {}
+        }
+        let work = self.set_work(orders, agent, place, named).await;
+        orders.give(key(agent), work.map_err(|e| format!("{e:#}")));
+        Ok(())
+    }
+
+    /// Finds the start `agent` comes from, on the seat of `place` and with the
+    /// item `named`, and takes it. Where the item can't be set the start is
+    /// given back, so that the helper can try again. While it is being set the
+    /// harness may say that the start is another helper's.
+    async fn set_work(
+        &self,
+        orders: &Orders,
+        agent: &Agent,
+        place: &Rc<Place>,
+        named: &str,
+    ) -> Result<Option<Item>> {
+        let mut item = None;
+        if orders.has_item(agent.kind.as_deref()) == Some(true) {
+            item = Item::named(named);
+            if item.is_none() {
+                bail!(
+                    "The name of your item belongs in `item`, with its workspace, as `workspace/ITEM-1`."
+                );
+            }
+        }
+        let work = Work {
+            kind: agent.kind.clone().unwrap_or_default(),
+            seat: place.profile.name.clone(),
+            item,
+        };
+        let Some(checked) = orders.take(&key(agent), &work) else {
+            let on = work.item.map_or_else(String::new, |i| format!(" and the item {i}"));
+            bail!(
+                "No start of yours on the seat `{}`{on} was checked here. After a restart of this program each helper has to be started anew.",
+                work.seat
+            );
+        };
+        let done = match &checked.work.item {
+            Some(item) => self.set_item(orders, place, item, &checked.by).await,
+            None => self.check_seat_it_has(orders, place, &checked.by).await,
+        };
+        if done.is_err() {
+            orders.give_back(&key(agent));
+        }
+        done?;
+        if !orders.works_from_one(&key(agent)) {
+            bail!("The start you named is another helper's, or it is over.");
+        }
+        Ok(work.item)
+    }
+
+    /// Makes `item` the brief of the session at `place`. The agent `by`, which
+    /// started the helper, does it, for a seat may not choose its own. A seat's
+    /// name is its own only within a workspace, so here its id is compared.
+    async fn set_item(
+        &self,
+        orders: &Orders,
+        place: &Rc<Place>,
+        item: &Item,
+        by: &str,
+    ) -> Result<()> {
+        let seat = &place.profile.name;
+        let by = self.place_again(by).await?;
+        let assigned = self.check_item(orders, &by, item, seat).await?;
+        let read = self.seat_it_has(orders, place, place).await?;
+        let id = read["id"].as_str();
+        if id.is_none() || id != assigned.as_deref() {
+            bail!("The item {item} is assigned to another seat, which is also named `{seat}`.");
+        }
+        // Asked for last: reading the seat may have renewed it.
+        let own = self.opened(place, None).await?;
+        let Some(session) = &own.session else {
+            bail!("The server did not say which session is yours.");
+        };
+        let mut brief = json!({"seat": seat, "session": session, "brief": item.brief(true)});
+        at_home(&place.profile, &mut brief);
+        let mut set = self.asked(&by, &orders.brief, brief.clone()).await;
+        if set.as_ref().is_err_and(orders::is_own_workspace) {
+            brief["brief"] = item.brief(false);
+            set = self.asked(&by, &orders.brief, brief).await;
+        }
+        set.map_err(|e| anyhow!("It could not be set as what your session works from: {e:#}"))?;
+        Ok(())
     }
 
     /// Answers one request of the harness.
@@ -1557,6 +2091,7 @@ pub async fn serve(
         own,
         harness: manner.harness,
         tickets: manner.tickets,
+        orders: manner.orders,
         compactions: RefCell::default(),
         ask: manner.ask,
         first_session: RefCell::default(),
@@ -1667,6 +2202,13 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_is_the_same_in_another_session_and_a_main_agent_is_not() {
+        let of = |session, id| key(&agent(session, id, None));
+        assert_eq!(of("s", Some("a")), of("s-2", Some("a")));
+        assert_ne!(of("s", None), of("s-2", None));
+    }
+
+    #[test]
     fn the_open_session_is_read_from_the_refusal_and_never_the_one_asked_for() {
         let said = "opens no session `lead/main-0a0a0a0a`: Seat lead is at its cap. Open now: lead · main-0b0b0b0b, last call 2026-12-31T01:54:49.272Z.";
         assert_eq!(sessions_in(said, "main-0a0a0a0a"), ["main-0b0b0b0b"]);
@@ -1684,6 +2226,9 @@ mod tests {
             "grants.use",
             "seats.seat_execution",
             "name_caller",
+            "helper_begun",
+            "start_failed",
+            "turn_ended",
             "compacted",
             "materialize",
         ] {
