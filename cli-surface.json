@@ -931,6 +931,18 @@
           "name": "--owner",
           "required": false,
           "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--item",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--item-workspace",
+          "required": false,
+          "takes_value": true
         }
       ],
       "command": "carbon lane create",

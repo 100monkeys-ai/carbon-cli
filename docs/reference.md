@@ -517,6 +517,8 @@ Arguments:
 Options:
 
 - `--owner <OWNER>`: The one user whose writes and landing the lane takes
+- `--item <ITEM>`: An item the lane serves, by key (ITEM-12) or id (repeatable)
+- `--item-workspace <UUID>`: The workspace the items are in (UUID), when it is not the lane's
 
 ### `carbon lane get`
 

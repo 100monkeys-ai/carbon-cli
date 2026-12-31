@@ -924,6 +924,12 @@ pub enum LaneCmd {
         /// The one user whose writes and landing the lane takes.
         #[arg(long)]
         owner: Option<String>,
+        /// An item the lane serves, by key (ITEM-12) or id (repeatable).
+        #[arg(long = "item", value_name = "ITEM")]
+        items: Vec<String>,
+        /// The workspace the items are in (UUID), when it is not the lane's.
+        #[arg(long, value_name = "UUID", requires = "items")]
+        item_workspace: Option<String>,
     },
     /// A lane's status, patches and conflicts (lanes.get).
     Get {
@@ -4142,10 +4148,23 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
             emit(ctx.json, &v, lane_table);
             return ok();
         }
-        LaneCmd::Create { label, owner } => {
+        LaneCmd::Create {
+            label,
+            owner,
+            items,
+            item_workspace,
+        } => {
             let mut a = Map::new();
             a.insert("label".into(), json!(label));
             put(&mut a, "owner", owner.map(|o| json!(o)));
+            let named: Vec<Value> = items
+                .iter()
+                .map(|item| match &item_workspace {
+                    Some(w) => json!({"item": item, "workspace": w}),
+                    None => json!({"item": item}),
+                })
+                .collect();
+            put(&mut a, "items", (!named.is_empty()).then(|| json!(named)));
             ("lanes.create", a)
         }
         LaneCmd::Get { label, id, status } => {

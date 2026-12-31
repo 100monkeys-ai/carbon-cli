@@ -4214,6 +4214,59 @@ async fn an_unknown_command_without_an_extension_fails_as_before() {
     assert!(!h.stdout.contains("Extensions"), "{}", h.stdout);
 }
 
+/// `lane create` names the items the lane serves, for a workspace that
+/// requires one (carbon-scm ADR-0019). With none it sends no `items`, so a
+/// server that does not take the argument still opens the lane.
+#[tokio::test]
+async fn lane_create_names_the_items_the_lane_serves() {
+    let mock = echo_server().await;
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w", "ws", "lane", "create", "feat/x", "--item", "ITEM-12", "--item", "ITEM-13",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let other = "11111111-1111-4111-8111-111111111111";
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws",
+            "lane",
+            "create",
+            "feat/y",
+            "--item",
+            "ITEM-7",
+            "--item-workspace",
+            other,
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let r = carbon(&mock.url, &["-w", "ws", "lane", "create", "feat/z"], &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+
+    let calls = mock.tool_calls();
+    let created: Vec<&Value> = calls
+        .iter()
+        .filter(|(t, _)| t == "lanes.create")
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(
+        created[0]["items"],
+        json!([{"item": "ITEM-12"}, {"item": "ITEM-13"}])
+    );
+    assert_eq!(
+        created[1]["items"],
+        json!([{"item": "ITEM-7", "workspace": other}])
+    );
+    assert!(created[2].get("items").is_none());
+}
+
 #[tokio::test]
 async fn lane_approve_reports_a_conclusion_at_a_composition() {
     // Carbon SCM 5.9 and 7.3a: a check on a lane branch reports success or
