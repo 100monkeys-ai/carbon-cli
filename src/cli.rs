@@ -1177,6 +1177,20 @@ pub enum ArchiveCmd {
         /// `.archive-rules` row matches.
         #[arg(long, value_name = "PENDING_ID", conflicts_with_all = ["cut", "revision"])]
         pending: Option<String>,
+        /// Queue the render as a job and answer the job: for the first render
+        /// of a long history, which outlasts one request.
+        #[arg(long)]
+        queue: bool,
+        /// Queue the render and wait for it, then answer the finished render;
+        /// exit 1 if it fails.
+        #[arg(long)]
+        wait: bool,
+        /// With --wait: give up after this long (90s, 30m, 1h); the job goes on.
+        #[arg(long, value_name = "DURATION", default_value = "1h", value_parser = deploy::parse_duration)]
+        timeout: std::time::Duration,
+        /// With --wait: how often to read the job.
+        #[arg(long, value_name = "DURATION", default_value = "5s", value_parser = deploy::parse_duration)]
+        interval: std::time::Duration,
     },
     /// Queue a push of the archive to its remote (archives.push); with
     /// --wait, follow the pushed cut's Actions runs to the end.
@@ -5796,10 +5810,20 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
             cut,
             revision,
             pending,
+            queue,
+            wait,
+            timeout,
+            interval,
         } => {
             put(&mut args, "cut", cut.map(|c| json!(c)));
             put(&mut args, "revision_id", revision.map(|r| json!(r)));
             put(&mut args, "pending", pending.map(|p| json!(p)));
+            if queue || wait {
+                args.insert("queue".into(), json!(true));
+            }
+            if wait {
+                return wait_render(ctx, &s, &tree, args, timeout, interval).await;
+            }
             "archives.render"
         }
         ArchiveCmd::Prepare {
@@ -5858,6 +5882,75 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
         return Ok(ExitCode::from(EXIT_VERIFY));
     }
     ok()
+}
+
+/// `carbon archive render --wait` (zaru ITEM-782): queue the render, then make
+/// the same call until it answers the render instead of the job. It asks again
+/// by the cut or the revision that was queued, because the trunk may move and
+/// a pending runs once.
+async fn wait_render(
+    ctx: &Ctx,
+    s: &Session,
+    tree: &str,
+    mut args: Map<String, Value>,
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+) -> Result<ExitCode> {
+    let started = std::time::Instant::now();
+    let id = |v: &Value| v.get("job_id").and_then(Value::as_str).map(str::to_owned);
+    let mut v = s.call("archives.render", json!(args)).await?;
+    args.remove("pending");
+    if let Some(cut) = v.get("cut").filter(|c| c.is_string()) {
+        args.insert("cut".into(), cut.clone());
+    } else if let Some(r) = v.get("tree_revision_id") {
+        args.insert("revision_id".into(), r.clone());
+    }
+    let mut asked = id(&v);
+    let mut said = None;
+    let mut errors = 0;
+    loop {
+        if v.get("commit_sha1").is_some_and(Value::is_string) {
+            emit(ctx.json, &v, output::summary);
+            return ok();
+        }
+        let job = id(&v).unwrap_or_else(|| "-".into());
+        if let Some(f) = v.get("last_failure").filter(|f| {
+            asked.is_some() && f.get("job_id").and_then(Value::as_str) == asked.as_deref()
+        }) {
+            bail!(
+                "the render of {tree} failed: {}; job {job} tries it again",
+                deploy::push_failure(f)
+            );
+        }
+        let words = deploy::job_words("render", v.get("job"));
+        if words != said {
+            if let Some(w) = &words {
+                eprintln!("{tree}: {w} (job {job})");
+            }
+            said = words;
+        }
+        asked = id(&v);
+        if started.elapsed() >= timeout {
+            bail!(
+                "the render of {tree} is not done after {}s (--timeout); job {job} goes on, and the same command waits for it again",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(interval).await;
+        match s.call("archives.render", json!(args)).await {
+            Ok(next) => {
+                errors = 0;
+                v = next;
+            }
+            Err(e) => {
+                errors += 1;
+                if errors >= 3 {
+                    return Err(anyhow!(e).context(format!("reading the render of {tree}")));
+                }
+                eprintln!("{tree}: could not read the render ({e:#}); retrying");
+            }
+        }
+    }
 }
 
 /// Where a push stands as `archives.push` answered it, naming its job.

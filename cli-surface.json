@@ -1465,6 +1465,36 @@
           "name": "--pending",
           "required": false,
           "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--queue",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--wait",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "default": [
+            "1h"
+          ],
+          "multiple": false,
+          "name": "--timeout",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "default": [
+            "5s"
+          ],
+          "multiple": false,
+          "name": "--interval",
+          "required": false,
+          "takes_value": true
         }
       ],
       "command": "carbon archive render",

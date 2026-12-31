@@ -2243,6 +2243,128 @@ async fn publish_wait_follows_a_push_queued_past_the_no_runs_grace() {
     );
 }
 
+/// The answers of `archives.render` with `queue: true`, one per call, the last
+/// repeated: its job until the archive holds the render, then the render.
+async fn queued_render(answers: Vec<Value>) -> Mock {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let calls = std::sync::Arc::new(calls);
+    Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(move |_, _| {
+            let (answers, calls) = (answers.clone(), calls.clone());
+            handler(move |name, _| match name {
+                "archives.render" => {
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Reply::Json(answers[n.min(answers.len() - 1)].clone())
+                }
+                other => Reply::Error(format!("unexpected {other}")),
+            })
+        })
+        .await
+}
+
+/// A render's job as `archives.render` answers it, in `state`.
+fn render_job(id: &str, state: &str, failed: Value) -> Value {
+    let mut job = push_job(state, json!({"id": id, "queue_position": 2}));
+    job.as_object_mut().unwrap().remove("pushed_sha");
+    json!({"tree_id": "t", "tree_revision_id": 41, "cut": null, "pending_id": null,
+        "job_id": id, "queued": true, "job": job, "last_failure": failed})
+}
+
+/// zaru ITEM-782: --wait queues the render and asks again until the archive
+/// holds it, naming the revision that was queued: the trunk may move, and a
+/// pending runs once.
+#[tokio::test]
+async fn render_wait_queues_the_render_and_answers_it_once_it_is_done() {
+    let mock = queued_render(vec![
+        render_job("j-1", "queued", Value::Null),
+        render_job("j-1", "running", Value::Null),
+        json!({"tree_revision_id": 41, "commit_sha1": "ab".repeat(20)}),
+    ])
+    .await;
+    let args = [
+        "-w",
+        "ws",
+        "-t",
+        "repos/a",
+        "archive",
+        "render",
+        "--pending",
+        "p-1",
+        "--wait",
+        "--interval",
+        "10ms",
+    ];
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(
+        r.stderr
+            .contains("repos/a: render queued, position 2 (job j-1)"),
+        "{}",
+        r.stderr
+    );
+    assert!(r.stderr.contains("repos/a: render running"), "{}", r.stderr);
+    assert!(r.stdout.contains(&"ab".repeat(20)), "{}", r.stdout);
+    let asked: Vec<Value> = mock.tool_calls().into_iter().map(|(_, a)| a).collect();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[0]["queue"], true);
+    assert_eq!(asked[0]["pending"], "p-1");
+    for again in &asked[1..] {
+        assert_eq!(again["queue"], true);
+        assert_eq!(again["revision_id"], 41);
+        assert!(again.get("pending").is_none(), "{again}");
+    }
+}
+
+/// zaru ITEM-782: the job it waited for failed, which the next answer says:
+/// the wait ends with the server's sentence.
+#[tokio::test]
+async fn render_wait_ends_when_its_job_fails_and_says_why() {
+    let failed = json!({"job_id": "j-1", "failure": "The path a occurs twice.",
+        "failed_at": "2026-12-23T00:55:00.000Z"});
+    let mock = queued_render(vec![
+        render_job("j-1", "queued", Value::Null),
+        render_job("j-2", "queued", failed),
+    ])
+    .await;
+    let args = [
+        "-w",
+        "ws",
+        "-t",
+        "repos/a",
+        "archive",
+        "render",
+        "--wait",
+        "--interval",
+        "10ms",
+    ];
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 1, "{}\n{}", r.stdout, r.stderr);
+    assert!(
+        r.stderr.contains("The path a occurs twice."),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(mock.tool_calls().len(), 2);
+}
+
+/// zaru ITEM-782: --queue answers the job and stops; with neither flag the
+/// call is what it was, so a server that has no `queue` still renders.
+#[tokio::test]
+async fn render_queues_only_when_asked() {
+    let base = ["-w", "ws", "-t", "repos/a", "archive", "render"];
+    let mock = queued_render(vec![render_job("j-1", "queued", Value::Null)]).await;
+    let r = carbon(&mock.url, &[&base[..], &["--queue"]].concat(), &[]).await;
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("j-1"), "{}", r.stdout);
+    let r = carbon(&mock.url, &base, &[]).await;
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    let asked: Vec<Value> = mock.tool_calls().into_iter().map(|(_, a)| a).collect();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0]["queue"], true);
+    assert!(asked[1].get("queue").is_none(), "{}", asked[1]);
+}
+
 /// zaru ITEM-1725: a push that failed ends the wait at once, with the
 /// server's sentence, rather than as a cut that shows no runs.
 #[tokio::test]

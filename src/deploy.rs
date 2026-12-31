@@ -109,16 +109,21 @@ pub fn push_failure(job: &Value) -> &str {
 /// `push_job` of archives.deploy_status. `None` once it is done, and where
 /// the server names no job.
 pub fn push_words(job: Option<&Value>) -> Option<String> {
+    job_words("push", job)
+}
+
+/// The same of any archive job, `what` naming its work: a push or a render.
+pub fn job_words(what: &str, job: Option<&Value>) -> Option<String> {
     let state = job_state(job)?;
     let job = job?;
     Some(match state {
         "queued" => match job.get("queue_position").and_then(Value::as_u64) {
-            Some(n) => format!("push queued, position {n}"),
-            None => "push queued".into(),
+            Some(n) => format!("{what} queued, position {n}"),
+            None => format!("{what} queued"),
         },
-        "running" => "push running".into(),
-        "retrying" => format!("push retrying after: {}", push_failure(job)),
-        "failed" => format!("push FAILED: {}", push_failure(job)),
+        "running" => format!("{what} running"),
+        "retrying" => format!("{what} retrying after: {}", push_failure(job)),
+        "failed" => format!("{what} FAILED: {}", push_failure(job)),
         _ => return None,
     })
 }

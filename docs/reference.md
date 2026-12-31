@@ -822,6 +822,10 @@ Options:
 - `--cut <CUT>`: Render the revision this cut holds, and tag it nn/<cut>
 - `--revision <REVISION>`: Render this revision of the tree
 - `--pending <PENDING_ID>`: Run this prepared, approved render (`carbon archive prepare render`): what it is bound to renders, once. Required where an `.archive-rules` row matches
+- `--queue`: Queue the render as a job and answer the job: for the first render of a long history, which outlasts one request
+- `--wait`: Queue the render and wait for it, then answer the finished render; exit 1 if it fails
+- `--timeout <DURATION>` (default `1h`): With --wait: give up after this long (90s, 30m, 1h); the job goes on
+- `--interval <DURATION>` (default `5s`): With --wait: how often to read the job
 
 ### `carbon archive push`
 
