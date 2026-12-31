@@ -135,6 +135,7 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
         .start(move |base, blobs| {
             let exchanged = AtomicUsize::new(0);
             let looks = AtomicUsize::new(0);
+            let coded = AtomicUsize::new(0);
             // The label of the session open on the seat that holds one.
             let single: Mutex<Option<Value>> = Mutex::new(None);
             let mut entries: Vec<ManifestEntry> = Vec::new();
@@ -245,6 +246,11 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
                         "grant": {"id": args["grant"], "seat": "worker"},
                         "session": {"id": format!("s-{n}"), "label": args["session_label"]}
                     }))
+                }
+                "cortex.ground" if ["w-code", "w-code-2"].iter().any(|w| args["workspace"] == *w) => {
+                    let n = coded.fetch_add(1, Ordering::SeqCst) + 1;
+                    let code = json!({"grounding_code": format!("CODE-{n}")});
+                    Reply::Meta(json!({"text": GROUNDING}), code)
                 }
                 "cortex.ground" if args["workspace"] == "w-broken" => {
                     Reply::Error("no such workspace".into())
@@ -485,6 +491,15 @@ fn calls(mock: &Mock, tool: &str) -> Vec<(String, Value)> {
             let token = r.headers["authorization"].replace("Bearer ", "");
             (token, r.body["params"]["arguments"].clone())
         })
+        .collect()
+}
+
+/// What came beside the arguments of each call the server got of `tool`.
+fn beside(mock: &Mock, tool: &str) -> Vec<Value> {
+    mock.requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call" && r.body["params"]["name"] == tool)
+        .map(|r| r.body["params"]["_meta"].clone())
         .collect()
 }
 
@@ -1919,6 +1934,66 @@ async fn a_folder_that_is_no_full_path_takes_no_copy() {
     let answer = h.call(MAIN, "materialize", tree).await;
     assert!(is_refused(&answer), "{answer}");
     assert!(text(&answer).contains("not a full path"), "{answer}");
+}
+
+/// A server may answer a code with its grounding and ask for it on each later
+/// call. The program carries it, and the agent sees nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_that_comes_with_the_grounding_goes_with_that_agents_calls_there() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let args = [
+        "--folder",
+        &folder,
+        "--first",
+        "cortex.ground",
+        "--before",
+        "notices.ack",
+    ];
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let of = |workspace: &str| json!({"workspace": workspace});
+    let places = [("a1", "w-code"), ("a1", "w-code-2"), ("a2", "w-code")];
+    for (agent, workspace) in places {
+        let answer = h.call(agent, "cortex.ground", of(workspace)).await;
+        assert!(!is_refused(&answer), "{answer}");
+        assert!(answer.get("_meta").is_none(), "{answer}");
+    }
+    for sent in beside(&mock, "cortex.ground") {
+        assert_eq!(sent["carries_grounding_code"], true, "{sent}");
+    }
+    for (agent, workspace) in places {
+        let answer = h.reads(agent, workspace).await;
+        assert!(!is_refused(&answer), "{answer}");
+    }
+    let code = |code: &str| json!({"grounding_code": code});
+    assert_eq!(
+        beside(&mock, "lanes.get"),
+        [code("CODE-1"), code("CODE-2"), code("CODE-3")]
+    );
+    // The calls that a tool of the program's own makes carry it too.
+    let tree = json!({"tree": "repos/x", "name": "x", "workspace": "w-code-2"});
+    told(&h.call("a1", "materialize", tree).await);
+    assert_eq!(beside(&mock, "trees.materialize"), [code("CODE-2")]);
+
+    h.compacted("a1").await;
+    assert!(is_refused(&h.reads("a1", "w-code").await));
+    h.call("a1", "notices.ack", of("w-code")).await;
+    assert_eq!(beside(&mock, "notices.ack"), [Value::Null]);
+    h.reads("a2", "w-code").await;
+    assert_eq!(beside(&mock, "lanes.get")[3], code("CODE-3"));
+    h.call("a1", "cortex.ground", of("w-code")).await;
+    let last = beside(&mock, "cortex.ground").pop().unwrap();
+    assert_eq!(last, json!({"carries_grounding_code": true}));
+    h.reads("a1", "w-code").await;
+    assert_eq!(beside(&mock, "lanes.get")[4], code("CODE-4"));
+
+    // A workspace whose grounding came without one.
+    h.call("a1", "cortex.ground", of("w-5")).await;
+    h.reads("a1", "w-5").await;
+    assert_eq!(beside(&mock, "lanes.get")[5], Value::Null);
+    let wrote = h.end().await;
+    assert!(!wrote.contains("CODE-"), "{wrote}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

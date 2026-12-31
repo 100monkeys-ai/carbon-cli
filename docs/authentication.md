@@ -562,6 +562,7 @@ any request is sent.
 | `--instance <slug\|uuid>` | `CARBON_INSTANCE` | instance to resolve a workspace slug in (apex tokens) |
 | `-t, --tree <path\|uuid>` | `CARBON_TREE` | the code tree for tree, materialize, patch and archive commands |
 | `--profile <name>` | `CARBON_PROFILE` | the profile (see [Profiles](#profiles)) |
+| `--grounding-code <code>` | | the code the server answered with its grounding, where it asks for one on each call; give it on every command, for `carbon` does not keep it |
 | `--token-stdin` | `CARBON_TOKEN` | the token (see above) |
 | `--json` | | JSON output, for every command |
 | `--debug` | | print requests and responses to stderr, credentials redacted |

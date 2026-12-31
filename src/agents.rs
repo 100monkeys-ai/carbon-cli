@@ -31,6 +31,7 @@ use tokio::task::{JoinSet, LocalSet};
 
 use crate::call_owner::{Agent, CallOwners, Refusal, WAIT};
 use crate::call_tickets;
+use crate::carried::Carried;
 use crate::ground_first::{self, GroundFirst, Started, WHOLE};
 use crate::list_age::ListAge;
 use crate::mcp::{self, McpClient, McpError};
@@ -353,6 +354,8 @@ struct Place {
     opened: Mutex<Option<Rc<Opened>>>,
     /// An agent has called from here.
     is_used: Cell<bool>,
+    /// What goes beside the calls of the agent that called here last.
+    carried: RefCell<Carried>,
 }
 
 impl Place {
@@ -363,6 +366,7 @@ impl Place {
             name,
             opened: Mutex::new(None),
             is_used: Cell::new(false),
+            carried: RefCell::default(),
         })
     }
 }
@@ -775,6 +779,11 @@ impl Proxy {
             e.downcast_ref::<McpError>()
                 .is_some_and(McpError::is_token_refused)
         };
+        // Set on each session anew: a new one has a client of its own.
+        let request = |open: Rc<Opened>| {
+            open.client.carry(place.carried.borrow().clone());
+            request(open)
+        };
         let open = self.opened(place, None).await?;
         match request(open.clone()).await {
             Err(e) if is_token_refused(&e) => {
@@ -1156,6 +1165,7 @@ impl Proxy {
         self.gate
             .check(&agent, tool, workspace.as_deref())
             .map_err(|held| anyhow!("{held}"))?;
+        place.carried.replace(self.gate.carried(&agent));
         let mut arguments = Value::Object(arguments);
         if own_tools::NAMES.contains(&tool) {
             return Ok((self.own(tool, &place, &arguments).await, None));
@@ -1187,6 +1197,9 @@ impl Proxy {
         let mut answer = answer?;
         // An error, or a notice in place of the text, is not the text.
         let is_the_text = mcp::parse_tool_result(tool, answer.clone()).is_ok();
+        if let Some(started) = &mut started {
+            started.take_code(&mut answer);
+        }
         let mut started = started.filter(|_| is_the_text);
         if let Some(started) = &mut started {
             let whole = sent[WHOLE] == true;

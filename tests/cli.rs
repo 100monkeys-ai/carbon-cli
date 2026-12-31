@@ -167,6 +167,54 @@ async fn every_command_passes_the_workspace() {
     assert_eq!(calls[8].1["cut"], "v1");
 }
 
+/// A code the server answered with its grounding goes with every call of the
+/// command it is given on. The next command is sent without it, and nothing
+/// on the disk holds it.
+#[tokio::test]
+async fn a_grounding_code_goes_with_the_command_it_is_given_on_and_is_not_kept() {
+    let mock = echo_server().await;
+    let cache = tempfile::tempdir().unwrap();
+    let env = [("CARBON_CACHE_DIR", cache.path().to_str().unwrap())];
+    let plain = [
+        "-w",
+        "ws-9",
+        "lane",
+        "land",
+        "cli/initial",
+        "--intent",
+        "ship",
+    ];
+    let mut with = plain.to_vec();
+    with.extend(["--grounding-code", "K7QX2"]);
+    for args in [&with[..], &plain[..]] {
+        let r = carbon(&mock.url, args, &env).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let codes: Vec<Value> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .map(|r| r.body["params"]["_meta"]["grounding_code"].clone())
+        .collect();
+    // `lane land` reads the lane first.
+    let given = json!("K7QX2");
+    assert_eq!(codes, [given.clone(), given, Value::Null, Value::Null]);
+    for (_, args) in mock.tool_calls() {
+        assert!(args.get("grounding_code").is_none(), "{args}");
+    }
+    let mut folders = vec![cache.path().to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            if entry.path().is_dir() {
+                folders.push(entry.path());
+            } else {
+                let held = std::fs::read(entry.path()).unwrap();
+                assert!(!String::from_utf8_lossy(&held).contains("K7QX2"));
+            }
+        }
+    }
+}
+
 /// A server may answer a notice to every caller in place of a tool's result
 /// and carry nothing out (Carbon Forge, zaru ITEM-1814). Every command, not
 /// only `call`, prints it on stdout and exits with a code of its own, so a

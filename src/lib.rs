@@ -22,6 +22,7 @@ pub mod auth;
 pub mod broker;
 pub mod call_owner;
 pub mod call_tickets;
+pub mod carried;
 pub mod catalog;
 pub mod cli;
 pub mod config;

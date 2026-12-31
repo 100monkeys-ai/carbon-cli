@@ -30,6 +30,9 @@ pub enum Reply {
     /// An answer with a rider beside it: a second text item, as Carbon Forge
     /// adds `_working_on` or `schema_changed`.
     Rider(Value, Value),
+    /// An answer with a `_meta` of its own, which is for the program and not
+    /// for the agent behind it.
+    Meta(Value, Value),
 }
 
 pub type Handler = Arc<dyn Fn(&str, &Value) -> Reply + Send + Sync>;
@@ -472,6 +475,10 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
                     {"type": "text", "text": v.to_string()},
                     {"type": "text", "text": rider.to_string()},
                 ]}),
+                Reply::Meta(v, meta) => json!({
+                    "content": [{"type": "text", "text": v.to_string()}],
+                    "_meta": meta,
+                }),
                 Reply::Error(m) => {
                     json!({"content": [{"type": "text", "text": m}], "isError": true})
                 }

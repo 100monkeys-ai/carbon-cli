@@ -22,11 +22,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+use crate::carried::{self, Carried, Codes};
 use crate::in_parts::{self, Parts};
 
 /// The arguments the first tool is called with. Any other could ask for less
@@ -131,6 +132,8 @@ impl fmt::Display for Held {
 pub struct Started {
     agent: String,
     workspace: Option<String>,
+    /// The code that came with the answer ([`crate::carried`]).
+    code: Option<String>,
     compactions: u64,
     /// When it was made, by the gate's clock.
     at: i64,
@@ -147,6 +150,24 @@ struct Given {
     nth: u64,
     /// The long texts the agent has from it ([`Started::gives`]).
     texts: HashSet<Print>,
+}
+
+impl Started {
+    /// Takes the code that came with `answer` out of it: this program carries
+    /// it, and the agent has nothing to do with it.
+    pub fn take_code(&mut self, answer: &mut Value) {
+        let Some(answer) = answer.as_object_mut() else {
+            return;
+        };
+        let Some(meta) = answer.get_mut("_meta").and_then(Value::as_object_mut) else {
+            return;
+        };
+        let code = meta.remove(carried::CODE);
+        self.code = code.and_then(|code| code.as_str().map(str::to_owned));
+        if meta.is_empty() {
+            answer.remove("_meta");
+        }
+    }
 }
 
 /// An answer an agent is given in parts.
@@ -168,6 +189,8 @@ struct Read {
     given: HashMap<Option<String>, Given>,
     /// How many answers it was given.
     answers: u64,
+    /// The codes that came with what it has read.
+    codes: Arc<Codes>,
     /// The latest answer for each workspace, where it is given in parts.
     parts: HashMap<Option<String>, Reading>,
     compactions: u64,
@@ -187,6 +210,7 @@ impl Read {
             texts: call.gives,
         };
         self.given.insert(call.workspace.clone(), given);
+        self.codes.keep(call.workspace.as_deref(), call.code);
         self.lost.remove(&call.workspace);
         self.now.insert(call.workspace);
         true
@@ -490,9 +514,21 @@ impl GroundFirst {
         Started {
             agent: agent.to_string(),
             workspace: workspace.map(str::to_owned),
+            code: None,
             compactions: self.agents().get(agent).map_or(0, |r| r.compactions),
             at: (self.clock)(),
             gives: HashSet::new(),
+        }
+    }
+
+    /// What goes beside the calls made for `agent`. It keeps up with what the
+    /// agent reads, and holds no code after a compaction.
+    pub fn carried(&self, agent: &str) -> Carried {
+        let mut agents = self.agents();
+        let read = agents.entry(agent.to_string()).or_default();
+        Carried {
+            codes: read.codes.clone(),
+            first: self.first.clone(),
         }
     }
 
@@ -511,6 +547,7 @@ impl GroundFirst {
         read.compactions += 1;
         read.given.clear();
         read.parts.clear();
+        read.codes.forget();
         let gone = std::mem::take(&mut read.now);
         read.lost.extend(gone);
     }

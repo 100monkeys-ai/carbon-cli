@@ -92,6 +92,11 @@ pub struct Cli {
     /// apart; each holds its own token. Without it, the profile's own session.
     #[arg(long, global = true, env = "CARBON_SESSION", value_name = "NAME", value_parser = parse_session)]
     pub session: Option<String>,
+    /// The code the server answered with its grounding, where it asks for one
+    /// on each call. Give it on every command: carbon neither keeps it nor adds
+    /// it by itself.
+    #[arg(long, global = true, value_name = "CODE")]
+    pub grounding_code: Option<String>,
     /// Read the token from the first line of stdin.
     #[arg(long, global = true)]
     pub token_stdin: bool,
@@ -1375,6 +1380,8 @@ pub struct Ctx {
     workspace: Option<String>,
     instance: Option<String>,
     tree: Option<String>,
+    /// What the caller gave for this command, from no other place.
+    grounding_code: Option<String>,
     token_stdin: bool,
     json: bool,
     debug: bool,
@@ -1477,8 +1484,13 @@ impl Ctx {
     }
 
     /// `client`, keeping its MCP session for this profile and session's next
-    /// run (zaru ITEM-1787), so that a call is one request.
+    /// run (zaru ITEM-1787), so that a call is one request. The grounding's
+    /// code goes with this run's calls and is not kept.
     fn keeping(&self, client: McpClient) -> McpClient {
+        let code = self.grounding_code.as_deref().map(str::trim);
+        if let Some(code) = code.filter(|code| !code.is_empty()) {
+            client.carry(crate::carried::Carried::given(code));
+        }
         let Some(dir) = kept::cache_dir() else {
             return client;
         };
@@ -1958,6 +1970,7 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
         workspace: cli.workspace.clone(),
         instance: cli.instance.clone(),
         tree: cli.tree.clone(),
+        grounding_code: cli.grounding_code.clone(),
         token_stdin: cli.token_stdin,
         json: cli.json,
         debug: cli.debug,

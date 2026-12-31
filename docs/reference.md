@@ -17,6 +17,7 @@ seal, signature, catalog, or an archive in conflict).
 - `-t, --tree <PATH|UUID>` (env `CARBON_TREE`): The code tree (path or UUID) for tree, materialize, patch and archive commands
 - `--profile <NAME>` (env `CARBON_PROFILE`): The profile: its own server, workspace, instance and sign-in (`carbon config profiles`). Without it, CARBON_PROFILE, then the config's active profile, then the default profile
 - `--session <NAME>` (env `CARBON_SESSION`): With a grant-backed profile: act in a session of its own on the seat, labelled `<profile>/<name>`, so agents sharing the profile are told apart; each holds its own token. Without it, the profile's own session
+- `--grounding-code <CODE>`: The code the server answered with its grounding, where it asks for one on each call. Give it on every command: carbon neither keeps it nor adds it by itself
 - `--token-stdin`: Read the token from the first line of stdin
 - `--json`: Print JSON
 - `--debug`: Print each request and response to stderr, credentials redacted

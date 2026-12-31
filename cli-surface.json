@@ -2269,6 +2269,12 @@
     },
     {
       "multiple": false,
+      "name": "--grounding-code",
+      "required": false,
+      "takes_value": true
+    },
+    {
+      "multiple": false,
       "name": "--token-stdin",
       "required": false,
       "takes_value": false

@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
 use crate::auth::Token;
+use crate::carried::Carried;
 use crate::kept::{self, Kept, Store};
 
 /// The MCP protocol revision this client asks for.
@@ -464,6 +465,8 @@ pub struct McpClient {
     last_rider: Mutex<Option<String>>,
     /// The riders kept for [`McpClient::take_riders`], in place of stderr.
     riders: Option<Mutex<Vec<String>>>,
+    /// What goes into the `_meta` of each tool call.
+    carried: Mutex<Carried>,
 }
 
 /// zaru ITEM-1875: a redirect is followed only within the origin the person
@@ -512,6 +515,7 @@ impl McpClient {
             renew: None,
             last_rider: Mutex::new(None),
             riders: None,
+            carried: Mutex::default(),
         })
     }
 
@@ -538,6 +542,11 @@ impl McpClient {
     pub fn holding_riders(mut self) -> Self {
         self.riders = Some(Mutex::default());
         self
+    }
+
+    /// Puts what `carried` has beside each tool call from here on.
+    pub fn carry(&self, carried: Carried) {
+        *self.carried.lock().expect("carried lock") = carried;
     }
 
     /// The riders held since the last call of this, each once.
@@ -977,7 +986,13 @@ impl McpClient {
 
     /// One JSON-RPC request; answers its `result`. One the server refused
     /// because it no longer has the session is sent again in a new one.
-    pub async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
+    pub async fn request(&self, method: &str, mut params: Value) -> Result<Value, McpError> {
+        if method == "tools/call" {
+            let carried = self.carried.lock().expect("carried lock").clone();
+            for (name, value) in carried.beside(&params) {
+                params["_meta"][name] = value;
+            }
+        }
         let answer = self.send(method, &params).await;
         if let Err(e) = &answer {
             if self.recover(e).await? {
