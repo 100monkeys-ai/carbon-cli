@@ -351,6 +351,18 @@ pub enum McpCmd {
         #[arg(value_name = "FOLDER")]
         folder: PathBuf,
     },
+    /// Delete the copies of code that agents left over: those made through a
+    /// `carbon mcp proxy --agents` that no longer runs, as after a crash. The
+    /// copies of one that runs stay, and so does everything that does not say
+    /// whose it is: your own folders, copies you made with `carbon materialize`,
+    /// and copies of a `carbon` that did not note it yet. Such a program does the
+    /// same when it starts. Exit code 1 when a copy could not be deleted.
+    ClearCopies {
+        /// The folder for copies, a full path: the same as for `carbon mcp proxy`
+        /// (default: `carbon` in your home folder).
+        #[arg(long, value_name = "FOLDER")]
+        folder: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -383,7 +395,8 @@ pub struct ProxyArgs {
     pub before: Vec<String>,
     /// The one folder where agents write copies of code, and from which they
     /// may take new files (default: `carbon` in your home folder). Agents may
-    /// delete the copies agents wrote there.
+    /// delete the copies agents wrote there, and this program deletes a copy
+    /// when its agent or the program it was made through has ended.
     #[arg(long, value_name = "FOLDER", requires = "agents")]
     pub folder: Option<String>,
     /// Whether the harness asks you before code lands, is reviewed, approved,
@@ -1866,7 +1879,7 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             | Command::Upgrade(_)
             | Command::Changes(_)
             | Command::Mcp {
-                cmd: McpCmd::Caller { .. }
+                cmd: McpCmd::Caller { .. } | McpCmd::ClearCopies { .. }
             }
     ) || matches!(
         &cli.command,
@@ -1967,6 +1980,7 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             McpCmd::Proxy(a) if a.agents => agents_cmd(&ctx, *a).await,
             McpCmd::Proxy(_) => mcp_proxy_cmd(&ctx).await,
             McpCmd::Caller { folder } => caller_cmd(&folder),
+            McpCmd::ClearCopies { folder } => clear_copies_cmd(&ctx, folder).await,
         },
         Command::External(args) => extension_cmd(&ctx, args).await,
     }
@@ -3426,6 +3440,7 @@ async fn materialize_cmd(ctx: &Ctx, a: MaterializeArgs) -> Result<ExitCode> {
         concurrency: a.jobs,
         marker: !a.no_marker,
         for_agents: false,
+        owner: None,
     };
     let report = materialize::materialize(&s, &req, &a.dir, &opts).await?;
     let v = serde_json::to_value(&report)?;
@@ -5546,6 +5561,32 @@ fn caller_cmd(folder: &std::path::Path) -> Result<ExitCode> {
         println!("{told}");
     }
     ok()
+}
+
+/// `carbon mcp clear-copies` (Carbon Forge ADR-0249 D5).
+async fn clear_copies_cmd(ctx: &Ctx, folder: Option<String>) -> Result<ExitCode> {
+    let own = crate::own_tools::OwnTools::new(folder, None);
+    let (folder, cleared) = own.clear_left_over().await?;
+    let folder = folder.display().to_string();
+    let v = json!({"folder": folder, "deleted": cleared.deleted, "failed": cleared.failed});
+    emit(ctx.json, &v, |_| {
+        let mut lines = Vec::new();
+        for name in &cleared.deleted {
+            lines.push(format!("deleted {name}"));
+        }
+        for name in &cleared.failed {
+            lines.push(format!("could not delete all of {name}"));
+        }
+        if lines.is_empty() {
+            lines.push(format!("no left-over copies in {folder}"));
+        }
+        lines.join("\n")
+    });
+    if cleared.failed.is_empty() {
+        ok()
+    } else {
+        Ok(ExitCode::from(EXIT_ERROR))
+    }
 }
 
 /// `carbon <name> [args...]`: run the extension `carbon-<name>` (ADR-0009 D6).

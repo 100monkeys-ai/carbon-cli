@@ -4,7 +4,7 @@
 mod common;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -252,6 +252,13 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
                     "No lane `none`.".into(),
                     json!({"fields": {"label": "unknown"}}),
                 ),
+                "items.claim" if args["item"] == "older" && args.get("answer").is_some() => {
+                    Reply::Rpc(
+                        -32602,
+                        "items.claim takes no `answer`.".into(),
+                        json!({"fields": {"answer": "Not a declared argument."}}),
+                    )
+                }
                 _ => Reply::Rider(json!({"tool": name}), json!({"_notices": ["NOTE-1"]})),
             })
         })
@@ -388,6 +395,19 @@ impl Harness {
     async fn compacted(&mut self, agent: &str) {
         let said = json!({"session": "s-1", "agent": agent, "kind": ""});
         assert_eq!(text(&self.hook("compacted", said).await), "{}");
+    }
+
+    /// The harness says that the helper `agent` has finished.
+    async fn finished(&mut self, agent: &str) -> Value {
+        let said = json!({"session": "s-1", "agent": agent, "kind": "Explore"});
+        self.hook("helper_ended", said).await
+    }
+
+    /// `agent` makes the copy `name` in `folder`; answers where it is.
+    async fn copies(&mut self, agent: &str, folder: &str, name: &str) -> PathBuf {
+        let tree = json!({"tree": "repos/x", "name": name, "workspace": "w-5"});
+        told(&self.call(agent, "materialize", tree).await);
+        Path::new(folder).join(name)
     }
 
     /// Ends the harness; answers all the program wrote, stderr with it.
@@ -754,11 +774,12 @@ async fn an_agent_grounds_itself_at_the_start_and_after_each_compaction() {
     assert_eq!(calls(&mock, "tokens.exchange").len(), 2);
 }
 
-/// Most of what comes first is the same in every workspace. An agent is given
-/// each text once, and all of them again when its context was compacted. What
-/// it says it has read counts for nothing.
+/// Most of what comes first is the same in every workspace. An agent that goes
+/// from one to the next is given each text once, and all of them when it comes
+/// back to one, wants them, or its context was compacted. What it says it has
+/// read counts for nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_is_given_a_text_twice_only_when_it_lost_or_wants_it() {
+async fn an_agent_is_spared_only_what_another_workspace_just_gave_it() {
     let mock = server(Revoked::default()).await;
     let dir = tempfile::tempdir().unwrap();
     let first = ["--first", "cortex.ground"];
@@ -770,14 +791,14 @@ async fn an_agent_is_given_a_text_twice_only_when_it_lost_or_wants_it() {
     let ground = |workspace: &str| json!({"workspace": workspace});
     let claims = json!({"workspace": "w-5", "known_version": "2026-12-21"});
     let wants = json!({"workspace": "w-5", "whole": true});
-    for (agent, arguments, rules, yours) in [
-        (MAIN, claims.clone(), Some("Rules"), true),
-        (MAIN, ground("w-6"), None, true),
-        (MAIN, ground("w-6"), None, false),
-        (MAIN, ground("w-changed"), Some("New rules"), true),
-        (MAIN, wants, Some("Rules"), true),
-        ("a1", claims, Some("Rules"), true),
-        ("a1", ground("w-5"), None, false),
+    for (agent, arguments, rules) in [
+        (MAIN, claims.clone(), Some("Rules")),
+        (MAIN, ground("w-6"), None),
+        (MAIN, ground("w-6"), Some("Rules")),
+        (MAIN, ground("w-changed"), Some("New rules")),
+        (MAIN, wants, Some("Rules")),
+        ("a1", claims, Some("Rules")),
+        ("a1", ground("w-5"), Some("Rules")),
     ] {
         let workspace = arguments["workspace"].as_str().unwrap().to_string();
         let answer = h.call(agent, "cortex.ground", arguments.clone()).await;
@@ -791,8 +812,8 @@ async fn an_agent_is_given_a_text_twice_only_when_it_lost_or_wants_it() {
                 assert!(instead.contains("`w-5`"), "{of}");
             }
         }
-        assert_eq!(told["yours"]["body"] == long(&workspace), yours, "{of}");
-        // What is short, and every notice, is always there.
+        // What is the workspace's own, or short, and every notice, is always there.
+        assert_eq!(told["yours"]["body"], long(&workspace), "{of}");
         assert_eq!(told["rules"]["updated"], "2026-12-21");
         assert_eq!(told["_notices"][0], long("A notice"));
     }
@@ -1095,6 +1116,157 @@ async fn a_copy_is_written_into_the_folder_and_only_a_copy_is_deleted() {
     assert!(!is_refused(&answer), "{answer}");
     assert!(!copy.exists() && own.is_dir());
     assert!(dir.path().join("kept.txt").exists());
+}
+
+/// What no program deletes by itself, beside `copy`: a folder without a marker,
+/// and a copy that does not say whose it is, as those of an older program.
+fn of_nobody(copy: &Path) -> [PathBuf; 2] {
+    let [plain, old] = ["plain", "old"].map(|name| copy.with_file_name(name));
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::create_dir_all(old.join(".carbon")).unwrap();
+    let marker = std::fs::read_to_string(copy.join(".carbon/materialized.json")).unwrap();
+    let mut marker: Value = serde_json::from_str(&marker).unwrap();
+    marker.as_object_mut().unwrap().remove("owner");
+    assert_eq!(marker["for_agents"], true);
+    std::fs::write(old.join(".carbon/materialized.json"), marker.to_string()).unwrap();
+    [plain, old]
+}
+
+/// Waits until nothing is at `place` any more.
+async fn gone(place: &Path) {
+    let all = async {
+        while place.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let in_time = tokio::time::timeout(Duration::from_secs(20), all).await;
+    assert!(in_time.is_ok(), "{} is still there", place.display());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helpers_copies_go_when_it_ends_and_it_is_told_once_if_it_goes_on() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let mut h = Harness::start(dir.path(), &mock.url, &["--folder", &folder]);
+    let one = h.copies("a1", &folder, "one").await;
+    let two = h.copies("a1", &folder, "two").await;
+    let of_another = h.copies("a2", &folder, "of-another").await;
+    let of_main = h.copies(MAIN, &folder, "of-main").await;
+    let nobodys = of_nobody(&one);
+
+    // A message that names no helper is not the main agent's end.
+    let answer = h.finished(MAIN).await;
+    assert!(is_refused(&answer), "{answer}");
+    assert!(one.exists() && of_main.exists());
+
+    let answer = h.finished("a1").await;
+    assert_eq!(text(&answer), "{}", "{answer}");
+    assert!(!one.exists() && !two.exists());
+    assert!(of_another.join("a/b/code.txt").exists());
+    assert!(of_main.join("a/b/code.txt").exists());
+    assert!(nobodys.iter().all(|place| place.exists()));
+
+    // Whoever goes on after its end learns it with the next answer, once.
+    for (agent, times) in [("a2", 0), ("a1", 1), ("a1", 0), (MAIN, 0)] {
+        let answer = h.reads(agent, "w-5").await;
+        assert!(!is_refused(&answer), "{answer}");
+        let said = answer.to_string().matches("copies of code").count();
+        assert_eq!(said, times, "{agent}: {answer}");
+    }
+    let again = h.copies("a1", &folder, "one").await;
+    assert!(again.join("a/b/code.txt").exists());
+
+    // One that had no copy has lost none.
+    h.finished("a3").await;
+    let answer = h.reads("a3", "w-5").await;
+    assert!(!answer.to_string().contains("copies of code"), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_ends_takes_its_copies_with_it_and_no_others() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let args = ["--folder", &folder];
+    let mut other = Harness::start(dir.path(), &mock.url, &args);
+    let theirs = other.copies(MAIN, &folder, "theirs").await;
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let of_main = h.copies(MAIN, &folder, "of-main").await;
+    let of_helper = h.copies("a1", &folder, "of-helper").await;
+    let nobodys = of_nobody(&of_main);
+
+    h.end().await;
+    assert!(!of_main.exists() && !of_helper.exists());
+    assert!(theirs.join("a/b/code.txt").exists());
+    assert!(nobodys.iter().all(|place| place.exists()));
+}
+
+/// A program that is killed deletes nothing any more. What tells it from one
+/// that runs is no name and no number of a process: both may be used again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_deletes_the_copies_of_a_killed_program_and_none_of_a_running_one() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let args = ["--folder", &folder];
+    let mut running = Harness::start(dir.path(), &mock.url, &args);
+    let theirs = running.copies("a1", &folder, "theirs").await;
+    let mut killed = Harness::start(dir.path(), &mock.url, &args);
+    let left = killed.copies("a1", &folder, "left").await;
+    let nobodys = of_nobody(&left);
+    killed.child.kill().await.unwrap();
+    assert!(left.exists());
+
+    let mut next = Harness::start(dir.path(), &mock.url, &args);
+    gone(&left).await;
+    // The name is free again.
+    let left = next.copies("a1", &folder, "left").await;
+    assert!(left.join("a/b/code.txt").exists());
+    assert!(theirs.join("a/b/code.txt").exists());
+    assert!(nobodys.iter().all(|place| place.exists()));
+}
+
+/// `carbon mcp clear-copies` for `folder`, and what it answered.
+async fn cleared(dir: &Path, folder: &str) -> Value {
+    let said = Command::new(env!("CARGO_BIN_EXE_carbon"))
+        .args(["--json", "mcp", "clear-copies", "--folder", folder])
+        .env_remove("CARBON_TOKEN")
+        .env_remove("CARBON_PROFILE")
+        .env("CARBON_KEYRING", "off")
+        .env("CARBON_CONFIG", dir.join("none.toml"))
+        .env("CARBON_SERVER", "http://127.0.0.1:9/api/mcp")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(said.status.success(), "{said:?}");
+    serde_json::from_slice(&said.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_clears_left_over_copies_by_the_same_rule() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let nothing = json!({"folder": folder, "deleted": [], "failed": []});
+    assert_eq!(cleared(dir.path(), &folder).await, nothing);
+    assert!(!Path::new(&folder).exists());
+
+    let args = ["--folder", &folder];
+    let mut running = Harness::start(dir.path(), &mock.url, &args);
+    let theirs = running.copies(MAIN, &folder, "theirs").await;
+    let mut killed = Harness::start(dir.path(), &mock.url, &args);
+    let left = killed.copies(MAIN, &folder, "left").await;
+    let nobodys = of_nobody(&left);
+    killed.child.kill().await.unwrap();
+
+    let answer = cleared(dir.path(), &folder).await;
+    assert_eq!(answer["deleted"], json!(["left"]), "{answer}");
+    assert!(!left.exists());
+    assert!(theirs.join("a/b/code.txt").exists());
+    assert!(nobodys.iter().all(|place| place.exists()));
+    assert_eq!(cleared(dir.path(), &folder).await, nothing);
 }
 
 /// A test that fails first is stored before its mend, on the same lane. To see
@@ -1449,6 +1621,97 @@ async fn watch_answers_once_the_run_has_ended() {
     assert_eq!(told["run"]["conclusion"], "success");
     let answer = h.call(MAIN, "watch", run("run-7", 0)).await;
     assert!(is_refused(&answer), "{answer}");
+}
+
+/// A server that lists a short answer for the first tool and for one more.
+async fn server_with_short_answers() -> Mock {
+    let mock = server(Revoked::default()).await;
+    let answer =
+        json!({"type": "string", "enum": ["short", "whole"], "description": "Default: whole."});
+    let takes = json!({"type": "object", "properties": {
+        "workspace": {"type": "string"}, "item": {"type": "string"}, "answer": answer}});
+    mock.changes.add_tool("items.claim");
+    for tool in ["cortex.ground", "items.claim"] {
+        mock.changes.set_schema(tool, takes.clone());
+    }
+    mock
+}
+
+/// zaru ITEM-2454: an agent does not have to ask for the short answer, and can
+/// still have the whole one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_gets_the_short_answer_unless_it_asks_for_the_whole() {
+    let mock = server_with_short_answers().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &FIRST);
+    let listed = h.ask("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    for name in ["cortex.ground", "items.claim"] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let answer = &tool["inputSchema"]["properties"]["answer"];
+        assert_eq!(answer["enum"], json!(["short", "whole"]), "{name}");
+        // Here the short one is what an agent gets without asking.
+        let about = answer["description"].as_str().unwrap();
+        assert!(!about.contains("Default: whole"), "{about}");
+    }
+
+    for (arguments, answer) in [
+        (json!({"workspace": "w-5"}), "short"),
+        (json!({"workspace": "w-5", "whole": true}), "whole"),
+        (json!({"workspace": "w-5", "answer": "whole"}), "whole"),
+    ] {
+        let given = h.call(MAIN, "cortex.ground", arguments.clone()).await;
+        assert!(text(&given).contains(GROUNDING), "{given}");
+        let sent = calls(&mock, "cortex.ground").pop().unwrap().1;
+        assert_eq!(
+            sent,
+            json!({"workspace": "w-5", "answer": answer}),
+            "{arguments}"
+        );
+    }
+    for (arguments, answer) in [
+        (json!({"workspace": "w-5", "item": "1"}), "short"),
+        (
+            json!({"workspace": "w-5", "item": "1", "answer": "whole"}),
+            "whole",
+        ),
+    ] {
+        let given = h.call(MAIN, "items.claim", arguments).await;
+        assert!(!is_refused(&given), "{given}");
+        let sent = calls(&mock, "items.claim").pop().unwrap().1;
+        assert_eq!(sent["answer"], answer);
+    }
+    // A tool that lists no short answer is called as the agent called it.
+    h.reads(MAIN, "w-5").await;
+    let sent = calls(&mock, "lanes.get").pop().unwrap().1;
+    assert_eq!(sent, json!({"workspace": "w-5", "label": "x"}));
+}
+
+/// The server may be older than the list this program has, after a step back to
+/// an earlier release. It refused the argument and did nothing, so the call goes
+/// out once more as the agent made it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_knows_no_short_answer_refuses_no_call_for_it() {
+    let mock = server_with_short_answers().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &FIRST);
+    h.call(MAIN, "cortex.ground", json!({"workspace": "w-5"}))
+        .await;
+    let own = json!({"workspace": "w-5", "item": "older"});
+    let given = h.call(MAIN, "items.claim", own.clone()).await;
+    assert!(!is_refused(&given), "{given}");
+    let sent: Vec<Value> = calls(&mock, "items.claim")
+        .into_iter()
+        .map(|c| c.1)
+        .collect();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["answer"], "short");
+    assert_eq!(sent[1], own);
+    // What the agent itself asked for is not taken back.
+    let asks = json!({"workspace": "w-5", "item": "older", "answer": "short"});
+    let given = h.call(MAIN, "items.claim", asks).await;
+    assert!(is_refused(&given), "{given}");
+    assert_eq!(calls(&mock, "items.claim").len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]

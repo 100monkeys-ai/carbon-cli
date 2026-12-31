@@ -1084,7 +1084,7 @@ Options:
 - `--helper-types <TYPE=PROFILE>`: Profiles by a helper's type, as `type=profile`, separated by commas
 - `--first <TOOL>`: The tool each agent must call before any other, in each workspace, and again after its context was compacted. This program never calls it by itself
 - `--before <TOOL>`: A tool let through before the one that comes first; repeatable
-- `--folder <FOLDER>`: The one folder where agents write copies of code, and from which they may take new files (default: `carbon` in your home folder). Agents may delete the copies agents wrote there
+- `--folder <FOLDER>`: The one folder where agents write copies of code, and from which they may take new files (default: `carbon` in your home folder). Agents may delete the copies agents wrote there, and this program deletes a copy when its agent or the program it was made through has ended
 - `--ask <BOOL>`: Whether the harness asks you before code lands, is reviewed, approved, cut, rendered or pushed, a site is published, or a pipeline is started or resumed: `true` (the default) or `false`. With `false`, what the seat may do on the server decides alone
 - `--runs <TOOL>`: The server's tool that lists runs. With it, agents get a tool that waits until a run has ended
 - `--release <TOOL>`: The server's tool that ends a session on its seat. With it, this program ends the sessions it opened when it is told to stop, in the workspace of their profile, so that their places on the seat are free at once
@@ -1103,6 +1103,18 @@ carbon mcp caller [OPTIONS] <FOLDER>
 Arguments:
 
 - `<FOLDER>` (required): The folder of the tickets, a full path: the same as for `--tickets`
+
+### `carbon mcp clear-copies`
+
+Delete the copies of code that agents left over: those made through a `carbon mcp proxy --agents` that no longer runs, as after a crash. The copies of one that runs stay, and so does everything that does not say whose it is: your own folders, copies you made with `carbon materialize`, and copies of a `carbon` that did not note it yet. Such a program does the same when it starts. Exit code 1 when a copy could not be deleted
+
+```text
+carbon mcp clear-copies [OPTIONS]
+```
+
+Options:
+
+- `--folder <FOLDER>`: The folder for copies, a full path: the same as for `carbon mcp proxy` (default: `carbon` in your home folder)
 
 ## `carbon changes`
 

@@ -8,10 +8,11 @@
 //! Every file they touch is inside that folder. A copy's name is one plain
 //! name, never a path, and a copy holds no link that leads out of it. No file
 //! of a copy is sent back: code is changed on the lane. The person names the
-//! folder when the program starts; no agent can change it.
+//! folder when the program starts; no agent can change it. A copy goes when its
+//! agent or this program ends ([`crate::copies`]).
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -21,7 +22,8 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use crate::cli::{WaitArgs, publish_plan, put_blob, render_and_push, whole_entry_path};
-use crate::marker::{self, Expected, Marker};
+use crate::copies::{self, Cleared, Program};
+use crate::marker::{self, Expected, Marker, Owner};
 use crate::materialize::{self, Options, Request, Selector};
 use crate::mcp::McpClient;
 use crate::patch::{self, Content};
@@ -56,6 +58,12 @@ pub struct OwnTools {
     runs: Option<String>,
     /// The copies a call works on now, in lower case.
     busy: RefCell<HashSet<String>>,
+    /// This program as its copies note it, from the first of them on.
+    program: RefCell<Option<Program>>,
+    /// How often each agent has ended. One that is resumed can end again.
+    ended: RefCell<HashMap<String, u32>>,
+    /// The agents that lost copies when they ended and were not told yet.
+    lost: RefCell<HashSet<String>>,
 }
 
 /// The folder for copies: as the person knows it, and with every link in it
@@ -137,18 +145,9 @@ fn make_folder(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
 }
 
-/// The marker of the copy at `place`, where `materialize` wrote it for agents.
-fn copy_at(place: &Path) -> Option<Marker> {
-    let is_dir = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_dir());
-    let mark = place.join(marker::DIR);
-    let is_marked = mark
-        .join(marker::FILE)
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file());
-    if !(is_dir(place) && is_dir(&mark) && is_marked) {
-        return None;
-    }
-    marker::at(place).filter(|m| m.for_agents)
+/// Work on files, on a thread of its own.
+async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    Ok(tokio::task::spawn_blocking(work).await?)
 }
 
 /// The file `named` in `folder`, with every link followed. One outside the
@@ -207,6 +206,9 @@ impl OwnTools {
             folder,
             runs,
             busy: RefCell::default(),
+            program: RefCell::default(),
+            ended: RefCell::default(),
+            lost: RefCell::default(),
         }
     }
 
@@ -343,16 +345,20 @@ impl OwnTools {
         tools
     }
 
+    /// Where the folder for copies is, as the person knows it.
+    fn shown(&self) -> Result<PathBuf> {
+        let raw = self.folder.as_deref().unwrap_or(DEFAULT_FOLDER);
+        full_path(raw, dirs::home_dir().as_deref())
+    }
+
     /// The folder for copies, made where it is missing.
     fn folder(&self) -> Result<Folder> {
-        let raw = self.folder.as_deref().unwrap_or(DEFAULT_FOLDER);
-        let home = dirs::home_dir();
-        let shown = full_path(raw, home.as_deref())?;
+        let shown = self.shown()?;
         make_folder(&shown).with_context(|| format!("cannot make {}", shown.display()))?;
         let real = shown
             .canonicalize()
             .with_context(|| format!("cannot resolve {}", shown.display()))?;
-        let home = home.and_then(|h| h.canonicalize().ok());
+        let home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
         if real.parent().is_none() || home.is_some_and(|h| h.starts_with(&real)) {
             bail!(
                 "Refused: the folder for copies is {}, which holds the home folder or is it. A person has to choose another.",
@@ -373,8 +379,73 @@ impl OwnTools {
         })
     }
 
-    /// Writes a copy of a code tree.
-    pub async fn materialize(&self, client: Rc<McpClient>, arguments: &Value) -> Result<Value> {
+    /// What a copy notes that `agent` makes in `folder` now.
+    fn owner(&self, folder: &Path, agent: &str) -> Option<Owner> {
+        let mut program = self.program.borrow_mut();
+        if !program.as_ref().is_some_and(Program::is_noted) {
+            *program = Program::begin(folder);
+        }
+        program.as_ref().map(|program| program.owner(agent))
+    }
+
+    fn times_ended(&self, agent: &str) -> u32 {
+        self.ended.borrow().get(agent).copied().unwrap_or_default()
+    }
+
+    /// Deletes the copies of a helper that has ended.
+    pub async fn agent_ended(&self, agent: &str) -> Result<()> {
+        *self.ended.borrow_mut().entry(agent.into()).or_default() += 1;
+        let owner = self.program.borrow().as_ref().map(|p| p.owner(agent));
+        let Some(owner) = owner else {
+            return Ok(());
+        };
+        let folder = self.folder()?.real;
+        let clear = move || copies::clear(&folder, |_, noted| *noted == owner);
+        if !aside(clear).await?.deleted.is_empty() {
+            self.lost.borrow_mut().insert(agent.into());
+        }
+        Ok(())
+    }
+
+    /// Whether `agent` is to be told that its copies are gone; yes only once.
+    pub fn take_loss(&self, agent: &str) -> bool {
+        self.lost.borrow_mut().remove(agent)
+    }
+
+    /// `agent` was not told after all: nobody read the answer.
+    pub fn put_back_loss(&self, agent: String) {
+        self.lost.borrow_mut().insert(agent);
+    }
+
+    /// Deletes the copies made through this program, which ends.
+    pub async fn end(&self) -> Result<()> {
+        let program = self.program.borrow_mut().take();
+        if let Some(program) = program {
+            let folder = self.folder()?.real;
+            aside(move || program.end(&folder)).await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the copies whose program no longer runs. Answers the folder too,
+    /// which is not made for it.
+    pub async fn clear_left_over(&self) -> Result<(PathBuf, Cleared)> {
+        let shown = self.shown()?;
+        if !shown.is_dir() {
+            return Ok((shown, Cleared::default()));
+        }
+        let folder = self.folder()?.real;
+        let cleared = aside(move || copies::clear_left_over(&folder)).await?;
+        Ok((shown, cleared))
+    }
+
+    /// Writes a copy of a code tree for `agent`.
+    pub async fn materialize(
+        &self,
+        client: Rc<McpClient>,
+        agent: &str,
+        arguments: &Value,
+    ) -> Result<Value> {
         let name = copy_name(arguments)?;
         let through = optional(arguments, "through");
         let revision = arguments.get("revision").filter(|r| !r.is_null());
@@ -403,12 +474,23 @@ impl OwnTools {
                 "Refused: there is already something named `{name}` in the folder for copies. Discard that copy, or choose another name."
             );
         }
+        let owner = self.owner(&folder.real, agent);
         let options = Options {
             read_only: true,
             for_agents: true,
+            owner: owner.clone(),
             ..Options::default()
         };
+        let ended = self.times_ended(agent);
         let report = materialize::materialize(&session, &request, &place, &options).await?;
+        // Its end found no copy here yet, and may be the last one reported.
+        if let Some(owner) = owner.filter(|_| self.times_ended(agent) != ended) {
+            let is_it = move |at: &str, noted: &Owner| at == name && *noted == owner;
+            aside(move || copies::clear(&folder.real, is_it)).await?;
+            bail!(
+                "Refused: you finished while this copy was written, so it was deleted. Make it again if you still need it."
+            );
+        }
         Ok(json!({
             "copy": folder.shown.join(&name).display().to_string(),
             "files": report.files,
@@ -428,7 +510,7 @@ impl OwnTools {
         let name = copy_name(arguments)?;
         let _busy = self.busy(&name)?;
         let place = self.folder()?.real.join(&name);
-        if copy_at(&place).is_none() {
+        if copies::at(&place).is_none() {
             bail!(
                 "Refused: `{name}` is not a copy that `materialize` wrote, so it is not deleted."
             );
@@ -443,7 +525,7 @@ impl OwnTools {
     fn copy(&self, name: &str) -> Result<Marker> {
         let folder = is_plain(name).then(|| self.folder()).transpose()?;
         folder
-            .and_then(|folder| copy_at(&folder.real.join(name)))
+            .and_then(|folder| copies::at(&folder.real.join(name)))
             .ok_or_else(|| anyhow!("Refused: `materialize` wrote no copy `{name}`."))
     }
 

@@ -2,6 +2,9 @@
 //! tool has answered, at the start and after every compaction, the agent's
 //! other calls are held.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use carbon_cli::ground_first::{GroundFirst, Started};
 use serde_json::{Value, json};
 
@@ -166,7 +169,7 @@ fn a_text_counts_as_given_once_its_answer_has_reached_the_agent() {
     let (told, call) = given(&g, "a", &answer);
     assert_eq!(told, answer);
     assert!(g.answered(call));
-    let (told, _) = given(&g, "a", &answer);
+    let (told, _) = given_in("w2", &g, "a", &answer);
     for text in [&told["a"], &told["b"]["list"]] {
         assert!(text.as_str().unwrap().starts_with("Unchanged"), "{told}");
     }
@@ -175,7 +178,7 @@ fn a_text_counts_as_given_once_its_answer_has_reached_the_agent() {
 
     // One word of it changed, or it stands for something else.
     let changed = json!({"a": format!("{}z", "x".repeat(2000)), "d": "x".repeat(2000)});
-    assert_eq!(given(&g, "a", &changed).0, changed);
+    assert_eq!(given_in("w2", &g, "a", &changed).0, changed);
 
     // A call that began before a compaction gets it whole, though it was read.
     let mut early = g.started("a", Some("w1"));
@@ -191,13 +194,11 @@ fn a_text_that_changed_and_changed_back_is_given_again() {
     let long = json!({"rules": "y".repeat(2000)});
     for between in [&long, &json!({"rules": "short"}), &json!({})] {
         let g = gate();
-        for answer in [&first, between, &first] {
-            let (told, call) = given(&g, "a", answer);
-            assert_eq!(&told, answer);
-            assert!(g.answered(call));
+        for (workspace, answer) in [("w1", &first), ("w1", between), ("w2", &first)] {
+            assert_eq!(&grounds(&g, workspace, answer), answer);
         }
-        let (told, _) = given(&g, "a", &first);
-        assert!(told["rules"].as_str().unwrap().contains("`w1`"), "{told}");
+        let told = grounds(&g, "w3", &first);
+        assert!(told["rules"].as_str().unwrap().contains("`w2`"), "{told}");
     }
 }
 
@@ -215,6 +216,122 @@ fn a_text_the_agent_was_since_sent_elsewhere_for_is_given_again() {
     assert!(told["rules"].as_str().unwrap().contains("`w2`"), "{told}");
     assert!(g.answered(call));
     assert_eq!(given(&g, "a", &first).0, first);
+}
+
+/// The gate, and the seconds by its clock, which stands still until a test
+/// moves it.
+fn clocked() -> (GroundFirst, Arc<AtomicI64>) {
+    let seconds = Arc::new(AtomicI64::new(1_000_000));
+    let clock = seconds.clone();
+    let g = gate().by_clock(move || clock.load(Ordering::SeqCst));
+    (g, seconds)
+}
+
+/// The agent `a` calls the first tool in `workspace`; what it is given.
+fn grounds(g: &GroundFirst, workspace: &str, answer: &Value) -> Value {
+    let (told, call) = given_in(workspace, g, "a", answer);
+    assert!(g.answered(call));
+    told
+}
+
+#[test]
+fn whoever_calls_it_again_in_a_workspace_is_given_every_text_whole() {
+    let (g, seconds) = clocked();
+    let answer = json!({"rules": "x".repeat(2000), "list": vec!["y"; 500]});
+    let changed = json!({"rules": "z".repeat(2000), "list": vec!["y"; 500]});
+    for (later, answer) in [(0, &answer), (0, &answer), (60, &changed), (3600, &changed)] {
+        seconds.fetch_add(later, Ordering::SeqCst);
+        assert_eq!(&grounds(&g, "w1", answer), answer);
+    }
+}
+
+#[test]
+fn each_round_through_the_workspaces_gives_a_text_once() {
+    let (g, seconds) = clocked();
+    let answer = json!({"rules": "x".repeat(2000)});
+    // A round an hour later, one at once, and each begun somewhere else.
+    let rounds = [
+        (0, ["w1", "w2", "w3", "w4"]),
+        (3600, ["w3", "w1", "w4", "w2"]),
+        (0, ["w2", "w4", "w1", "w3"]),
+    ];
+    for (later, round) in rounds {
+        seconds.fetch_add(later, Ordering::SeqCst);
+        assert_eq!(grounds(&g, round[0], &answer), answer, "{round:?}");
+        for workspace in &round[1..] {
+            seconds.fetch_add(60, Ordering::SeqCst);
+            let told = grounds(&g, workspace, &answer);
+            let instead = told["rules"].as_str().unwrap();
+            assert!(instead.starts_with("Unchanged"), "{round:?}: {told}");
+            assert!(instead.contains(&format!("`{}`", round[0])), "{told}");
+        }
+    }
+}
+
+#[test]
+fn a_text_counts_as_just_given_for_ten_minutes() {
+    let (g, seconds) = clocked();
+    let answer = json!({"rules": "x".repeat(2000)});
+    // The last one: a clock that was set back says nothing about how long ago.
+    let steps = [
+        ("w1", 0, true),
+        ("w2", 600, false),
+        ("w3", 1, true),
+        ("w4", 600, false),
+        ("w5", -1300, true),
+    ];
+    for (workspace, later, whole) in steps {
+        seconds.fetch_add(later, Ordering::SeqCst);
+        let told = grounds(&g, workspace, &answer);
+        assert_eq!(told == answer, whole, "{workspace}: {told}");
+    }
+}
+
+#[test]
+fn a_fixed_list_is_given_once_and_what_steers_an_agent_each_time() {
+    let (g, seconds) = clocked();
+    let list = |of: &str| json!(vec![of; 500]);
+    let answer = json!({
+        "resources": list("kind"),
+        "you": {"workspaces": list("place"), "rules": "x".repeat(2000)},
+        "governance": {"act_modes": list("act")},
+        "seat": {"working_set": {"items": list("item")}, "brief": "y".repeat(2000)},
+    });
+    assert_eq!(grounds(&g, "w1", &answer), answer);
+    for workspace in ["w1", "w1", "w2", "w1"] {
+        seconds.fetch_add(3600, Ordering::SeqCst);
+        let told = grounds(&g, workspace, &answer);
+        for fixed in ["/resources", "/you/workspaces", "/governance/act_modes"] {
+            let instead = told.pointer(fixed).unwrap().as_str().unwrap();
+            assert!(instead.starts_with("Unchanged"), "{fixed}: {instead}");
+            assert!(instead.contains("`w1`"), "{fixed}: {instead}");
+            assert!(!instead.contains(" ago"), "{fixed}: {instead}");
+        }
+        for steers in ["/you/rules", "/seat/working_set/items", "/seat/brief"] {
+            assert_eq!(told.pointer(steers), answer.pointer(steers), "{steers}");
+        }
+    }
+    // One that changed comes whole, and after a compaction all of them do.
+    let mut changed = answer.clone();
+    changed["resources"] = list("another kind");
+    let told = grounds(&g, "w1", &changed);
+    assert_eq!(told["resources"], changed["resources"]);
+    g.compacted("a");
+    assert_eq!(grounds(&g, "w1", &changed), changed);
+}
+
+#[test]
+fn an_answer_left_half_read_is_not_taken_up_again_much_later() {
+    let (g, seconds) = clocked();
+    let g = g.in_parts(4000);
+    let answer = json!({"content": [{"type": "text", "text": "Rules. ".repeat(2000)}]});
+    let part = g.first_part(g.started("a", Some("w1")), &answer).unwrap();
+    let again = || g.step("a", Some("w1"), &json!({})).unwrap();
+    seconds.fetch_add(600, Ordering::SeqCst);
+    assert_eq!(again(), Some(part));
+    // None: the server is asked again.
+    seconds.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(again(), None);
 }
 
 #[test]

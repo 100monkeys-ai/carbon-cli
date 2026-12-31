@@ -6,9 +6,13 @@
 //! The tool that comes first is named by whoever starts this program, as are
 //! the few tools that are let through before it. Without one, nothing is held.
 //!
-//! Much of what that tool answers is the same in every workspace. An agent is
-//! given each long text once, and all of them again after a compaction. This
-//! program goes by what it has given the agent, never by what the agent says.
+//! An agent that calls that tool again in a workspace is given every text
+//! whole, so that the text stands near its work and not far behind it. Much of
+//! the answer is the same in every workspace, though. So an agent that goes
+//! through several is spared a long text that the answer for another one gave it
+//! minutes ago. Three fixed lists that steer nobody are given once, and again
+//! when they change. This program goes by what it has given the agent, never by
+//! what the agent says.
 //!
 //! Where the harness may cut a long answer without a word, the answer is given
 //! in parts ([`crate::in_parts`]), and counts once every part has been read.
@@ -43,6 +47,26 @@ const CODE: &str = "code";
 
 /// A text or a list shorter than this many bytes is always given.
 const LONG: usize = 1000;
+
+/// Where the lists stand that hardly ever change and steer nobody: the
+/// workspaces in reach, the kinds of resources and how each act is done. All
+/// else steers an agent, or may.
+const FIXED: [&[&str]; 3] = [
+    &["you", "workspaces"],
+    &["resources"],
+    &["governance", "act_modes"],
+];
+
+/// How many seconds a text counts as just given: long enough to go through
+/// several workspaces, and far less than a server waits before it asks an agent
+/// to read again.
+const JUST_NOW: i64 = 600;
+
+/// Whether `at` was just now. A time still to come was not: the clock was set
+/// back, and nobody knows how long ago it was.
+fn is_just_now(at: i64, now: i64) -> bool {
+    (0..=JUST_NOW).contains(&(now - at))
+}
 
 /// Tells a text from every other, and from the same one in another place.
 type Print = [u8; 32];
@@ -108,8 +132,21 @@ pub struct Started {
     agent: String,
     workspace: Option<String>,
     compactions: u64,
-    /// The long texts the agent has from this workspace once it is answered.
-    has: HashSet<Print>,
+    /// When it was made, by the gate's clock.
+    at: i64,
+    /// The long texts its answer gives whole, and the fixed lists it leaves
+    /// out because the answer before it gave them.
+    gives: HashSet<Print>,
+}
+
+/// The latest answer an agent has for a workspace.
+struct Given {
+    /// When it was asked for.
+    at: i64,
+    /// Its place among all the answers the agent was given, from 1 on.
+    nth: u64,
+    /// The long texts the agent has from it ([`Started::gives`]).
+    texts: HashSet<Print>,
 }
 
 /// An answer an agent is given in parts.
@@ -126,10 +163,11 @@ struct Read {
     now: HashSet<Option<String>>,
     /// What it had read before its context was compacted, and not again since.
     lost: HashSet<Option<String>>,
-    /// The long texts in its context that still hold: those of the latest
-    /// answer for each workspace. One given before that and changed since is
-    /// not among them, though the agent can still see it.
-    texts: HashMap<Option<String>, HashSet<Print>>,
+    /// The latest answer for each workspace. A text given before that and
+    /// changed since is not among them, though the agent can still see it.
+    given: HashMap<Option<String>, Given>,
+    /// How many answers it was given.
+    answers: u64,
     /// The latest answer for each workspace, where it is given in parts.
     parts: HashMap<Option<String>, Reading>,
     compactions: u64,
@@ -142,17 +180,27 @@ impl Read {
         if self.compactions != call.compactions {
             return false;
         }
-        self.texts.insert(call.workspace.clone(), call.has);
+        self.answers += 1;
+        let given = Given {
+            at: call.at,
+            nth: self.answers,
+            texts: call.gives,
+        };
+        self.given.insert(call.workspace.clone(), given);
         self.lost.remove(&call.workspace);
         self.now.insert(call.workspace);
         true
     }
 }
 
+/// Tells the time, in seconds.
+type Clock = Box<dyn Fn() -> i64 + Send + Sync>;
+
 /// What each agent has read, and what is held until it has.
 pub struct GroundFirst {
     first: Option<String>,
     before: Vec<String>,
+    clock: Clock,
     /// The most bytes in a part, where the first tool's answer is given in
     /// parts.
     part: Option<usize>,
@@ -204,8 +252,17 @@ impl GroundFirst {
         Self {
             first,
             before,
+            clock: Box::new(crate::oauth::now),
             part: None,
             agents: Mutex::default(),
+        }
+    }
+
+    /// The same, with another clock than the system's.
+    pub fn by_clock(self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        Self {
+            clock: Box::new(clock),
+            ..self
         }
     }
 
@@ -280,7 +337,7 @@ impl GroundFirst {
         let takes = tool.pointer_mut("/inputSchema/properties");
         if let Some(takes) = takes.and_then(Value::as_object_mut) {
             takes.retain(|name, _| KEPT_ARGUMENTS.contains(&name.as_str()));
-            let about = "Give me every text whole, also one I was given before. Only when you no longer have it: after a compaction you get all of them by yourself.";
+            let about = "Give me every text whole, also one I was given before. Only when you no longer have it.";
             takes.insert(
                 WHOLE.into(),
                 json!({"type": "boolean", "description": about}),
@@ -328,6 +385,7 @@ impl GroundFirst {
         if starts && sent[WHOLE] == true {
             return Ok(None);
         }
+        let now = (self.clock)();
         let mut agents = self.agents();
         let read = agents.entry(agent.to_string()).or_default();
         let Some(reading) = read.parts.get_mut(&workspace.map(str::to_owned)) else {
@@ -338,7 +396,9 @@ impl GroundFirst {
                 "Refused: there is no part of this answer in your context, so call `{first}` without `{PART}` and `{CODE}` to begin with the first."
             ));
         };
-        if starts && part.is_none() && reading.parts.are_read() {
+        // Read to its end, or begun too long ago to go on with.
+        let is_over = |call: &Started| !is_just_now(call.at, now);
+        if starts && part.is_none() && reading.call.as_ref().is_none_or(is_over) {
             return Ok(None);
         }
         let said = reading.parts.step(part, code.as_deref())?;
@@ -371,34 +431,44 @@ impl GroundFirst {
         Ok(part)
     }
 
-    /// Takes out of the answer to `call` each long text the agent has in its
-    /// context, unless it wants the `whole`, and says so in its place. An
-    /// answer that is no JSON stays as it is.
+    /// Takes out of the answer to `call` each long text that the answer for
+    /// another workspace gave the agent just now, unless it wants the `whole`,
+    /// and says so in its place. What was given before the agent last had an
+    /// answer for this workspace does not count: whoever calls again gets it
+    /// all. Only a [`FIXED`] list is left out whenever the agent was given it.
+    /// An answer that is no JSON stays as it is.
     pub fn once(&self, call: &mut Started, answer: &mut Value, whole: bool) {
+        let now = (self.clock)();
         let agents = self.agents();
-        let has = agents
+        let read = agents
             .get(&call.agent)
-            .filter(|read| !whole && read.compactions == call.compactions)
-            .map(|read| &read.texts);
-        let (from, now_has) = (&call.workspace, &mut call.has);
+            .filter(|read| !whole && read.compactions == call.compactions);
+        let last = read.and_then(|read| read.given.get(&call.workspace));
+        let last = last.map_or(0, |given| given.nth);
+        let (own, gives) = (&call.workspace, &mut call.gives);
         let mut each = |place: &[String], text: &mut Value| {
             let print: Print = Sha256::digest(json!([place, text]).to_string()).into();
-            let holds = |of: &&Option<String>| has.is_some_and(|has| has[*of].contains(&print));
-            let own = has.and_then(|has| has.get_key_value(from));
-            let own = own.map(|(of, _)| of).filter(holds);
-            let given = own.or_else(|| has?.keys().find(holds));
-            if given.is_none() || own.is_some() {
-                now_has.insert(print);
-            }
-            let Some(given) = given else {
+            let is_fixed = text.is_array() && FIXED.iter().any(|fixed| place == *fixed);
+            let counts = |given: &Given| {
+                let is_new = given.nth > last && is_just_now(given.at, now);
+                (is_fixed || is_new) && given.texts.contains(&print)
+            };
+            let from = read.and_then(|read| read.given.iter().find(|(_, given)| counts(given)));
+            let Some((from, _)) = from else {
+                gives.insert(print);
                 return false;
             };
-            let with = match given {
+            if from == own {
+                // This answer takes the place of the one that gave it.
+                gives.insert(print);
+            }
+            let when = if is_fixed { "" } else { " minutes ago" };
+            let with = match from {
                 Some(workspace) => format!("the answer for the workspace `{workspace}`"),
                 None => "an earlier answer".into(),
             };
             *text = json!(format!(
-                "Unchanged: word for word what you were given with {with}, and your context was not compacted since. If you no longer have it, call this again with `{WHOLE}` set to true."
+                "Unchanged: word for word what you were given with {with}{when}. If you no longer have it, call this again with `{WHOLE}` set to true."
             ));
             true
         };
@@ -421,7 +491,8 @@ impl GroundFirst {
             agent: agent.to_string(),
             workspace: workspace.map(str::to_owned),
             compactions: self.agents().get(agent).map_or(0, |r| r.compactions),
-            has: HashSet::new(),
+            at: (self.clock)(),
+            gives: HashSet::new(),
         }
     }
 
@@ -438,7 +509,7 @@ impl GroundFirst {
         let mut agents = self.agents();
         let read = agents.entry(agent.to_string()).or_default();
         read.compactions += 1;
-        read.texts.clear();
+        read.given.clear();
         read.parts.clear();
         let gone = std::mem::take(&mut read.now);
         read.lost.extend(gone);

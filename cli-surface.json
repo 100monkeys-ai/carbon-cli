@@ -1988,7 +1988,8 @@
       "command": "carbon mcp",
       "subcommands": [
         "proxy",
-        "caller"
+        "caller",
+        "clear-copies"
       ]
     },
     {
@@ -2087,6 +2088,19 @@
       ],
       "command": "carbon mcp caller",
       "json": "none",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--folder",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon mcp clear-copies",
+      "json": "fields:folder,deleted,failed",
       "json_checked": false
     },
     {

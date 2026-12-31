@@ -8,10 +8,11 @@
 //! a call whose agent is not certain is refused.
 //!
 //! What the server asks of an agent stays the agent's to do. This program
-//! hands every text on whole, a long one of what comes first only once until
-//! the agent's context is compacted, and holds an agent's calls back until the
-//! agent has read what comes first ([`crate::ground_first`]). It never reads,
-//! acknowledges or answers anything in the agent's place.
+//! hands every text on whole, but for a long one of what comes first that the
+//! agent was given minutes ago for another workspace and a few fixed lists it
+//! has, and holds an agent's calls back until the agent has read what comes first
+//! ([`crate::ground_first`]). It never reads, acknowledges or answers anything
+//! in the agent's place.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -33,6 +34,7 @@ use crate::ground_first::{self, GroundFirst, Started, WHOLE};
 use crate::mcp::{self, McpClient, McpError};
 use crate::own_run::Run;
 use crate::own_tools::{self, OwnTools};
+use crate::short_answers;
 
 /// Where Claude Code puts the id of a tool call, in the call's `_meta`.
 const CALL_ID: &str = "claudecode/toolUseId";
@@ -49,9 +51,12 @@ const CODEX_THREAD: &str = "threadId";
 const CODEX_SESSION: &str = "sessionId";
 
 /// What only the harness's hooks call: which agent makes a call, that a helper
-/// started, and that an agent's context was compacted. They are listed
-/// nowhere, and an agent that calls one is told there is no such tool.
-const FOR_HOOKS: [&str; 3] = ["name_caller", "helper_started", "compacted"];
+/// started or has finished, and that an agent's context was compacted. They are
+/// listed nowhere, and an agent that calls one is told there is no such tool.
+const FOR_HOOKS: [&str; 4] = ["name_caller", "helper_started", "helper_ended", "compacted"];
+
+/// Told once to a helper that goes on after its end.
+const COPIES_GONE: &str = "The copies of code you made were deleted when you finished, so make a new one if you still need it.";
 
 /// The server's tools no agent is offered, beside all of `tokens`: one moves a
 /// pointer that every agent shares, one spends a person's grant, and one gives
@@ -491,6 +496,12 @@ impl Proxy {
             .clone()
     }
 
+    /// The name of a helper's sessions, which its copies note too. None for a
+    /// main agent, which ends with this program.
+    fn helper(&self, agent: &Agent) -> Option<String> {
+        agent.id.as_ref().map(|_| self.run.helper(&key(agent)))
+    }
+
     /// The place of an agent that names the `seat` it is on: under the profile
     /// of that name. An agent with a session keeps the seat it has.
     async fn place_on(&self, agent: &Agent, seat: &str) -> Result<Rc<Place>> {
@@ -596,12 +607,16 @@ impl Proxy {
             let name = tool["name"].as_str().unwrap_or_default().to_string();
             let form = one_form(&name);
             has_runs |= runs.as_ref() == Some(&form);
+            let has_short = short_answers::has_one(tool);
             if self.gate.is_first(&name) {
                 tell(tool, WHOLE_ANSWER.0, json!(WHOLE_ANSWER.1));
                 GroundFirst::described(tool);
                 if self.gate.gives_parts() {
                     GroundFirst::described_in_parts(tool);
                 }
+            }
+            if has_short {
+                short_answers::described(tool);
             }
             if self.ask && LANDING.contains(&form.as_str()) {
                 tell(tool, ASK_THE_PERSON, json!(true));
@@ -652,10 +667,15 @@ impl Proxy {
         }
     }
 
-    fn hook(&self, tool: &str, said: &Value) -> Result<()> {
+    async fn hook(&self, tool: &str, said: &Value) -> Result<()> {
         match tool {
             "name_caller" => self.owners.name(said, None)?,
             "helper_started" => self.owners.helper_started(said, None)?,
+            "helper_ended" => {
+                let agent = self.helper(&Agent::reported(said)?);
+                let agent = agent.ok_or(Refusal::HookSaidTooLittle)?;
+                self.own.agent_ended(&agent).await?;
+            }
             _ => self.gate.compacted(&key(&Agent::reported(said)?)),
         }
         Ok(())
@@ -670,7 +690,10 @@ impl Proxy {
                 self.send(place, |open| async move {
                     let client = open.client.clone();
                     match tool {
-                        own_tools::MATERIALIZE => self.own.materialize(client, arguments).await,
+                        own_tools::MATERIALIZE => {
+                            let agent = &place.session;
+                            self.own.materialize(client, agent, arguments).await
+                        }
                         own_tools::PATCH => self.own.patch(client, arguments).await,
                         own_tools::LAND => self.own.land(client, arguments).await,
                         own_tools::PUBLISH => self.own.publish(client, arguments).await,
@@ -705,9 +728,23 @@ impl Proxy {
         Ok(named.agent)
     }
 
+    /// Hands a call on to the server, and its answer back as it came.
+    async fn forward(&self, place: &Place, tool: &str, arguments: &Value) -> Result<Value> {
+        self.send(place, |open| {
+            let arguments = arguments.clone();
+            async move { anyhow::Ok(open.client.forward(tool, arguments).await?) }
+        })
+        .await
+    }
+
     /// One tool call. With the answer to what comes first, the note that the
-    /// agent has it, to be given once it is on its way.
-    async fn call(&self, params: &Value) -> Result<(Value, Option<Started>)> {
+    /// agent has it, to be given once it is on its way. `helper` is set as soon
+    /// as it is known that a helper made the call, and which.
+    async fn call(
+        &self,
+        params: &Value,
+        helper: &mut Option<String>,
+    ) -> Result<(Value, Option<Started>)> {
         let tool = params["name"].as_str().unwrap_or_default();
         let mut sent = params["arguments"].clone();
         let agent = if let Some(folder) = &self.tickets {
@@ -715,7 +752,7 @@ impl Proxy {
         } else {
             let id = self.harness.call_id(params);
             if id.is_none() && FOR_HOOKS.contains(&tool) {
-                self.hook(tool, &self.harness.said(params)?)?;
+                self.hook(tool, &self.harness.said(params)?).await?;
                 let done = json!({"content": [{"type": "text", "text": "{}"}]});
                 return Ok((done, None));
             }
@@ -723,6 +760,7 @@ impl Proxy {
             self.harness.confirm(params, &agent)?;
             agent
         };
+        *helper = self.helper(&agent);
         let sent = &sent;
 
         let tools = self.tools(false).await?;
@@ -787,14 +825,16 @@ impl Proxy {
         let mut started = None;
         if self.gate.is_first(tool) {
             arguments = GroundFirst::arguments(&arguments);
+            short_answers::keep(described, sent, sent[WHOLE] == true, &mut arguments);
             started = Some(self.gate.started(&agent, workspace.as_deref()));
         }
-        let mut answer = self
-            .send(&place, |open| {
-                let arguments = arguments.clone();
-                async move { anyhow::Ok(open.client.forward(tool, arguments).await?) }
-            })
-            .await?;
+        let asked = short_answers::ask(described, &mut arguments);
+        let mut answer = self.forward(&place, tool, &arguments).await;
+        if asked && answer.as_ref().is_err_and(short_answers::is_unknown) {
+            short_answers::take_back(&mut arguments);
+            answer = self.forward(&place, tool, &arguments).await;
+        }
+        let mut answer = answer?;
         // An error, or a notice in place of the text, is not the text.
         let is_the_text = mcp::parse_tool_result(tool, answer.clone()).is_ok();
         let mut started = started.filter(|_| is_the_text);
@@ -822,6 +862,7 @@ impl Proxy {
             self.speaks_newest.set(true);
         }
         let mut read = None;
+        let mut lost = None;
         let answer = match method {
             _ if revision.is_some_and(|r| !spoken().contains(&r)) => {
                 Err((UNSUPPORTED_PROTOCOL, "Unsupported protocol version".into()))
@@ -830,13 +871,24 @@ impl Proxy {
             "server/discover" => Ok(discovered()),
             "ping" if !is_newest => Ok(json!({})),
             "tools/list" => Ok(self.listed().await),
-            "tools/call" => Ok(match self.call(params).await {
-                Ok((answer, started)) => {
-                    read = started;
-                    answer
+            "tools/call" => {
+                let mut helper = None;
+                let mut answer = match self.call(params, &mut helper).await {
+                    Ok((answer, started)) => {
+                        read = started;
+                        answer
+                    }
+                    Err(e) => refusal(&e),
+                };
+                let content = answer.get_mut("content");
+                if let Some(content) = content.and_then(Value::as_array_mut) {
+                    lost = helper.filter(|helper| self.own.take_loss(helper));
+                    if lost.is_some() {
+                        content.push(json!({"type": "text", "text": COPIES_GONE}));
+                    }
                 }
-                Err(e) => refusal(&e),
-            }),
+                Ok(answer)
+            }
             other => Err((-32601, format!("there is no method `{other}` here"))),
         };
         let line = match answer {
@@ -858,6 +910,9 @@ impl Proxy {
         let given_up = self.under_way.borrow_mut().remove(&id.to_string());
         if given_up == Some(true) {
             // Nobody reads this answer any more, so nobody has read the text.
+            if let Some(helper) = lost {
+                self.own.put_back_loss(helper);
+            }
             return;
         }
         // Counted before it is written: the agent's next call may come as
@@ -938,8 +993,8 @@ async fn told_to_stop() {
 }
 
 /// Serves the harness on stdin and stdout until it goes or tells this program
-/// to stop; the sessions are then ended with `release`. Requests are answered
-/// side by side.
+/// to stop; the sessions are then ended with `release`, and the agents' copies
+/// of code deleted. Requests are answered side by side.
 pub async fn serve(
     profiles: Profiles,
     gate: GroundFirst,
@@ -971,6 +1026,11 @@ pub async fn serve(
     });
     LocalSet::new()
         .run_until(async move {
+            // Beside the calls: a harness does not wait long for its tools.
+            let starting = proxy.clone();
+            tokio::task::spawn_local(async move {
+                let _ = starting.own.clear_left_over().await;
+            });
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             let mut running = JoinSet::new();
             let stop = told_to_stop();
@@ -1011,7 +1071,9 @@ pub async fn serve(
                 }
             }
             running.shutdown().await;
-            proxy.release().await;
+            // What is not deleted before the harness kills this program, the
+            // next one deletes.
+            let (_, _) = tokio::join!(proxy.release(), proxy.own.end());
             anyhow::Ok(())
         })
         .await

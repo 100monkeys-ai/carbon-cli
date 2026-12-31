@@ -77,6 +77,8 @@ pub struct Options {
     /// symlink that leads out of it is written; the report names each one left
     /// out.
     pub for_agents: bool,
+    /// Whose the copy is, noted in its marker.
+    pub owner: Option<crate::marker::Owner>,
 }
 
 impl Default for Options {
@@ -87,6 +89,7 @@ impl Default for Options {
             concurrency: 8,
             marker: true,
             for_agents: false,
+            owner: None,
         }
     }
 }
@@ -797,6 +800,7 @@ fn write_marker(
             .manifest_verified
             .then(|| report.manifest_sha256.clone()),
         for_agents: opts.for_agents,
+        owner: opts.owner.clone(),
         entries,
         submodules,
     };

@@ -226,13 +226,21 @@ did what:
 - `--first <tool>` holds an agent's calls until it has called that tool in the
   workspace, and again after its context was compacted. The program never calls
   it, and never answers a notice, in the agent's place.
-- Much of what that tool answers is the same in every workspace. An agent is
-  given each long text once, and all of them again after a compaction or when it
-  asks with `whole`. The program goes by what it gave the agent, never by what
-  the agent says it has read.
+- An agent that calls that tool again in a workspace, for example because the
+  server asks for it, is given every text whole. Much of the answer is the same
+  in every workspace, though. So an agent that goes from one workspace to the
+  next is spared a long text that the answer for another one gave it in the last
+  ten minutes. Three fixed lists are given once, and again when they change: the
+  workspaces in reach, the kinds of resources and how each act is done. With
+  `whole` the agent gets everything, and after a compaction nothing counts as
+  given. The program goes by what it gave the agent, never by what the agent says
+  it has read.
 - Where the server's tools can't be had, for example because a profile has no
   seat, the harness still gets the tool of `--first`. It says what is missing,
   and so does every call. Once the tools can be had, the harness is told.
+- Where the server lists a short answer for a tool, agents get it without asking:
+  this program sets the tool's argument `answer` to `short`. An agent that needs
+  the rest sets it to `whole`. A server that lists none is called as before.
 - No agent is offered a tool that makes or ends tokens.
 - Agents get tools of this program's own. `materialize` writes a read-only copy
   of a code tree, or of a lane up to a checkpoint, into the folder of `--folder`,
@@ -242,6 +250,17 @@ did what:
 - These tools touch no file outside that folder. A link that leads out of a copy
   is not written, and a copy you made yourself is never discarded. `patch` takes
   new files from the folder, but none of a copy.
+- A copy notes the agent that made it and the program it was made through. When
+  a hook reports that a helper has finished, the helper's copies are deleted; one
+  that goes on afterwards is told so once. When the program ends, all copies made
+  through it go. After a crash the next program deletes them when it starts, and
+  `carbon mcp clear-copies` does the same by hand. The copies of a program that
+  still runs stay, and so does a copy that notes no owner.
+- Give each computer a folder for copies of its own. On a shared or network
+  folder, a program may not see that one on another computer still runs, and then
+  deletes its copies.
+- Clearing the chat, as with `/clear`, deletes no copies. Those of helpers from
+  before it may stay until the program ends.
 - The harness asks you before a call lands code, reviews, approves, cuts,
   renders, pushes, publishes a site, or starts or resumes a pipeline. A call that
   would land code without a lane is refused. `--ask false` switches both off.

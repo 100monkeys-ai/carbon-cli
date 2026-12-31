@@ -61,6 +61,10 @@ pub struct Marker {
     /// (Carbon Forge ADR-0249 D5).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_agents: bool,
+    /// Whose the copy is, where it is deleted when they end
+    /// ([`crate::copies`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Owner>,
     /// Entry path to the SHA-256 of its bytes as read (or as this CLI last wrote it).
     pub entries: BTreeMap<String, String>,
     /// Entry path to the submodule link (mode 160000) read there, or written
@@ -68,6 +72,16 @@ pub struct Marker {
     /// kept apart from `entries`; a path is in at most one of the two.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub submodules: BTreeMap<String, Submodule>,
+}
+
+/// The agent that made a copy, and the running program it was made through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    /// The program, by the name of its file in the folder for copies.
+    pub program: String,
+    /// The agent, by the name its sessions go by. A session is renewed while
+    /// its agent goes on working, and the name stays.
+    pub agent: String,
 }
 
 /// A submodule link as the marker remembers it.
@@ -304,6 +318,7 @@ mod tests {
             composition_hash: None,
             manifest_sha256: None,
             for_agents: false,
+            owner: None,
             entries: BTreeMap::from([("src/a.rs".to_string(), "aa".repeat(32))]),
             submodules: BTreeMap::new(),
         }
