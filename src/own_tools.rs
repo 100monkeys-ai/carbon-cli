@@ -266,7 +266,7 @@ impl OwnTools {
             "replace_all": {"type": "boolean"},
             "content_text": text("upsert: the file's whole text."),
             "from_file": text("upsert, in place of `content_text`: a file in the folder for copies, by its path there."),
-            "replaces": text("upsert over a file that is there: `generated`, `vendored` or `rewrite`."),
+            "replaces": text("upsert over a file that is there, or patch of all its lines: `generated`, `vendored` or `rewrite`."),
             "to_path": text("move: the new path."),
             "mode": text("The file's git mode, such as 100755."),
         });

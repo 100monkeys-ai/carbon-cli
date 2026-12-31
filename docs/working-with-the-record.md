@@ -103,6 +103,12 @@ The resolution is refused when the trunk changed an entry it writes after
 entries. A server older than Carbon MCP API 3.6.0 takes no `--drop`, and keeps
 only the entries a resolution names.
 
+Where the resolution replaces the whole text of a file, `--replaces
+<path>=<reason>` says why, with the reasons of [`carbon
+patch`](#edit-in-place-a-whole-file-write-names-its-base-and-says-why). A file
+the old patch had already replaced keeps the reason given there. A server that
+does not take the reason is not sent it.
+
 ### Land what you tested
 
 Because a lane's view is live, the trunk can move under it between the build

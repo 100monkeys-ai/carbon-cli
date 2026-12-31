@@ -88,6 +88,19 @@ pub fn parse_mode(spec: &str) -> Result<(String, String)> {
     }
 }
 
+/// `<entry_path>=<reason>` for `carbon lane resolve --replaces`: why the
+/// entry's whole text is replaced (carbon-scm ADR-0017 D2, N4).
+pub fn parse_replaces(spec: &str) -> Result<(String, String)> {
+    match spec.rsplit_once('=') {
+        Some((path, reason))
+            if matches!(reason, "generated" | "vendored" | "rewrite") && !path.is_empty() =>
+        {
+            Ok((path.to_string(), reason.to_string()))
+        }
+        _ => bail!("--replaces takes <entry_path>=<generated|vendored|rewrite>, not `{spec}`"),
+    }
+}
+
 fn values_with_indices<'a>(m: &'a ArgMatches, id: &str) -> Vec<(usize, &'a String)> {
     match (m.indices_of(id), m.get_many::<String>(id)) {
         (Some(idx), Some(vals)) => idx.zip(vals).collect(),

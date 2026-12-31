@@ -5375,6 +5375,128 @@ async fn lane_resolve_sends_a_tree_resolution() {
     );
 }
 
+/// carbon-scm ADR-0017 N4: `--replaces PATH=REASON` puts the reason on the
+/// entry it names, an upsert or each substitution of that file, and on no
+/// other. A path no --replace or --upsert writes and a reason D2 does not
+/// name are refused before any call.
+#[tokio::test]
+async fn lane_resolve_says_why_an_entry_is_replaced_whole() {
+    let mut tools = CARBON_TOOLS.to_vec();
+    tools.push("lanes.resolve");
+    let replaces = json!({"type": "string", "enum": ["generated", "vendored", "rewrite"]});
+    let mock = Mock::builder()
+        .tools(&tools)
+        .schema(
+            "lanes.resolve",
+            json!({"type": "object", "properties": {
+                "upserts": {"type": "array", "items": {"type": "object", "properties": {
+                    "path": {"type": "string"}, "replaces": replaces
+                }}},
+                "patches": {"type": "array", "items": {"type": "object", "properties": {
+                    "entry_path": {"type": "string"}, "replaces": replaces
+                }}}
+            }}),
+        )
+        .start(|_, _| {
+            handler(|name, args| match name {
+                "blobs.put" => Reply::Json(json!({"sha256": args["sha256"]})),
+                _ => Reply::Json(json!({"tool": name, "arguments": args})),
+            })
+        })
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("lock.json");
+    std::fs::write(&file, "{}\n").unwrap();
+    let lock = format!("lock.json=@{}", file.display());
+    let new = format!("new.json=@{}", file.display());
+    let base = [
+        "-w",
+        "ws",
+        "lane",
+        "resolve",
+        "6f1c2f0e-6b1e-4c39-9a51-3a0f5f0f2a11",
+        "--computed-against",
+        "8188",
+        "--note",
+        "n",
+        "--replace",
+        "src/lib.rs",
+        "--old",
+        "fn x",
+        "--new",
+        "fn y",
+        "--upsert",
+        &lock,
+        "--upsert",
+        &new,
+    ];
+
+    let mut argv = base.to_vec();
+    argv.extend([
+        "--replaces",
+        "lock.json=generated",
+        "--replaces",
+        "src/lib.rs=rewrite",
+    ]);
+    let r = carbon(&mock.url, &argv, &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    let (tool, sent) = calls.last().unwrap();
+    assert_eq!(tool, "lanes.resolve");
+    assert_eq!(sent["upserts"][0]["replaces"], "generated");
+    assert!(sent["upserts"][1].get("replaces").is_none(), "{sent}");
+    assert_eq!(sent["patches"][0]["replaces"], "rewrite");
+
+    for (spec, says) in [
+        ("other.json=generated", "--replaces other.json"),
+        ("lock.json=because", "generated|vendored|rewrite"),
+    ] {
+        let mut argv = base.to_vec();
+        argv.extend(["--replaces", spec]);
+        let r = carbon(&mock.url, &argv, &[]).await;
+        assert_ne!(r.code, 0, "{spec} was sent");
+        assert!(r.stderr.contains(says), "{}", r.stderr);
+        assert_eq!(mock.tool_calls().len(), calls.len(), "nothing more is sent");
+    }
+}
+
+/// A server whose `lanes.resolve` declares no `replaces` would refuse the
+/// field, so it is not sent it.
+#[tokio::test]
+async fn lane_resolve_sends_no_replaces_to_a_server_that_does_not_declare_it() {
+    let mut tools = CARBON_TOOLS.to_vec();
+    tools.push("lanes.resolve");
+    let mock = Mock::builder().tools(&tools).start(|_, _| echo()).await;
+    let r = carbon(
+        &mock.url,
+        &[
+            "-w",
+            "ws",
+            "lane",
+            "resolve",
+            "6f1c2f0e-6b1e-4c39-9a51-3a0f5f0f2a11",
+            "--computed-against",
+            "8188",
+            "--note",
+            "n",
+            "--replace",
+            "src/lib.rs",
+            "--old",
+            "fn x",
+            "--new",
+            "fn y",
+            "--replaces",
+            "src/lib.rs=rewrite",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    let (_, sent) = calls.last().unwrap();
+    assert!(sent["patches"][0].get("replaces").is_none(), "{sent}");
+}
+
 /// `--computed-against none` sends null, for a file the trunk held none of;
 /// a resolution that names nothing is refused before any call.
 #[tokio::test]

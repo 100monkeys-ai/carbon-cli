@@ -590,6 +590,7 @@ Options:
 - `--new <NEW>`: The text --replace writes
 - `--upsert <PATH=@FILE>`: Write an entry from a file's bytes, stored as a blob first: <entry_path>=@<file> (repeatable)
 - `--mode <PATH=MODE>`: The mode of an upserted entry: <entry_path>=<100644|100755|120000>
+- `--replaces <PATH=REASON>`: Why an entry's whole text is replaced: <entry_path>=<generated|vendored|rewrite> (repeatable). The server asks for it where the resolution replaces a text file whole that the patch had not already replaced (carbon-scm ADR-0017 N4)
 - `--remove <PATH>`: Remove an entry (repeatable)
 - `--drop <PATH>`: Take an entry the patch writes out of it (repeatable)
 - `--idempotency-key <IDEMPOTENCY_KEY>`: Retry key: a repeat with the same arguments answers the first result

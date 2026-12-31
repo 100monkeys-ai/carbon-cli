@@ -959,6 +959,12 @@ pub enum LaneCmd {
         /// The mode of an upserted entry: <entry_path>=<100644|100755|120000>.
         #[arg(long = "mode", value_name = "PATH=MODE")]
         mode: Vec<String>,
+        /// Why an entry's whole text is replaced:
+        /// <entry_path>=<generated|vendored|rewrite> (repeatable). The server
+        /// asks for it where the resolution replaces a text file whole that
+        /// the patch had not already replaced (carbon-scm ADR-0017 N4).
+        #[arg(long = "replaces", value_name = "PATH=REASON")]
+        replaces: Vec<String>,
         /// Remove an entry (repeatable).
         #[arg(long = "remove", value_name = "PATH")]
         remove: Vec<String>,
@@ -4171,6 +4177,7 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
             new,
             upsert,
             mode,
+            replaces,
             remove,
             drop,
             idempotency_key,
@@ -4188,12 +4195,25 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
             if old.len() != replace.len() || new.len() != replace.len() {
                 bail!("each --replace takes one --old and one --new");
             }
-            let patches: Vec<Value> = replace
+            let mut patches: Vec<Value> = replace
                 .iter()
                 .zip(&old)
                 .zip(&new)
                 .map(|((p, o), n)| json!({"entry_path": p, "old_string": o, "new_string": n}))
                 .collect();
+            // Checked before a blob is stored.
+            let mut reasons = BTreeMap::new();
+            for spec in &replaces {
+                let (p, reason) = patch::parse_replaces(spec)?;
+                let written = replace.contains(&p)
+                    || upsert
+                        .iter()
+                        .any(|u| u.split_once("=@").is_some_and(|(path, _)| path == p));
+                if !written {
+                    bail!("--replaces {p}: no --replace or --upsert writes it");
+                }
+                reasons.insert(p, reason);
+            }
             let mut modes = BTreeMap::new();
             for spec in &mode {
                 let (p, m) = patch::parse_mode(spec)?;
@@ -4217,6 +4237,24 @@ async fn lane_cmd(ctx: &Ctx, cmd: LaneCmd) -> Result<ExitCode> {
             }
             if let Some(p) = modes.keys().next() {
                 bail!("--mode {p}: no --upsert writes it");
+            }
+            // A server that does not declare the field would refuse it.
+            for (list, entries, key) in [
+                ("patches", &mut patches, "entry_path"),
+                ("upserts", &mut upserts, "path"),
+            ] {
+                let field = format!("/properties/{list}/items/properties");
+                if reasons.is_empty()
+                    || !server_declares(&s, "lanes.resolve", &field, "replaces").await
+                {
+                    continue;
+                }
+                for entry in entries.iter_mut() {
+                    let reason = entry[key].as_str().and_then(|p| reasons.get(p)).cloned();
+                    if let Some(reason) = reason {
+                        entry["replaces"] = json!(reason);
+                    }
+                }
             }
             if patches.is_empty() && upserts.is_empty() && remove.is_empty() && drop.is_empty() {
                 bail!("the resolution names nothing: pass --replace, --upsert, --remove or --drop");
