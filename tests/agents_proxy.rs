@@ -1894,6 +1894,73 @@ async fn a_list_that_did_not_change_is_not_announced() {
     assert!(!h.wrote.contains("list_changed"), "{}", h.wrote);
 }
 
+/// A harness shows all its agents one list, that of the main agent's seat. A
+/// helper on a seat with fewer tools was told that a tool it sees is unknown.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_told_when_its_own_seat_lacks_a_tool_of_the_list() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let args = ["--helpers", "hand", "--folder", &folder];
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let listed = h.ask("tools/list", json!({})).await;
+    // The main agent has the first token, the helper the second.
+    let withheld = ["pipelines.runs", "trees.materialize"];
+    mock.changes.withhold("exch_2", &withheld);
+
+    let runs = |_: &str| json!({"workspace": "w-5"});
+    let copy = |name: &str| json!({"workspace": "w-5", "tree": "repos/x", "name": name});
+    let cases: [(&str, &dyn Fn(&str) -> Value, &str); 2] = [
+        ("pipelines.runs", &runs, "pipelines.runs"),
+        // One of the program's own, which calls the server's.
+        ("materialize", &copy, "trees.materialize"),
+    ];
+    for (tool, arguments, lacks) in cases {
+        assert!(names(&listed).contains(&tool), "{listed}");
+        let answer = h.call("a1", tool, arguments("of-a1")).await;
+        assert!(is_refused(&answer), "{answer}");
+        let said = text(&answer);
+        // The tool, both profiles, and the grant a person would change.
+        for part in ["`lead`", "`hand`", HAND, &format!("`{lacks}`")] {
+            assert!(said.contains(part), "{part}: {answer}");
+        }
+        for wrong in ["Unknown tool", "the server does not offer"] {
+            assert!(!said.contains(wrong), "{answer}");
+        }
+        let answer = h.call(MAIN, tool, arguments("of-main")).await;
+        assert!(!is_refused(&answer), "{answer}");
+    }
+    // What the server sent beside its refusal still reaches the agent.
+    let answer = h.call("a1", "pipelines.runs", runs("")).await;
+    let beside = answer["content"][1]["text"].as_str().unwrap_or_default();
+    assert!(beside.contains("r-404"), "{answer}");
+    // The helper works on with the tools it has.
+    let answer = h.reads("a1", "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    let exchanges = calls(&mock, "tokens.exchange");
+    let grants: Vec<&Value> = exchanges.iter().map(|(_, sent)| &sent["grant"]).collect();
+    assert_eq!(grants, [LEAD, HAND]);
+}
+
+/// Where the main agent's own seat has lost a tool, the list is what is wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_the_main_agents_seat_lost_goes_from_the_list() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &[]);
+    let listed = h.ask("tools/list", json!({})).await;
+    assert!(names(&listed).contains(&"pipelines.runs"), "{listed}");
+
+    mock.changes.withhold("exch_1", &["pipelines.runs"]);
+    let runs = json!({"workspace": "w-5"});
+    let answer = h.call(MAIN, "pipelines.runs", runs).await;
+    assert!(is_refused(&answer), "{answer}");
+    h.is_told_of_tools().await;
+    let listed = h.ask("tools/list", json!({})).await;
+    assert!(!names(&listed).contains(&"pipelines.runs"), "{listed}");
+    assert!(names(&listed).contains(&"lanes.get"), "{listed}");
+}
+
 /// The tools are those of the main agent's seat. Where only a helper works, that
 /// seat is held no longer than it takes to ask for them.
 #[tokio::test(flavor = "multi_thread")]

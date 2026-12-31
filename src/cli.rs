@@ -5552,6 +5552,7 @@ async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
         Profile {
             workspace: given(ctx.workspace.clone()).or(own.workspace),
             instance: ctx.instance.clone().or(own.instance),
+            grant: own.grant,
             name,
         }
     };

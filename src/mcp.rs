@@ -275,6 +275,20 @@ impl McpError {
         }
     }
 
+    /// The tool the server has not for the caller, where a call of `tool` failed
+    /// for that. A server says the same of one that does not exist and of one
+    /// the caller's token leaves out.
+    pub fn lacks<'a>(&'a self, tool: &'a str) -> Option<&'a str> {
+        match self {
+            McpError::UnknownTool(name) => Some(name),
+            McpError::Rpc {
+                code: METHOD_NOT_FOUND,
+                ..
+            } => Some(tool),
+            _ => None,
+        }
+    }
+
     /// True when the server refused a call's arguments, so that nothing ran.
     pub fn refuses_arguments(&self) -> bool {
         matches!(
@@ -287,6 +301,8 @@ impl McpError {
     }
 }
 
+/// The JSON-RPC code of a tool the server has not for the caller.
+const METHOD_NOT_FOUND: i64 = -32601;
 /// The JSON-RPC code of arguments the tool's schema does not take.
 const INVALID_PARAMS: i64 = -32602;
 /// How Carbon Forge answers a session it no longer has.

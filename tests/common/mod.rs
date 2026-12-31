@@ -71,6 +71,8 @@ pub struct Changes {
     pub schemas: Arc<Mutex<HashMap<String, Value>>>,
     /// Tools listed beside the builder's.
     pub tools: Arc<Mutex<Vec<String>>>,
+    /// Tokens, each with a tool the server has not for it.
+    pub withheld: Arc<Mutex<Vec<(String, String)>>>,
     /// Sessions the server no longer has; `initialize` opens another.
     pub ended: Arc<Mutex<Vec<String>>>,
     /// The MCP protocol revision the server speaks in place of 2025-06-18.
@@ -87,6 +89,18 @@ impl Changes {
 
     pub fn add_tool(&self, tool: &str) {
         self.tools.lock().unwrap().push(tool.to_string());
+    }
+
+    /// From now on `token` has none of `tools`: they are not listed for it, and
+    /// a call of one is answered as a call of a tool that does not exist.
+    pub fn withhold(&self, token: &str, tools: &[&str]) {
+        let pairs = tools.iter().map(|t| (token.to_string(), t.to_string()));
+        self.withheld.lock().unwrap().extend(pairs);
+    }
+
+    fn lacks(&self, token: &str, tool: &str) -> bool {
+        let withheld = self.withheld.lock().unwrap();
+        withheld.iter().any(|(who, what)| who == token && what == tool)
     }
 
     pub fn end_session(&self, session: &str) {
@@ -428,6 +442,7 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
         "tools/list" => {
             let mut offered = st.tools.to_vec();
             offered.extend(st.changes.tools.lock().unwrap().iter().cloned());
+            offered.retain(|tool| !st.changes.lacks(bearer, tool));
             let half = offered.len() / 2;
             let page2 = msg["params"]["cursor"].as_str() == Some("page-2");
             let (slice, next) = if page2 {
@@ -469,6 +484,14 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = &msg["params"]["arguments"];
+            if st.changes.lacks(bearer, name) {
+                let message = format!("Unknown tool: {name}");
+                return reply(
+                    &st,
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": message, "data": {"requestId": "r-404"}}}),
+                    None,
+                );
+            }
             let result = match (st.handler)(name, args) {
                 Reply::Json(v) => json!({"content": [{"type": "text", "text": v.to_string()}]}),
                 Reply::Rider(v, rider) => json!({"content": [

@@ -258,6 +258,11 @@ did what:
   such a look finds nothing new, the next refusal within a minute starts none. The
   harness is told only when the list did change. No agent loses its session or
   has to begin again.
+- A harness shows all its agents one list of tools: that of the main agent's seat.
+  An agent on a seat whose grant leaves out one of them is refused when it calls
+  that tool. The refusal names the tool, the agent's profile and its grant, so that
+  the person who made the grant can add the tool. A tool that only a helper's seat
+  has is in no list, so give the main agent's seat every tool that a helper needs.
 - Where the server lists a short answer for a tool, agents get it without asking:
   this program sets the tool's argument `answer` to `short`. An agent that needs
   the rest sets it to `whole`. A server that lists none is called as before.

@@ -262,6 +262,8 @@ pub struct Profile {
     /// The workspace of a call that names none.
     pub workspace: Option<String>,
     pub instance: Option<String>,
+    /// The seat grant its sessions are opened under.
+    pub grant: Option<String>,
 }
 
 /// The profile of each agent.
@@ -341,6 +343,41 @@ impl std::error::Error for AtCap {}
 
 fn is_at_cap(e: &anyhow::Error) -> bool {
     e.downcast_ref::<AtCap>().is_some()
+}
+
+/// A call of a tool that is in the list, because the main agent's seat has it,
+/// and that the seat of the agent has not.
+#[derive(Debug, thiserror::Error)]
+#[error("{said}")]
+struct NotOnItsSeat {
+    said: String,
+    /// What the server sent beside its refusal.
+    beside: Option<Value>,
+}
+
+/// The error `e` of a call of the listed `tool` by an agent under the profile
+/// `own`, with the reason. Under the main agent's grant it stays as it is: the
+/// list is that grant's, so it is the list that is out of date.
+fn not_on_its_seat(main: &Profile, own: &Profile, tool: &str, e: anyhow::Error) -> anyhow::Error {
+    if own.grant == main.grant {
+        return e;
+    }
+    let beside = match e.downcast_ref::<McpError>() {
+        Some(McpError::Rpc { data, .. }) => data.clone(),
+        _ => None,
+    };
+    // The last text is the server's. Those before it say what was done until
+    // then, and stay.
+    let mut said: Vec<String> = e.chain().map(ToString::to_string).collect();
+    said.pop();
+    said.push(format!(
+        "Refused: your seat does not have the tool `{tool}`. You see it because all agents here are shown one list, that of the main agent's seat (profile `{}`). You work under the profile `{}`, and its seat grant {} leaves this tool out. Only the person who made that grant can add it: say to the agent that started you which tool is missing and what for. The server did not carry out this call, and calling again does not change that.",
+        main.name,
+        own.name,
+        own.grant.as_deref().unwrap_or_default(),
+    ));
+    let said = said.join(": ");
+    anyhow!(NotOnItsSeat { said, beside })
 }
 
 /// The place of one agent: its profile, its session's name, and the session
@@ -680,7 +717,9 @@ fn refusal(e: &anyhow::Error) -> Value {
     let mut content = vec![json!({"type": "text", "text": format!("{e:#}")})];
     let beside = match e.downcast_ref::<McpError>() {
         Some(McpError::Rpc { data, .. }) => data.as_ref(),
-        _ => None,
+        _ => e
+            .downcast_ref::<NotOnItsSeat>()
+            .and_then(|lacks| lacks.beside.as_ref()),
     };
     if let Some(data) = beside.filter(|d| !d.is_null()) {
         content.push(json!({"type": "text", "text": data.to_string()}));
@@ -1057,7 +1096,7 @@ impl Proxy {
         };
         let mut answer = match done {
             Ok(done) => json!({"content": [{"type": "text", "text": done.to_string()}]}),
-            Err(e) => refusal(&e),
+            Err(e) => refusal(&self.explained(place, tool, e).await),
         };
         let open = place.opened.lock().await.clone();
         let riders = open.map_or_else(Vec::new, |open| open.client.take_riders());
@@ -1082,7 +1121,7 @@ impl Proxy {
 
     /// Hands a call on to the server, and its answer back as it came.
     async fn forward(&self, place: &Rc<Place>, tool: &str, arguments: &Value) -> Result<Value> {
-        self.send(place, |open| {
+        let sent = self.send(place, |open| {
             let arguments = arguments.clone();
             async move {
                 let answer = open.client.forward(tool, arguments).await;
@@ -1091,8 +1130,32 @@ impl Proxy {
                 }
                 anyhow::Ok(answer?)
             }
-        })
-        .await
+        });
+        match sent.await {
+            Err(e) => Err(self.explained(place, tool, e).await),
+            answer => answer,
+        }
+    }
+
+    /// The error `e` of a call of `tool` at `place`. Where the server has not a
+    /// tool that is in the list, either the agent's seat has fewer tools than the
+    /// main agent's, which is then said, or the list is out of date: so the
+    /// server is also asked for it again.
+    async fn explained(&self, place: &Place, tool: &str, e: anyhow::Error) -> anyhow::Error {
+        let refused = e.downcast_ref::<McpError>();
+        let Some(lacked) = refused.and_then(|r| r.lacks(tool)).map(str::to_owned) else {
+            return e;
+        };
+        let listed = self.tools.lock().await.clone();
+        let is_it = |t: &Value| {
+            let name = t["name"].as_str().unwrap_or_default();
+            one_form(name) == one_form(&lacked)
+        };
+        if !listed.is_some_and(|tools| tools.iter().any(is_it)) {
+            return e;
+        }
+        self.list_age.doubted();
+        not_on_its_seat(&self.profiles.main, &place.profile, &lacked, e)
     }
 
     /// One tool call. With the answer to what comes first, the note that the
@@ -1532,6 +1595,33 @@ mod tests {
         assert_eq!(call_id(&with(Value::Null)), Some(""));
         assert_eq!(call_id(&json!({"_meta": {}})), None);
         assert_eq!(call_id(&json!({})), None);
+    }
+
+    #[test]
+    fn a_tool_a_seat_lacks_is_explained_with_what_was_done_before() {
+        let under = |name: &str, grant: &str| Profile {
+            name: name.into(),
+            grant: Some(grant.into()),
+            ..Profile::default()
+        };
+        let (main, own) = (under("lead", "g-1"), under("hand", "g-2"));
+        let failed = || {
+            let unknown = McpError::UnknownTool("archives.push".into());
+            anyhow::Error::from(unknown).context("Pushed before that: repos/y")
+        };
+        let said = not_on_its_seat(&main, &own, "archives.push", failed()).to_string();
+        assert!(
+            said.starts_with("Pushed before that: repos/y: Refused: "),
+            "{said}"
+        );
+        for part in ["`archives.push`", "`lead`", "`hand`", "g-2"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains("does not offer"), "{said}");
+        // Another profile with the main agent's grant has the same tools.
+        let same = under("other", "g-1");
+        let kept = not_on_its_seat(&main, &same, "archives.push", failed());
+        assert_eq!(format!("{kept:#}"), format!("{:#}", failed()));
     }
 
     #[test]
