@@ -40,6 +40,11 @@ pub const EXIT_ERROR: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 /// A verification failed: a digest, a manifest, a seal or a signature.
 pub const EXIT_VERIFY: u8 = 3;
+/// A write was refused as `stale_base`: what it replaces changed since its
+/// caller read it.
+pub const EXIT_STALE_BASE: u8 = 4;
+/// A write was refused as `base_required`: it names no version it read.
+pub const EXIT_BASE_REQUIRED: u8 = 5;
 /// The server held the call: it answered a notice in place of the result and
 /// carried nothing out, so the same call may be sent again. sysexits'
 /// `EX_TEMPFAIL`.
@@ -1740,7 +1745,9 @@ fn run_main() -> ExitCode {
                 return ExitCode::from(EXIT_HELD);
             }
             report_error(&e, json_errors);
-            if is_verification_failure(&e) {
+            if let Some(refused) = refused_base(&e) {
+                ExitCode::from(refused.exit)
+            } else if is_verification_failure(&e) {
                 ExitCode::from(EXIT_VERIFY)
             } else {
                 ExitCode::from(EXIT_ERROR)
@@ -1757,6 +1764,46 @@ fn held_notice(e: &anyhow::Error) -> Option<&Value> {
     })
 }
 
+/// A write the server refused for the version it was made from.
+struct RefusedBase<'a> {
+    code: &'static str,
+    exit: u8,
+    hint: &'static str,
+    data: &'a Value,
+}
+
+/// The refusal's code travels in the error's `data.code`: its JSON-RPC number
+/// is that of any other conflict, or of any other invalid argument.
+fn refused_base(e: &anyhow::Error) -> Option<RefusedBase<'_>> {
+    e.chain().find_map(|c| {
+        let Some(McpError::Rpc {
+            data: Some(data), ..
+        }) = c.downcast_ref::<McpError>()
+        else {
+            return None;
+        };
+        let (code, exit, hint) = match data["code"].as_str()? {
+            "stale_base" => (
+                "stale_base",
+                EXIT_STALE_BASE,
+                "nothing was written; read what changed again and redo the change from it",
+            ),
+            "base_required" => (
+                "base_required",
+                EXIT_BASE_REQUIRED,
+                "nothing was written; name the version you read. `carbon patch` sends it from a materialized copy, or from --base <revision>",
+            ),
+            _ => return None,
+        };
+        Some(RefusedBase {
+            code,
+            exit,
+            hint,
+            data,
+        })
+    })
+}
+
 fn is_verification_failure(e: &anyhow::Error) -> bool {
     e.chain()
         .any(|c| c.downcast_ref::<MaterializeError>().is_some())
@@ -1769,6 +1816,10 @@ fn report_error(e: &anyhow::Error, as_json: bool) {
         if let Some(McpError::Tool { result, .. }) = e.downcast_ref::<McpError>() {
             v["result"] = result.clone();
         }
+        if let Some(refused) = refused_base(e) {
+            v["code"] = json!(refused.code);
+            v["fields"] = refused.data["fields"].clone();
+        }
         // The major-version refusal's stable code and fields (ADR-0004 D4,
         // as amended 2026-12-19), beside the message, on the one channel
         // every error uses.
@@ -1780,6 +1831,9 @@ fn report_error(e: &anyhow::Error, as_json: bool) {
         println!("{}", output::json(&v));
     }
     eprintln!("error: {}", output::printable(&message));
+    if let Some(refused) = refused_base(e) {
+        eprintln!("hint: {}", refused.hint);
+    }
     if e.chain()
         .any(|c| c.downcast_ref::<McpError>().is_some_and(McpError::is_auth))
     {

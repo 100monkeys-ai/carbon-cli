@@ -2209,6 +2209,14 @@
       "meaning": "a verification failed (a digest, manifest, seal, signature, catalog, an archive in conflict), or a comparison found a breaking change (`api diff`, `changes`)"
     },
     {
+      "code": 4,
+      "meaning": "stale_base: nothing was written, because what the write replaces changed since it was read; read it again and redo the change"
+    },
+    {
+      "code": 5,
+      "meaning": "base_required: nothing was written, because the write names no version it read; name it and send the write again"
+    },
+    {
       "code": 75,
       "meaning": "held: the server answered a notice to every caller in place of the result and carried nothing out; stdout holds the notice, and the same call may be sent again once it is closed"
     }

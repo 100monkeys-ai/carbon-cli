@@ -200,6 +200,44 @@ async fn a_held_call_prints_the_notice_and_exits_with_its_own_code() {
     }
 }
 
+/// A write refused for its base exits with a code of its own and says what to
+/// do next, so a script tells "read it again" and "name what you read" from
+/// any other error. With `--json` the code and the fields a retry needs are
+/// beside the message.
+#[tokio::test]
+async fn a_write_refused_for_its_base_exits_with_its_own_code() {
+    for (rpc, name, exit, hint) in [
+        (-32004, "stale_base", 4, "hint: nothing was written; read"),
+        (-32602, "base_required", 5, "hint: nothing was written; name"),
+    ] {
+        let mock = Mock::builder()
+            .tools(CARBON_TOOLS)
+            .start(move |_, _| {
+                handler(move |_, _| {
+                    Reply::Rpc(
+                        rpc,
+                        "a.ts is refused".into(),
+                        json!({"code": name, "fields": {"current_revision_id": "9"}}),
+                    )
+                })
+            })
+            .await;
+        let args = [
+            "call",
+            "lanes.create",
+            r#"{"workspace":"w-1","label":"x"}"#,
+            "--json",
+        ];
+        let r = carbon(&mock.url, &args, &[]).await;
+        assert_eq!(r.code, exit, "{name}: {}", r.stderr);
+        assert!(r.stderr.contains("a.ts is refused"), "{}", r.stderr);
+        assert!(r.stderr.contains(hint), "{}", r.stderr);
+        let out: Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(out["code"], name);
+        assert_eq!(out["fields"]["current_revision_id"], "9");
+    }
+}
+
 /// A workspace the credential cannot act in is refused by the server in
 /// one sentence, whatever the reason. The CLI adds what to do about it: the
 /// token's permissions decide, so widen them or use another credential.

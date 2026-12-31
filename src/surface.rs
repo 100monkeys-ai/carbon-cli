@@ -30,6 +30,14 @@ pub const EXIT_CODES: &[(u8, &str)] = &[
         "a verification failed (a digest, manifest, seal, signature, catalog, an archive in conflict), or a comparison found a breaking change (`api diff`, `changes`)",
     ),
     (
+        4,
+        "stale_base: nothing was written, because what the write replaces changed since it was read; read it again and redo the change",
+    ),
+    (
+        5,
+        "base_required: nothing was written, because the write names no version it read; name it and send the write again",
+    ),
+    (
         75,
         "held: the server answered a notice to every caller in place of the result and carried nothing out; stdout holds the notice, and the same call may be sent again once it is closed",
     ),
