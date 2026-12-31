@@ -15,7 +15,8 @@
 //! in the agent's place.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -113,6 +114,10 @@ const NEWEST: &str = "2026-07-28";
 /// Where a request names its revision, in its `_meta`.
 const PROTOCOL: &str = "io.modelcontextprotocol/protocolVersion";
 
+/// Where a message of the newest revision names the request that subscribed to
+/// it, in its `_meta`.
+const SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
+
 /// The error for a revision this program does not speak.
 const UNSUPPORTED_PROTOCOL: i64 = -32022;
 
@@ -120,8 +125,21 @@ const UNSUPPORTED_PROTOCOL: i64 = -32022;
 const LAST_CALLS: Duration = Duration::from_secs(10);
 
 /// How long ending the sessions may take once this program is told to stop. A
-/// harness does not wait long before it kills it.
+/// harness may kill it sooner: Claude Code does after half a second. What is
+/// open then, the next program takes over.
 const LAST_WORD: Duration = Duration::from_secs(2);
+
+/// How long an agent waits for a place on a seat that is full. A harness that
+/// starts its programs anew does so while the old ones are still ending.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// How long after a refusal the seat is asked for again, and twice as long
+/// after each further one.
+const FIRST_PAUSE: Duration = Duration::from_millis(250);
+
+/// The same for the tools, while the harness has a stand-in for them.
+const FIRST_LOOK: Duration = Duration::from_secs(5);
+const LONGEST_LOOK: Duration = Duration::from_secs(60);
 
 /// How long an agent goes on with a token that is good but due, after no new
 /// one could be had, before this program tries again. In seconds.
@@ -307,19 +325,217 @@ impl Opened {
 /// Opens a session under the profile and the session name given.
 pub type Open = Box<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = Result<Opened>>>>>;
 
+/// The server's refusal to open one more session on a seat that is full.
+#[derive(Debug)]
+pub struct AtCap(pub String);
+
+impl fmt::Display for AtCap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AtCap {}
+
+fn is_at_cap(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<AtCap>().is_some()
+}
+
 /// The place of one agent: its profile, its session's name, and the session
 /// once it is open.
 struct Place {
     profile: Profile,
-    session: String,
+    /// What this run calls the agent, whichever session it has.
+    name: String,
+    /// The name of its session: the same, or what a dead run called it.
+    session: RefCell<String>,
     opened: Mutex<Option<Rc<Opened>>>,
+    /// An agent has called from here.
+    is_used: Cell<bool>,
+}
+
+impl Place {
+    fn new(profile: Profile, name: String) -> Rc<Self> {
+        Rc::new(Self {
+            profile,
+            session: RefCell::new(name.clone()),
+            name,
+            opened: Mutex::new(None),
+            is_used: Cell::new(false),
+        })
+    }
+}
+
+/// What opens the agents' sessions.
+struct Sessions {
+    open: Open,
+    /// Tells this run's sessions from those of another.
+    run: RefCell<Run>,
+    /// The server's tool that ends a session on its seat.
+    release: Option<String>,
+    /// This program is ending and opens none any more.
+    is_ending: Cell<bool>,
+}
+
+/// The names of sessions of this program's kind in `text`, but for `own`.
+fn sessions_in<'a>(text: &'a str, own: &str) -> Vec<&'a str> {
+    let of_a_name = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+    let mut names: Vec<&str> = text
+        .split(|c: char| !of_a_name(c))
+        .filter(|word| word.starts_with("main-") || word.starts_with("helper-"))
+        .filter(|word| *word != own)
+        .collect();
+    names.dedup();
+    names
+}
+
+impl Sessions {
+    /// The session at `place`: the one that is open, or a new one when none
+    /// is, when its token is about to end, or when the server `refused` it. A
+    /// token that is still good serves on where no new one can be had.
+    async fn opened(&self, place: &Place, refused: Option<&Rc<Opened>>) -> Result<Rc<Opened>> {
+        let mut held = place.opened.lock().await;
+        let good = held.clone().filter(|open| {
+            let is_refused = refused.is_some_and(|r| Rc::ptr_eq(r, open));
+            !is_refused && crate::oauth::now() < open.ends_at
+        });
+        if let Some(open) = &good {
+            if crate::oauth::now() < open.renew_at.get() {
+                return Ok(open.clone());
+            }
+        }
+        if self.is_ending.get() {
+            bail!("Refused: this program is ending.");
+        }
+        match (self.begin(place).await, good) {
+            (Ok(open), _) => {
+                self.run.borrow().has_opened();
+                let open = Rc::new(open);
+                *held = Some(open.clone());
+                Ok(open)
+            }
+            (Err(_), Some(open)) if crate::oauth::now() < open.ends_at => {
+                open.renew_at.set(crate::oauth::now() + NEXT_TRY);
+                Ok(open)
+            }
+            (Err(e), _) => Err(e),
+        }
+    }
+
+    /// Opens a session at `place`. Where the seat is full, the agent may have a
+    /// session on it from a run that is dead: that one is handed over. The
+    /// session of a run that lives, or of another agent, is never asked for.
+    async fn begin(&self, place: &Place) -> Result<Opened> {
+        let until = tokio::time::Instant::now() + PATIENCE;
+        let mut pause = FIRST_PAUSE;
+        let mut tried = HashSet::new();
+        loop {
+            let session = place.session.borrow().clone();
+            let refused = match (self.open)(place.profile.name.clone(), session).await {
+                Err(e) if is_at_cap(&e) => e,
+                done => return done,
+            };
+            let adopted = self.run.borrow().adopted();
+            for name in adopted {
+                if !tried.insert(name.clone()) {
+                    continue;
+                }
+                if let Some(open) = self.begin_under(&name, place).await? {
+                    return Ok(open);
+                }
+            }
+            let forerunners = self.run.borrow().forerunners();
+            for dead in forerunners {
+                if !tried.insert(dead.name.clone()) {
+                    continue;
+                }
+                if let Some(open) = self.begin_under(&dead.name, place).await? {
+                    self.run.borrow().adopt(dead);
+                    return Ok(open);
+                }
+            }
+            if self.is_ending.get() || tokio::time::Instant::now() + pause > until {
+                return Err(self.with_the_command(place, refused));
+            }
+            tokio::time::sleep(pause).await;
+            pause *= 2;
+            // The harness may not wait for a session that is opened now.
+            if self.is_ending.get() {
+                return Err(refused);
+            }
+        }
+    }
+
+    /// Opens the session at `place` by the name the run `other` gave it. None
+    /// where the seat is full for that one too.
+    async fn begin_under(&self, other: &str, place: &Place) -> Result<Option<Opened>> {
+        if self.is_ending.get() {
+            return Ok(None);
+        }
+        let session = self.run.borrow().session_under(other, &place.name);
+        match (self.open)(place.profile.name.clone(), session.clone()).await {
+            Ok(open) => {
+                *place.session.borrow_mut() = session;
+                Ok(Some(open))
+            }
+            Err(e) if is_at_cap(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The refusal of a full seat with what a person can do about it: the whole
+    /// command, with the session the server says is open where it is only one.
+    /// To end another's session is a person's act, and an agent does what a
+    /// refusal says: so this one says first that the command is not for it.
+    fn with_the_command(&self, place: &Place, refused: anyhow::Error) -> anyhow::Error {
+        let Some(tool) = &self.release else {
+            return refused;
+        };
+        let said = refused.to_string();
+        let own = place.session.borrow();
+        let session = match sessions_in(&said, &own)[..] {
+            [one] => one,
+            _ => "<session>",
+        };
+        let after = said.split_once("Seat ").map(|(_, after)| after);
+        let seat = after.and_then(|after| after.split(' ').next());
+        let end = json!({"seat": seat.unwrap_or("<seat>"), "reason": "handoff"});
+        let (seat, reason) = (&end["seat"], &end["reason"]);
+        let workspace = place.profile.workspace.as_deref();
+        anyhow!(AtCap(format!(
+            "{said} If you are an agent, do not run the command that follows: it ends the open session, and you can't know whether that is still in use. Give it to the person, who can run it in a shell if nothing uses that session any more: `carbon -w {} --profile {} --session {session} call {tool} '{{\"seat\": {seat}, \"reason\": {reason}}}'`.",
+            workspace.unwrap_or("<workspace>"),
+            place.profile.name,
+        )))
+    }
+
+    /// Asks the server to end the session `open` at `place`. Answers whether it
+    /// did.
+    async fn end(&self, place: &Place, open: &Opened) -> bool {
+        let (Some(tool), Some(seat)) = (&self.release, &open.seat) else {
+            return false;
+        };
+        let mut arguments = json!({"seat": seat, "reason": "handoff"});
+        let Profile {
+            workspace,
+            instance,
+            ..
+        } = &place.profile;
+        for (key, value) in [("workspace", workspace), ("instance", instance)] {
+            if let Some(value) = value {
+                arguments[key] = json!(value);
+            }
+        }
+        let answer = open.client.forward(tool, arguments).await;
+        answer.is_ok_and(|answer| answer["isError"] != true)
+    }
 }
 
 struct Proxy {
     profiles: Profiles,
     owners: CallOwners,
     gate: GroundFirst,
-    open: Open,
+    sessions: Rc<Sessions>,
     own: OwnTools,
     harness: Harness,
     tickets: Option<PathBuf>,
@@ -331,10 +547,6 @@ struct Proxy {
     ask: bool,
     /// The first session of the harness whose main agent called.
     first_session: RefCell<Option<String>>,
-    /// Tells this run's sessions from those of another.
-    run: Run,
-    /// The server's tool that ends a session on its seat.
-    release: Option<String>,
     /// By [`key`]; Claude Code's main agent has one place for the whole run,
     /// also after a person cleared its context. Codex and Grok may run several
     /// sessions through one program, so there it is the main agent of the first.
@@ -342,8 +554,14 @@ struct Proxy {
     tools: Mutex<Option<Rc<Vec<Value>>>>,
     /// The harness has a stand-in in place of the server's tools.
     stands_in: Cell<bool>,
+    /// It has it because the main agent's seat is full.
+    is_full: Cell<bool>,
+    /// This program looks by itself whether the seat still is.
+    looks: Cell<bool>,
     /// The harness speaks the newest revision of the protocol.
     speaks_newest: Cell<bool>,
+    /// The requests under which it wants to be told that the tools changed.
+    listeners: RefCell<Vec<Value>>,
     /// The requests under way, and whether the harness has given one up.
     under_way: RefCell<HashMap<String, bool>>,
     out: Mutex<Stdout>,
@@ -416,13 +634,12 @@ fn spoken() -> Vec<&'static str> {
     [NEWEST].into_iter().chain(PROTOCOLS).collect()
 }
 
-/// The answer to `server/discover`. It does not promise word of a changed tool
-/// list: under this revision a harness has to subscribe for it, and nothing
-/// here takes a subscription.
+/// The answer to `server/discover`. Under this revision a harness is told that
+/// the tools changed once it has subscribed with `subscriptions/listen`.
 fn discovered() -> Value {
     json!({
         "supportedVersions": spoken(),
-        "capabilities": {"tools": {}},
+        "capabilities": {"tools": {"listChanged": true}},
         "_meta": {"io.modelcontextprotocol/serverInfo": {
             "name": "carbon", "version": env!("CARGO_PKG_VERSION")
         }},
@@ -476,22 +693,20 @@ impl Proxy {
     /// The place of `agent`; the main agent's for none.
     fn place(&self, agent: Option<&Agent>) -> Rc<Place> {
         let other = agent.filter(|a| a.id.is_some() || self.is_another_main(a));
+        self.sessions.run.borrow_mut().take_again();
+        let run = self.sessions.run.borrow();
         let mut places = self.places.borrow_mut();
         places
             .entry(other.map(key))
             .or_insert_with(|| {
                 let (profile, session) = match other {
-                    None => (&self.profiles.main, format!("main-{}", self.run.name)),
+                    None => (&self.profiles.main, format!("main-{}", run.name)),
                     Some(agent) if agent.id.is_none() => {
-                        (&self.profiles.main, self.run.other_main(&key(agent)))
+                        (&self.profiles.main, run.other_main(&key(agent)))
                     }
-                    Some(agent) => (self.profiles.of(agent), self.run.helper(&key(agent))),
+                    Some(agent) => (self.profiles.of(agent), run.helper(&key(agent))),
                 };
-                Rc::new(Place {
-                    profile: profile.clone(),
-                    session,
-                    opened: Mutex::new(None),
-                })
+                Place::new(profile.clone(), session)
             })
             .clone()
     }
@@ -499,7 +714,8 @@ impl Proxy {
     /// The name of a helper's sessions, which its copies note too. None for a
     /// main agent, which ends with this program.
     fn helper(&self, agent: &Agent) -> Option<String> {
-        agent.id.as_ref().map(|_| self.run.helper(&key(agent)))
+        let run = self.sessions.run.borrow();
+        agent.id.as_ref().map(|_| run.helper(&key(agent)))
     }
 
     /// The place of an agent that names the `seat` it is on: under the profile
@@ -526,49 +742,26 @@ impl Proxy {
             );
         };
         let agent = key(agent);
-        let place = Rc::new(Place {
-            profile: profile.clone(),
-            session: self.run.helper(&agent),
-            opened: Mutex::new(None),
-        });
+        let name = self.sessions.run.borrow().helper(&agent);
+        let place = Place::new(profile.clone(), name);
         let mut places = self.places.borrow_mut();
         places.insert(Some(agent), place.clone());
         Ok(place)
     }
 
-    /// The session at `place`: the one that is open, or a new one when none
-    /// is, when its token is about to end, or when the server `refused` it. A
-    /// token that is still good serves on where no new one can be had.
-    async fn opened(&self, place: &Place, refused: Option<&Rc<Opened>>) -> Result<Rc<Opened>> {
-        let mut held = place.opened.lock().await;
-        let good = held.clone().filter(|open| {
-            let is_refused = refused.is_some_and(|r| Rc::ptr_eq(r, open));
-            !is_refused && crate::oauth::now() < open.ends_at
-        });
-        if let Some(open) = &good {
-            if crate::oauth::now() < open.renew_at.get() {
-                return Ok(open.clone());
-            }
-        }
-        let opening = (self.open)(place.profile.name.clone(), place.session.clone());
-        match (opening.await, good) {
-            (Ok(open), _) => {
-                self.run.has_opened();
-                let open = Rc::new(open);
-                *held = Some(open.clone());
-                Ok(open)
-            }
-            (Err(_), Some(open)) if crate::oauth::now() < open.ends_at => {
-                open.renew_at.set(crate::oauth::now() + NEXT_TRY);
-                Ok(open)
-            }
-            (Err(e), _) => Err(e),
-        }
+    /// The session at `place`, as [`Sessions::opened`] has it. In a task of its
+    /// own: when this program is told to stop while the server opens a session,
+    /// that one is still noted, and so it is ended with the others.
+    async fn opened(&self, place: &Rc<Place>, refused: Option<&Rc<Opened>>) -> Result<Rc<Opened>> {
+        let (sessions, place) = (self.sessions.clone(), place.clone());
+        let refused = refused.cloned();
+        let opening = async move { sessions.opened(&place, refused.as_ref()).await };
+        tokio::task::spawn_local(opening).await?
     }
 
     /// Sends one request in the session at `place`, and once more in a new one
     /// when the server no longer takes the token: it refused it unread.
-    async fn send<T, F, A>(&self, place: &Place, request: F) -> Result<T>
+    async fn send<T, F, A>(&self, place: &Rc<Place>, request: F) -> Result<T>
     where
         F: Fn(Rc<Opened>) -> A,
         A: Future<Output = Result<T>>,
@@ -640,6 +833,7 @@ impl Proxy {
     async fn listed(&self) -> Value {
         let tools = self.tools(true).await;
         self.stands_in.set(tools.is_err());
+        self.is_full.set(tools.as_ref().is_err_and(is_at_cap));
         match tools {
             Ok(tools) => {
                 let tools: Vec<Value> = tools.iter().map(|t| self.harness.lists(t)).collect();
@@ -658,12 +852,114 @@ impl Proxy {
     }
 
     /// Tells the harness to list the tools again, now that they can be had. In
-    /// the newest revision only a harness that subscribed may be told.
+    /// the newest revision only a harness that subscribed may be told; one that
+    /// has not yet is told when it does.
     async fn has_tools(&self) {
-        if self.stands_in.replace(false) && !self.speaks_newest.get() {
-            let news = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
-            let mut out = self.out.lock().await;
+        let is_newest = self.speaks_newest.get();
+        let listeners = self.listeners.borrow().clone();
+        if (is_newest && listeners.is_empty()) || !self.stands_in.replace(false) {
+            return;
+        }
+        let mut news = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+        let mut out = self.out.lock().await;
+        if !is_newest {
             let _ = write_line(&mut out, &news).await;
+            return;
+        }
+        for id in listeners {
+            news["params"] = json!({"_meta": {SUBSCRIPTION: id}});
+            let _ = write_line(&mut out, &news).await;
+        }
+    }
+
+    /// Takes the subscription `id`. Its request gets no answer as long as the
+    /// harness listens; it ends with this program, or when the harness cancels
+    /// it.
+    async fn listen(&self, id: Value, params: &Value) {
+        let wants = params["notifications"]["toolsListChanged"] == true;
+        let mut taken = json!({});
+        if wants {
+            taken["toolsListChanged"] = json!(true);
+        }
+        let word = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/subscriptions/acknowledged",
+            "params": {"_meta": {SUBSCRIPTION: id}, "notifications": taken},
+        });
+        {
+            let mut out = self.out.lock().await;
+            let given_up = self.under_way.borrow().get(&id.to_string()) == Some(&true);
+            if given_up {
+                self.under_way.borrow_mut().remove(&id.to_string());
+                return;
+            }
+            let _ = write_line(&mut out, &word).await;
+            if wants {
+                self.listeners.borrow_mut().push(id);
+            }
+        }
+        let has_them = self.tools.lock().await.is_some();
+        if has_them {
+            self.has_tools().await;
+        }
+    }
+
+    /// After the harness was given its list of tools: gives the seat back, and
+    /// where it was full, looks again until it is not, so that the harness gets
+    /// all tools without a call of an agent.
+    async fn after_the_list(&self) {
+        self.give_back().await;
+        if self.looks.replace(true) {
+            return;
+        }
+        let mut pause = FIRST_LOOK;
+        while self.is_full.get() && self.stands_in.get() {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(LONGEST_LOOK);
+            let tools = self.tools(true).await;
+            self.is_full.set(tools.as_ref().is_err_and(is_at_cap));
+            if tools.is_ok() {
+                self.has_tools().await;
+            }
+            self.give_back().await;
+        }
+        self.looks.set(false);
+    }
+
+    /// Ends the main agent's session where only the tools were asked for in it.
+    /// A harness may start two programs, list the tools of both and use one: the
+    /// other one would keep the seat from it. The agent's first call opens a
+    /// session again. Where nobody else has a session here either, this run lets
+    /// go of its name too: it may be that of a dead run, whose helpers go on
+    /// through the other program.
+    async fn give_back(&self) {
+        // Nobody asks for the tools meanwhile, which opens that session.
+        let _tools = self.tools.lock().await;
+        if self.sessions.run.borrow().is_let_go() {
+            return;
+        }
+        let main = self.place(None);
+        let mut held = main.opened.lock().await;
+        if main.is_used.get() {
+            return;
+        }
+        if let Some(open) = held.clone() {
+            if self.sessions.release.is_none() {
+                return;
+            }
+            let ending = self.sessions.end(&main, &open);
+            let ended = tokio::time::timeout(LAST_WORD, ending).await;
+            *held = None;
+            // One that may still be open is found by this run's name.
+            if ended != Ok(true) {
+                return;
+            }
+        }
+        // An agent may have called since. Its place goes by the name.
+        let mut places = self.places.borrow_mut();
+        if !main.is_used.get() && places.len() == 1 {
+            places.clear();
+            self.sessions.run.borrow_mut().let_go();
         }
     }
 
@@ -683,7 +979,7 @@ impl Proxy {
 
     /// One call of a tool of this program's own, answered with what the server
     /// sent beside its answers.
-    async fn own(&self, tool: &str, place: &Place, arguments: &Value) -> Value {
+    async fn own(&self, tool: &str, place: &Rc<Place>, arguments: &Value) -> Value {
         let done = match tool {
             own_tools::DISCARD => self.own.discard(arguments).await,
             _ => {
@@ -691,7 +987,7 @@ impl Proxy {
                     let client = open.client.clone();
                     match tool {
                         own_tools::MATERIALIZE => {
-                            let agent = &place.session;
+                            let agent = &place.name;
                             self.own.materialize(client, agent, arguments).await
                         }
                         own_tools::PATCH => self.own.patch(client, arguments).await,
@@ -729,7 +1025,7 @@ impl Proxy {
     }
 
     /// Hands a call on to the server, and its answer back as it came.
-    async fn forward(&self, place: &Place, tool: &str, arguments: &Value) -> Result<Value> {
+    async fn forward(&self, place: &Rc<Place>, tool: &str, arguments: &Value) -> Result<Value> {
         self.send(place, |open| {
             let arguments = arguments.clone();
             async move { anyhow::Ok(open.client.forward(tool, arguments).await?) }
@@ -777,6 +1073,7 @@ impl Proxy {
         } else {
             self.place(Some(&agent))
         };
+        place.is_used.set(true);
         let mut arguments = sent.as_object().cloned().unwrap_or_default();
         let mut workspace = None;
         if takes("workspace") {
@@ -860,6 +1157,10 @@ impl Proxy {
         let is_newest = revision == Some(NEWEST);
         if is_newest {
             self.speaks_newest.set(true);
+            if method == "subscriptions/listen" {
+                self.listen(id, params).await;
+                return;
+            }
         }
         let mut read = None;
         let mut lost = None;
@@ -927,31 +1228,15 @@ impl Proxy {
     /// find their places on the seats free. What can't be ended in time ends
     /// with its lease, or is taken over by the next run.
     async fn release(&self) {
-        let Some(tool) = &self.release else {
-            return;
-        };
         let places: Vec<Rc<Place>> = self.places.borrow().values().cloned().collect();
         let mut ending = JoinSet::new();
         for place in places {
-            let tool = tool.clone();
+            let sessions = self.sessions.clone();
             ending.spawn_local(async move {
                 let open = place.opened.lock().await.take();
-                let Some((open, seat)) = open.and_then(|o| Some((o.clone(), o.seat.clone()?)))
-                else {
-                    return;
-                };
-                let mut arguments = json!({"seat": seat, "reason": "handoff"});
-                let Profile {
-                    workspace,
-                    instance,
-                    ..
-                } = &place.profile;
-                for (key, value) in [("workspace", workspace), ("instance", instance)] {
-                    if let Some(value) = value {
-                        arguments[key] = json!(value);
-                    }
+                if let Some(open) = open {
+                    sessions.end(&place, &open).await;
                 }
-                let _ = open.client.forward(&tool, arguments).await;
             });
         }
         let all = async { while ending.join_next().await.is_some() {} };
@@ -962,7 +1247,11 @@ impl Proxy {
     fn noted(&self, message: &Value) {
         if message["method"] == "notifications/cancelled" {
             let id = message["params"]["requestId"].to_string();
-            if let Some(given_up) = self.under_way.borrow_mut().get_mut(&id) {
+            let mut listeners = self.listeners.borrow_mut();
+            if let Some(at) = listeners.iter().position(|l| l.to_string() == id) {
+                listeners.remove(at);
+                self.under_way.borrow_mut().remove(&id);
+            } else if let Some(given_up) = self.under_way.borrow_mut().get_mut(&id) {
                 *given_up = true;
             }
         }
@@ -1008,19 +1297,25 @@ pub async fn serve(
         profiles,
         owners: CallOwners::new(WAIT),
         gate,
-        open,
+        sessions: Rc::new(Sessions {
+            open,
+            run: RefCell::new(run),
+            release,
+            is_ending: Cell::new(false),
+        }),
         own,
         harness: manner.harness,
         tickets: manner.tickets,
         compactions: RefCell::default(),
         ask: manner.ask,
         first_session: RefCell::default(),
-        run,
-        release,
         places: RefCell::default(),
         tools: Mutex::new(None),
         stands_in: Cell::new(false),
+        is_full: Cell::new(false),
+        looks: Cell::new(false),
         speaks_newest: Cell::new(false),
+        listeners: RefCell::default(),
         under_way: RefCell::default(),
         out: Mutex::new(tokio::io::stdout()),
     });
@@ -1061,7 +1356,14 @@ pub async fn serve(
                 };
                 proxy.under_way.borrow_mut().insert(id.to_string(), false);
                 let proxy = proxy.clone();
-                running.spawn_local(async move { proxy.reply(id, message).await });
+                running.spawn_local(async move {
+                    let is_list = message["method"] == "tools/list";
+                    proxy.reply(id, message).await;
+                    // Beside the calls, which the end of this program waits for.
+                    if is_list {
+                        tokio::task::spawn_local(async move { proxy.after_the_list().await });
+                    }
+                });
             };
             if !is_told {
                 let rest = async { while running.join_next().await.is_some() {} };
@@ -1070,6 +1372,7 @@ pub async fn serve(
                     _ = tokio::time::timeout(LAST_CALLS, rest) => {}
                 }
             }
+            proxy.sessions.is_ending.set(true);
             running.shutdown().await;
             // What is not deleted before the harness kills this program, the
             // next one deletes.
@@ -1102,6 +1405,13 @@ mod tests {
         ];
         let keys: std::collections::HashSet<String> = agents.iter().map(key).collect();
         assert_eq!(keys.len(), agents.len());
+    }
+
+    #[test]
+    fn the_open_session_is_read_from_the_refusal_and_never_the_one_asked_for() {
+        let said = "opens no session `lead/main-0a0a0a0a`: Seat lead is at its cap. Open now: lead · main-0b0b0b0b, last call 2026-12-31T01:54:49.272Z.";
+        assert_eq!(sessions_in(said, "main-0a0a0a0a"), ["main-0b0b0b0b"]);
+        assert!(sessions_in("It is full.", "main-0a0a0a0a").is_empty());
     }
 
     #[test]

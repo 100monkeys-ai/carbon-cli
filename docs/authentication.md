@@ -220,6 +220,18 @@ did what:
   that `--release <tool>` names. One that was killed leaves them open; the next
   program for the same profile then goes by its name, and the server hands them
   over. Of a run only its name is kept, in an empty file in `carbon`'s cache.
+- A harness may start the next program before the old one is gone. Where a seat
+  is full, the program asks again for up to three seconds. If the old one has
+  ended by then, each agent gets its own session back. The session of a program
+  that still runs, or of another agent, is never taken. A new helper on a seat
+  that a killed program's helper filled waits until that session's lease ends.
+- With `--release`, a program whose tools were only listed gives the seat back.
+  The main agent's first call opens a session again. It also lets go of the name
+  it goes by. So a second program that the harness started and does not use
+  keeps nobody out, and no helper from its session.
+- When a seat stays full, the refusal gives the whole command with which a
+  person ends the session that is open. It tells agents not to run it. Use it
+  only when nothing works in that session any more.
 - A hook of the harness says which agent makes each call, by the call's id. A
   call without an id, or one no hook named, is refused. What an agent writes
   about its own name is not read.
@@ -237,7 +249,9 @@ did what:
   it has read.
 - Where the server's tools can't be had, for example because a profile has no
   seat, the harness still gets the tool of `--first`. It says what is missing,
-  and so does every call. Once the tools can be had, the harness is told.
+  and so does every call. Once the tools can be had, the harness is told. Where
+  the seat was full, the program looks by itself whether it still is, at first
+  after five seconds and later once a minute.
 - Where the server lists a short answer for a tool, agents get it without asking:
   this program sets the tool's argument `answer` to `short`. An agent that needs
   the rest sets it to `whole`. A server that lists none is called as before.

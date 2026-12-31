@@ -208,18 +208,24 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
                     Reply::Http(403, "not from here".into())
                 }
                 "tokens.exchange" => {
-                    let n = exchanged.fetch_add(1, Ordering::SeqCst) + 1;
-                    if life < 60 && n > 1 {
-                        return Reply::Error("the server is busy".into());
-                    }
                     if args["grant"] == SINGLE {
                         // As the specification has it (R8.12): the same label
                         // hands the session over, and another one is one more.
                         let mut open = single.lock().unwrap();
-                        if open.as_ref().is_some_and(|l| *l != args["session_label"]) {
-                            return Reply::Error("it is at its cap of 1 open session".into());
+                        let other = open.as_ref().filter(|l| **l != args["session_label"]);
+                        if let Some(label) = other.and_then(Value::as_str) {
+                            let name = label.rsplit('/').next().unwrap();
+                            return Reply::Rpc(
+                                -32004,
+                                format!("Seat worker is at its cap of 1 open session; one must end, or a person must raise the cap. Open now: worker · {name}, last call 2026-12-31T01:54:49.272Z."),
+                                json!({"fields": {"seat": "session_cap"}}),
+                            );
                         }
                         *open = Some(args["session_label"].clone());
+                    }
+                    let n = exchanged.fetch_add(1, Ordering::SeqCst) + 1;
+                    if life < 60 && n > 1 {
+                        return Reply::Error("the server is busy".into());
                     }
                     Reply::Json(json!({
                         "access_token": format!("exch_{n}"),
@@ -244,7 +250,10 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
                     }))
                 }
                 "seats.release" => {
-                    *single.lock().unwrap() = None;
+                    // The profile of that seat names no workspace, the main one does.
+                    if args["workspace"].is_null() {
+                        *single.lock().unwrap() = None;
+                    }
                     Reply::Json(json!({"released": true}))
                 }
                 "lanes.get" if args["label"] == "none" => Reply::Rpc(
@@ -274,6 +283,8 @@ struct Harness {
     early: HashMap<u64, Value>,
     /// Every line the program wrote.
     wrote: String,
+    /// What it said by itself.
+    said: Vec<Value>,
     n: u64,
 }
 
@@ -322,6 +333,7 @@ impl Harness {
             child,
             early: HashMap::new(),
             wrote: String::new(),
+            said: Vec::new(),
             n: 0,
         }
     }
@@ -346,15 +358,31 @@ impl Harness {
             if let Some(answer) = self.early.remove(&n) {
                 return answer;
             }
-            let next = tokio::time::timeout(Duration::from_secs(20), self.from.next_line());
-            let line = next.await.expect("an answer in time").unwrap();
-            let line = line.expect("the program still runs");
-            self.wrote.push_str(&line);
-            let answer: Value = serde_json::from_str(&line).unwrap();
-            // What the program says by itself has no id, and stays in `wrote`.
-            if let Some(id) = answer["id"].as_u64() {
+            self.read().await;
+        }
+    }
+
+    /// Reads one line of the program.
+    async fn read(&mut self) {
+        let next = tokio::time::timeout(Duration::from_secs(20), self.from.next_line());
+        let line = next.await.expect("an answer in time").unwrap();
+        let line = line.expect("the program still runs");
+        self.wrote.push_str(&line);
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        // What the program says by itself has no id.
+        match answer["id"].as_u64() {
+            Some(id) => {
                 self.early.insert(id, answer);
             }
+            None => self.said.push(answer),
+        }
+    }
+
+    /// Waits until the program says that its tools have changed.
+    async fn is_told_of_tools(&mut self) {
+        let news = "notifications/tools/list_changed";
+        while !self.said.iter().any(|said| said["method"] == news) {
+            self.read().await;
         }
     }
 
@@ -588,6 +616,179 @@ async fn a_program_that_still_runs_is_not_taken_over() {
     let mut third = Harness::start(dir.path(), &mock.url, &["--main", "single"]);
     let answer = third.reads(MAIN, "w-5").await;
     assert!(!is_refused(&answer), "{answer}");
+}
+
+/// How the main agent's seat is served where it holds one session.
+const ON_SINGLE: [&str; 6] = [
+    "--main",
+    "single",
+    "--release",
+    "seats.release",
+    "--first",
+    "cortex.ground",
+];
+
+/// The names of the tools in an answer to `tools/list`.
+fn names(listed: &Value) -> Vec<&str> {
+    let tools = listed["result"]["tools"].as_array().expect("a list");
+    tools.iter().filter_map(|t| t["name"].as_str()).collect()
+}
+
+/// A harness may start two programs when a person reloads its plugins, ask both
+/// for their tools, and give all calls to one. The other one runs on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_only_listed_its_tools_keeps_no_seat() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut idle = Harness::start(dir.path(), &mock.url, &ON_SINGLE);
+    let listed = idle.ask("tools/list", json!({})).await;
+    assert!(names(&listed).contains(&"lanes.get"), "{listed}");
+
+    let mut used = Harness::start(dir.path(), &mock.url, &ON_SINGLE);
+    let listed = used.ask("tools/list", json!({})).await;
+    assert!(names(&listed).contains(&"lanes.get"), "{listed}");
+    let ground = json!({"workspace": "w-5"});
+    let answer = used.call(MAIN, "cortex.ground", ground).await;
+    assert!(!is_refused(&answer), "{answer}");
+    // Once an agent works in it, a list asked for again does not end it.
+    let ended = calls(&mock, "seats.release").len();
+    used.ask("tools/list", json!({})).await;
+    let answer = used.reads(MAIN, "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    assert_eq!(calls(&mock, "seats.release").len(), ended);
+    assert!(idle.child.try_wait().unwrap().is_none());
+}
+
+/// A harness may start the new program while the old one is still ending, and
+/// kill that one before it has given its seats back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_started_too_early_offers_all_tools_once_the_old_one_is_gone() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ground = json!({"workspace": "w-5"});
+    let mut old = Harness::start(dir.path(), &mock.url, &ON_SINGLE);
+    let answer = old.call(MAIN, "cortex.ground", ground.clone()).await;
+    assert!(!is_refused(&answer), "{answer}");
+
+    let mut new = Harness::start(dir.path(), &mock.url, &ON_SINGLE);
+    let listed = new.ask("tools/list", json!({})).await;
+    assert_eq!(names(&listed), ["cortex.ground"]);
+    // The person reads the whole command, with the session that is open.
+    let exchanges = calls(&mock, "tokens.exchange");
+    let label = exchanges[0].1["session_label"].as_str().unwrap();
+    let session = label.split_once('/').unwrap().1;
+    let command = format!(
+        "carbon -w <workspace> --profile single --session {session} call seats.release '{{\"seat\": \"worker\", \"reason\": \"handoff\"}}'"
+    );
+    let tool = &listed["result"]["tools"][0];
+    let about = tool["description"].as_str().unwrap();
+    let (before, _) = about.split_once(&command).expect(about);
+    // An agent can't know whether that session is still in use.
+    assert!(before.contains("do not run"), "{about}");
+    assert!(before.contains("Give it to the person"), "{about}");
+
+    old.child.kill().await.unwrap();
+    // Nobody calls anything: the program says by itself that it has the tools.
+    new.is_told_of_tools().await;
+    let listed = new.ask("tools/list", json!({})).await;
+    assert!(names(&listed).contains(&"lanes.get"), "{listed}");
+    let answer = new.call(MAIN, "cortex.ground", ground).await;
+    assert!(!is_refused(&answer), "{answer}");
+}
+
+/// The same where the agent calls at once, on the protocol whose harness has to
+/// subscribe before it is told anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harness_that_subscribed_is_told_of_the_tools() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ground = json!({"workspace": "w-5"});
+    let mut old = Harness::start(dir.path(), &mock.url, &ON_SINGLE);
+    old.call(MAIN, "cortex.ground", ground.clone()).await;
+
+    let newest = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28"});
+    let mut new = Harness::start(dir.path(), &mock.url, &ON_SINGLE);
+    let found = new.ask("server/discover", json!({"_meta": newest})).await;
+    let tools = &found["result"]["capabilities"]["tools"];
+    assert_eq!(tools["listChanged"], true, "{found}");
+    let listed = new.ask("tools/list", json!({"_meta": newest})).await;
+    assert_eq!(names(&listed), ["cortex.ground"]);
+    let wants = json!({"_meta": newest, "notifications": {
+        "toolsListChanged": true, "promptsListChanged": true}});
+    let stream = new.send("subscriptions/listen", wants).await;
+
+    old.child.kill().await.unwrap();
+    let answer = new.call(MAIN, "cortex.ground", ground).await;
+    assert!(!is_refused(&answer), "{answer}");
+    let said: Vec<&Value> = new.said.iter().collect();
+    let of = json!({"io.modelcontextprotocol/subscriptionId": stream});
+    let taken = json!({"jsonrpc": "2.0", "method": "notifications/subscriptions/acknowledged",
+        "params": {"_meta": of, "notifications": {"toolsListChanged": true}}});
+    let news = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed",
+        "params": {"_meta": of}});
+    assert_eq!(said, [&taken, &news]);
+    // The request stays open as long as the harness listens.
+    assert!(!new.early.contains_key(&stream));
+}
+
+/// A program that got a name of its own, because the old one still ran, gives
+/// each helper its session back all the same, and never that of another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_goes_on_on_a_seat_the_old_program_left_open() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let helpers = ["--helpers", "single"];
+    let mut old = Harness::start(dir.path(), &mock.url, &helpers);
+    let answer = old.reads("a1", "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    let mut new = Harness::start(dir.path(), &mock.url, &helpers);
+    let answer = new.reads(MAIN, "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    let answer = new.reads("a1", "w-5").await;
+    assert!(is_refused(&answer), "the old program runs: {answer}");
+
+    old.child.kill().await.unwrap();
+    let answer = new.reads("a2", "w-5").await;
+    assert!(is_refused(&answer), "it is another's session: {answer}");
+    let answer = new.reads("a1", "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    let exchanges = calls(&mock, "tokens.exchange");
+    let of_the_seat: Vec<&Value> = exchanges
+        .iter()
+        .filter(|(_, sent)| sent["grant"] == SINGLE)
+        .map(|(_, sent)| &sent["session_label"])
+        .collect();
+    assert_eq!(of_the_seat.first(), of_the_seat.last());
+}
+
+/// Of two new programs the unused one may have started after the old one was
+/// killed, and so have got its name. The one in use needs that name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_only_listed_its_tools_keeps_no_helper_from_its_session() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["--helpers", "single", "--release", "seats.release"];
+    let mut old = Harness::start(dir.path(), &mock.url, &args);
+    let answer = old.reads("a1", "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    let mut used = Harness::start(dir.path(), &mock.url, &args);
+    // It has its name once it answers.
+    used.ask("initialize", json!({})).await;
+    old.child.kill().await.unwrap();
+
+    let mut idle = Harness::start(dir.path(), &mock.url, &args);
+    let listed = idle.ask("tools/list", json!({})).await;
+    assert!(names(&listed).contains(&"lanes.get"), "{listed}");
+    let answer = used.reads("a1", "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    assert!(idle.child.try_wait().unwrap().is_none());
+    let exchanges = calls(&mock, "tokens.exchange");
+    let of_the_seat: Vec<&Value> = exchanges
+        .iter()
+        .filter(|(_, sent)| sent["grant"] == SINGLE)
+        .map(|(_, sent)| &sent["session_label"])
+        .collect();
+    assert_eq!(of_the_seat.first(), of_the_seat.last());
 }
 
 #[cfg(unix)]

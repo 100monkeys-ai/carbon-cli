@@ -4616,9 +4616,9 @@ fn exchange_refusal(
         // zaru ITEM-1065: the seat is at its session cap; the server's
         // sentence names the cap.
         if field("seat").as_deref() == Some("session_cap") {
-            return anyhow!(
+            return anyhow!(crate::agents::AtCap(format!(
                 "{cannot} its seat grant {grant} opens no session `{label}`: {message}"
-            );
+            )));
         }
         let sentence = match (
             *code,

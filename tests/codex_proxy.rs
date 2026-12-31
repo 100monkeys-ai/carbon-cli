@@ -276,7 +276,8 @@ async fn it_also_speaks_the_protocol_under_which_a_program_is_shared() {
     let versions = found["supportedVersions"].as_array().unwrap();
     assert!(versions.contains(&json!(NEW)), "{found}");
     assert!(versions.contains(&json!("2025-11-25")), "{found}");
-    assert_eq!(found["capabilities"], json!({"tools": {}}));
+    let offered = json!({"tools": {"listChanged": true}});
+    assert_eq!(found["capabilities"], offered);
     let info = &found["_meta"]["io.modelcontextprotocol/serverInfo"];
     assert_eq!(info["name"], "carbon", "{found}");
     assert_eq!(found["ttlMs"], 0);
