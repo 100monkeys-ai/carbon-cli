@@ -100,7 +100,9 @@ impl Changes {
 
     fn lacks(&self, token: &str, tool: &str) -> bool {
         let withheld = self.withheld.lock().unwrap();
-        withheld.iter().any(|(who, what)| who == token && what == tool)
+        withheld
+            .iter()
+            .any(|(who, what)| who == token && what == tool)
     }
 
     pub fn end_session(&self, session: &str) {

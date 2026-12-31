@@ -25,7 +25,9 @@ fn code(g: &GroundFirst, agent: &str, arguments: Value) -> Option<String> {
 
 fn code_of(carried: &Carried, arguments: Value) -> Option<String> {
     let beside = carried.beside(&json!({"name": "trees.get", "arguments": arguments}));
-    let code = beside.into_iter().find(|(name, _)| *name == "grounding_code");
+    let code = beside
+        .into_iter()
+        .find(|(name, _)| *name == "grounding_code");
     code.and_then(|(_, code)| code.as_str().map(str::to_owned))
 }
 
@@ -80,7 +82,9 @@ fn a_code_goes_with_the_text_it_came_with() {
 fn only_the_first_tool_is_told_that_the_code_is_carried() {
     let g = gate();
     let names = |tool: &str| {
-        let beside = g.carried("a").beside(&json!({"name": tool, "arguments": {}}));
+        let beside = g
+            .carried("a")
+            .beside(&json!({"name": tool, "arguments": {}}));
         beside.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
     };
     assert_eq!(names("rules.read"), ["carries_grounding_code"]);
