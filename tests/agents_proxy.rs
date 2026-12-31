@@ -1910,7 +1910,8 @@ async fn an_agent_is_told_when_its_own_seat_lacks_a_tool_of_the_list() {
 
     let runs = |_: &str| json!({"workspace": "w-5"});
     let copy = |name: &str| json!({"workspace": "w-5", "tree": "repos/x", "name": name});
-    let cases: [(&str, &dyn Fn(&str) -> Value, &str); 2] = [
+    type Arguments<'a> = &'a dyn Fn(&str) -> Value;
+    let cases: [(&str, Arguments<'_>, &str); 2] = [
         ("pipelines.runs", &runs, "pipelines.runs"),
         // One of the program's own, which calls the server's.
         ("materialize", &copy, "trees.materialize"),
