@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(new.session_under(&name, &new.helper("a1")), session);
         assert_ne!(new.session_under(&name, &new.helper("a2")), session);
         new.adopt(dead);
-        assert_eq!(new.adopted(), [name.clone()]);
+        assert_eq!(new.adopted(), std::slice::from_ref(&name));
         // It is held now, so the next program gets another name.
         assert_ne!(take("lead").name, name);
     }

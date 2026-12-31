@@ -1246,9 +1246,10 @@ impl Proxy {
     /// A message that wants no answer.
     fn noted(&self, message: &Value) {
         if message["method"] == "notifications/cancelled" {
-            let id = message["params"]["requestId"].to_string();
+            let given_up_id = &message["params"]["requestId"];
+            let id = given_up_id.to_string();
             let mut listeners = self.listeners.borrow_mut();
-            if let Some(at) = listeners.iter().position(|l| l.to_string() == id) {
+            if let Some(at) = listeners.iter().position(|l| l == given_up_id) {
                 listeners.remove(at);
                 self.under_way.borrow_mut().remove(&id);
             } else if let Some(given_up) = self.under_way.borrow_mut().get_mut(&id) {
