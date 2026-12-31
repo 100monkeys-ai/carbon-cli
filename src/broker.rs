@@ -20,6 +20,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::RwLock;
 
 use crate::auth::Token;
+use crate::mcp::{self, McpError, ToolInfo};
 
 /// The socket's file name in the child's directory.
 pub const SOCKET: &str = "broker.sock";
@@ -127,11 +128,26 @@ fn proxy_http() -> Result<reqwest::Client> {
         .map_err(|e| anyhow!("cannot make an HTTP client: {e}"))
 }
 
+/// What to tell the harness of `msg`, which was sent and got no answer. A
+/// write may have been done all the same, so that is said, with how to look
+/// among the tools the server `offered`.
+fn without_an_answer(msg: &serde_json::Value, offered: &[ToolInfo], cause: McpError) -> String {
+    let params = &msg["params"];
+    match params["name"].as_str() {
+        Some(name) if msg["method"] == "tools/call" && !mcp::reads_only(offered, name) => {
+            let keyed = mcp::has_idempotency_key(&params["arguments"]);
+            mcp::unanswered(offered, name, keyed, cause).to_string()
+        }
+        _ => cause.to_string(),
+    }
+}
+
 /// `carbon mcp proxy` (ADR-0234 D6, as amended 2026-12-19): an MCP server on
 /// stdio for a harness, forwarding each message to the Carbon MCP endpoint
 /// `endpoint` with the broker's current token, asked for on each request,
 /// so no harness holds the secret. Answers go to stdout one per line; a
-/// request the endpoint refuses is answered with a JSON-RPC error.
+/// request the endpoint refuses, or gives no answer to, is answered with a
+/// JSON-RPC error.
 pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
     use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
     use serde_json::{Value, json};
@@ -139,6 +155,8 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
     let http = proxy_http()?;
     let mut session: Option<String> = None;
     let mut protocol: Option<String> = None;
+    // The tools the harness was shown, as the server's answers went by.
+    let mut offered: Vec<ToolInfo> = Vec::new();
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
 
@@ -156,6 +174,8 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
         let is_init = msg.get("method").and_then(Value::as_str) == Some("initialize");
         let mut answers: Vec<Value> = Vec::new();
         let mut failure: Option<String> = None;
+        // Why no answer came to a message that was sent.
+        let mut lost: Option<McpError> = None;
         // A refused token is asked for again once: the broker may have renewed it.
         for attempt in 0..2 {
             let token = match fetch(socket).await {
@@ -182,8 +202,14 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
             }
             let mut resp = match req.send().await {
                 Ok(r) => r,
-                Err(e) => {
+                // Without a connection nothing was sent; past that, the
+                // server may have the message.
+                Err(e) if e.is_connect() || e.is_builder() => {
                     failure = Some(format!("the Carbon MCP endpoint cannot be reached: {e}"));
+                    break;
+                }
+                Err(e) => {
+                    lost = Some(McpError::NoAnswer(e.to_string()));
                     break;
                 }
             };
@@ -200,7 +226,15 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
             }
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
-                failure = Some(format!("HTTP {}: {}", status.as_u16(), body.trim()));
+                let refused = McpError::Http {
+                    status: status.as_u16(),
+                    body: mcp::truncate(body.trim(), 2000),
+                };
+                if refused.is_no_answer() {
+                    lost = Some(refused);
+                } else {
+                    failure = Some(format!("HTTP {}: {}", status.as_u16(), body.trim()));
+                }
                 break;
             }
             let ctype = resp
@@ -210,12 +244,15 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if ctype.starts_with("text/event-stream") {
-                let mut parser = crate::mcp::SseParser::default();
+                let mut parser = mcp::SseParser::default();
                 loop {
-                    let chunk = resp
-                        .chunk()
-                        .await
-                        .map_err(|e| anyhow!("the event stream broke: {e}"))?;
+                    let chunk = match resp.chunk().await {
+                        Ok(chunk) => chunk,
+                        Err(e) => {
+                            lost = Some(McpError::NoAnswer(e.to_string()));
+                            break;
+                        }
+                    };
                     let done = chunk.is_none();
                     let events = match chunk {
                         Some(c) => parser.feed(&c),
@@ -231,13 +268,16 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
                     }
                 }
             } else {
-                let text = resp.text().await.unwrap_or_default();
-                if !text.trim().is_empty() {
-                    match serde_json::from_str::<Value>(&text) {
+                match resp.text().await {
+                    Err(e) => lost = Some(McpError::NoAnswer(e.to_string())),
+                    Ok(text) if text.trim().is_empty() => {}
+                    Ok(text) => match serde_json::from_str::<Value>(&text) {
                         Ok(Value::Array(batch)) => answers.extend(batch),
                         Ok(v) => answers.push(v),
-                        Err(_) => failure = Some("the endpoint answered no JSON".into()),
-                    }
+                        Err(e) => {
+                            lost = Some(McpError::Protocol(format!("a message is not JSON ({e})")));
+                        }
+                    },
                 }
             }
             break;
@@ -247,6 +287,32 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
                 .iter()
                 .find_map(|a| a["result"]["protocolVersion"].as_str().map(str::to_owned))
                 .or(protocol);
+        }
+        if msg["method"] == "tools/list" {
+            if msg["params"]["cursor"].is_null() {
+                offered.clear();
+            }
+            let listed = answers
+                .iter()
+                .filter_map(|a| a["result"]["tools"].as_array());
+            offered.extend(listed.flatten().filter_map(ToolInfo::of));
+        }
+        // A harness waits for the answer to each of its requests, so one the
+        // server left out is said as well.
+        if let Some(id) = id.as_ref().filter(|_| msg.get("method").is_some()) {
+            let is_answered = answers.iter().any(|a| {
+                a["id"] == *id && (a.get("result").is_some() || a.get("error").is_some())
+            });
+            if is_answered {
+                lost = None;
+            } else if failure.is_none() && lost.is_none() {
+                lost = Some(McpError::Protocol(
+                    "the answer holds no response to the request".into(),
+                ));
+            }
+        }
+        if let Some(cause) = lost {
+            failure = Some(without_an_answer(&msg, &offered, cause));
         }
         if let (Some(reason), Some(id)) = (&failure, &id) {
             answers.push(

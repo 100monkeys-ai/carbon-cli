@@ -537,7 +537,8 @@ again. It stops with exit 1, says that the server may have done it, and names
 the call that shows it, such as `carbon call cuts.list` after a cut. A write
 that carried an `idempotency_key` can be sent again with the same key: if the
 first call was done, the server answers that call's result and writes nothing.
-A script that repeats commands should look first in the same way.
+A script that repeats commands should look first in the same way. A harness
+behind `carbon mcp proxy` is told the same, as the error of its call.
 
 ### Kept sessions
 

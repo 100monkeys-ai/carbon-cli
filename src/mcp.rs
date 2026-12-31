@@ -149,10 +149,69 @@ fn jitter() -> Duration {
 }
 
 /// Whether a call's arguments carry an `idempotency_key`.
-fn has_idempotency_key(arguments: &Value) -> bool {
+pub(crate) fn has_idempotency_key(arguments: &Value) -> bool {
     arguments["idempotency_key"]
         .as_str()
         .is_some_and(|k| !k.is_empty())
+}
+
+/// Whether `tools` lists the tool `readOnlyHint`.
+pub(crate) fn reads_only(tools: &[ToolInfo], wire: &str) -> bool {
+    tools.iter().any(|t| {
+        t.name == wire
+            && t.annotations
+                .as_ref()
+                .is_some_and(|a| a["readOnlyHint"].as_bool() == Some(true))
+    })
+}
+
+/// The error of a write that got no answer, with what to do next, going by
+/// the tools the server `offered`.
+pub(crate) fn unanswered(
+    offered: &[ToolInfo],
+    name: &str,
+    keyed: bool,
+    cause: McpError,
+) -> McpError {
+    let next = if keyed {
+        "Send it again with the same idempotency_key: if it was done, that answers its result and does nothing twice.".to_string()
+    } else {
+        match look_with(offered, name) {
+            Some(tool) => format!("Look with `carbon call {tool}` before you send it again."),
+            None => {
+                "Find out on the server whether it was done before you send it again.".to_string()
+            }
+        }
+    };
+    McpError::Unanswered {
+        tool: name.to_string(),
+        cause: Box::new(cause),
+        next,
+    }
+}
+
+/// A reading tool of `tools` that shows whether the write `name` was done:
+/// its family's `get`, or `list` for what a write creates.
+fn look_with(tools: &[ToolInfo], name: &str) -> Option<String> {
+    let dotted = if name.contains('.') {
+        name.to_string()
+    } else {
+        name.replacen('_', ".", 1)
+    };
+    let (family, act) = dotted.split_once('.')?;
+    let get = format!("{family}.get");
+    let list = format!("{family}.list");
+    let candidates = match (family, act) {
+        ("snapshots", "cut") => vec!["cuts.list".to_string()],
+        ("archives", _) => vec!["archives.deploy_status".to_string()],
+        (_, "create") => vec![list, get],
+        _ => vec![get, list],
+    };
+    candidates.into_iter().find(|c| {
+        tools
+            .iter()
+            .any(|t| t.name == *c || t.name == c.replace('.', "_"))
+    })
 }
 
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -238,7 +297,7 @@ impl McpError {
 
     /// True when a request that was sent got no answer of the server's own,
     /// so that whether it was done is not known.
-    fn is_no_answer(&self) -> bool {
+    pub(crate) fn is_no_answer(&self) -> bool {
         matches!(
             self,
             McpError::NoAnswer(_)
@@ -363,7 +422,7 @@ pub struct ToolInfo {
 
 impl ToolInfo {
     /// One item of `tools/list`; None for one with no name.
-    fn of(t: &Value) -> Option<Self> {
+    pub(crate) fn of(t: &Value) -> Option<Self> {
         Some(Self {
             name: t.get("name").and_then(Value::as_str)?.to_string(),
             description: t
@@ -980,57 +1039,13 @@ impl McpClient {
 
     /// Whether the server lists the tool `readOnlyHint`.
     fn reads_only(&self, wire: &str) -> bool {
-        self.listed().is_some_and(|l| {
-            l.tools.iter().any(|t| {
-                t.name == wire
-                    && t.annotations
-                        .as_ref()
-                        .is_some_and(|a| a["readOnlyHint"].as_bool() == Some(true))
-            })
-        })
+        self.listed().is_some_and(|l| reads_only(&l.tools, wire))
     }
 
     /// The error of a write that got no answer, with what to do next.
     fn unanswered(&self, name: &str, keyed: bool, cause: McpError) -> McpError {
-        let next = if keyed {
-            "Send it again with the same idempotency_key: if it was done, that answers its result and does nothing twice.".to_string()
-        } else {
-            match self.look_with(name) {
-                Some(tool) => format!("Look with `carbon call {tool}` before you send it again."),
-                None => "Find out on the server whether it was done before you send it again."
-                    .to_string(),
-            }
-        };
-        McpError::Unanswered {
-            tool: name.to_string(),
-            cause: Box::new(cause),
-            next,
-        }
-    }
-
-    /// A reading tool the server offers that shows whether the write `name`
-    /// was done: its family's `get`, or `list` for what a write creates.
-    fn look_with(&self, name: &str) -> Option<String> {
-        let dotted = if name.contains('.') {
-            name.to_string()
-        } else {
-            name.replacen('_', ".", 1)
-        };
-        let (family, act) = dotted.split_once('.')?;
-        let get = format!("{family}.get");
-        let list = format!("{family}.list");
-        let candidates = match (family, act) {
-            ("snapshots", "cut") => vec!["cuts.list".to_string()],
-            ("archives", _) => vec!["archives.deploy_status".to_string()],
-            (_, "create") => vec![list, get],
-            _ => vec![get, list],
-        };
-        let tools = self.listed()?.tools;
-        candidates.into_iter().find(|c| {
-            tools
-                .iter()
-                .any(|t| t.name == *c || t.name == c.replace('.', "_"))
-        })
+        let tools = self.listed().map(|l| l.tools).unwrap_or_default();
+        unanswered(&tools, name, keyed, cause)
     }
 
     /// A rider on a reply, such as a seat's working set (Carbon Forge
@@ -1458,7 +1473,7 @@ pub fn describe_headers(h: &HeaderMap, prefix: &str) -> String {
     out
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
