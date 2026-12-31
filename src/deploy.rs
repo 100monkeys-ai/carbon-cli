@@ -231,7 +231,58 @@ pub fn changes(label: &str, before: Option<&Value>, now: &Value) -> Vec<String> 
     out
 }
 
-/// The final table for one cut: one line per run, failures with their URL.
+/// The failed jobs a server names in a failed run: each with its failed
+/// steps, its annotations, and a note where the server left something out.
+/// Empty for a run that has none, and from a server that names none.
+fn failed_jobs(run: &Value) -> String {
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let list = |v: &Value, k: &str| v.get(k).and_then(Value::as_array).cloned();
+    let mut out = String::new();
+    for job in list(run, "failed_jobs").unwrap_or_default() {
+        let state = text(&job, "conclusion").unwrap_or_else(|| "failure".into());
+        let name = text(&job, "name").unwrap_or_else(|| "(job)".into());
+        let id = job.get("id").map(Value::to_string).unwrap_or_default();
+        out.push_str(&format!("    {} {name} (job {id})  {state}", mark(&state)));
+        if let Some(u) = text(&job, "html_url") {
+            out.push_str(&format!("  {u}"));
+        }
+        out.push('\n');
+        for step in list(&job, "failed_steps").unwrap_or_default() {
+            let number = step.get("number").and_then(Value::as_u64);
+            out.push_str(&format!(
+                "      step {}: {}\n",
+                number.map_or_else(|| "?".into(), |n| n.to_string()),
+                text(&step, "name").unwrap_or_default()
+            ));
+        }
+        for note in list(&job, "annotations").unwrap_or_default() {
+            let mut line = text(&note, "level").unwrap_or_else(|| "note".into());
+            if let Some(path) = text(&note, "path") {
+                line.push_str(&format!(" {path}"));
+                if let Some(n) = note.get("line").and_then(Value::as_u64) {
+                    line.push_str(&format!(":{n}"));
+                }
+            }
+            for part in ["title", "message"] {
+                if let Some(said) = text(&note, part) {
+                    line.push_str(&format!(": {said}"));
+                }
+            }
+            // Every line of it stays under its job.
+            out.push_str(&format!("      {}\n", line.replace('\n', "\n        ")));
+        }
+        if let Some(note) = text(&job, "note") {
+            out.push_str(&format!("      {note}\n"));
+        }
+    }
+    if let Some(note) = text(run, "failed_jobs_note") {
+        out.push_str(&format!("    {note}\n"));
+    }
+    out
+}
+
+/// The final table for one cut: one line per run, failures with their URL
+/// and the failed jobs the server names.
 pub fn render(label: &str, status: &Value) -> String {
     let phase = Phase::of(status);
     let push = push_words(status.get("push_job"));
@@ -256,7 +307,8 @@ pub fn render(label: &str, status: &Value) -> String {
         .map(|r| r.name.chars().count())
         .max()
         .unwrap_or(0);
-    for r in all {
+    let given = status.get("runs").and_then(Value::as_array);
+    for (r, run) in all.into_iter().zip(given.into_iter().flatten()) {
         let state = run_state(&r);
         out.push_str(&format!("  {} {:<width$}  {state}", mark(state), r.name));
         if state != "success" {
@@ -265,6 +317,7 @@ pub fn render(label: &str, status: &Value) -> String {
             }
         }
         out.push('\n');
+        out.push_str(&failed_jobs(run));
     }
     out.trim_end().to_string()
 }
@@ -327,6 +380,34 @@ mod tests {
         assert!(render("t", &queued).starts_with("t: push queued, position 4 (cut c1"));
         assert!(render("t", &failed).starts_with("t: push FAILED: refused (cut c1"));
         assert!(render("t", &done).starts_with("t: no runs (cut c1"));
+    }
+
+    #[test]
+    fn a_failed_run_shows_its_failed_jobs() {
+        let v = status(
+            "failure",
+            json!([{"id": 1, "name": "ci", "status": "completed", "conclusion": "failure",
+                    "html_url": "https://x/1", "failed_jobs_note": "Only 10 are answered.",
+                    "failed_jobs": [
+                {"id": 11, "name": "check", "conclusion": "failure", "html_url": "https://x/11",
+                 "failed_steps": [{"number": 2, "name": "Types", "conclusion": "failure"}],
+                 "annotations": [
+                    {"level": "failure", "path": "src/a.ts", "line": 3, "title": "TS2322",
+                     "message": "not assignable\nto string"},
+                    {"level": "warning", "path": null, "line": null, "title": null,
+                     "message": "old action"}],
+                 "note": "Only 10 of its annotations are answered."}]}]),
+        );
+        let expected = "  ✗ ci  failure  https://x/1
+    ✗ check (job 11)  failure  https://x/11
+      step 2: Types
+      failure src/a.ts:3: TS2322: not assignable
+        to string
+      warning: old action
+      Only 10 of its annotations are answered.
+    Only 10 are answered.";
+        let shown = render("t", &v);
+        assert_eq!(shown.split_once('\n').unwrap().1, expected);
     }
 
     #[test]
