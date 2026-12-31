@@ -518,7 +518,10 @@ holds under a seat grant, from the OS keychain to the file store, and sets
 its `token_store`; `--to keychain` moves them back. Each credential is
 written, read back and compared by fingerprint (the first 16 hex digits of
 its SHA-256) before it leaves the old store, and only the fingerprints are
-printed. The keychain must answer for the move: unlock it first.
+printed. The keychain must answer for the move: unlock it first. When it
+cannot be read, nothing is moved and the error names the way without it:
+`carbon config set token_store file`, after which a grant-backed profile takes
+a new token at its next call and any other signs in again.
 
 What it protects against: other users of the machine, and anything that
 reads the files without running as you. What it does not: a plaintext store

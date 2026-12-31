@@ -515,6 +515,12 @@ pub async fn migrate(server: &str, profile: &str, to: StoreKind) -> Result<Vec<(
         );
     }
     let sign_in = account(server, Some(profile));
+    if to == StoreKind::File {
+        let first = sign_in.clone();
+        bounded(move || OsKeychain.get(&first).map(|_| ()))
+            .await
+            .map_err(|e| keychain_unread(profile, e))?;
+    }
     let index = sessions_account(server, profile);
     let file = FileStore::from_env()?;
     let (srv, prof) = (server.to_string(), profile.to_string());
@@ -545,6 +551,15 @@ pub async fn migrate(server: &str, profile: &str, to: StoreKind) -> Result<Vec<(
             (what.to_string(), f)
         })
         .collect())
+}
+
+/// Why `auth migrate --to file` moved nothing, and what to run instead: the
+/// file store needs nothing from a keychain that cannot be read (zaru
+/// ITEM-2079).
+fn keychain_unread(profile: &str, e: anyhow::Error) -> anyhow::Error {
+    e.context(format!(
+        "nothing was moved, because the OS keychain did not give the profile's tokens. To use the file store without them, run `carbon --profile {profile} config set token_store file`; a profile with a seat grant then takes a new token at its next call, and any other signs in again with `carbon --profile {profile} auth login`"
+    ))
 }
 
 /// A profile name: 1 to 32 lowercase letters, digits and dashes.
@@ -1539,6 +1554,31 @@ if [ "$out" = - ]; then printf %s "$r"; else printf %s "$r" >"$out"; fi
         let f = super::fingerprint("s1");
         assert_eq!(f.len(), 16);
         assert!(f.chars().all(|c| c.is_ascii_hexdigit()) && !f.contains("s1"));
+    }
+
+    /// zaru ITEM-2079: a keychain that cannot be read is no dead end for the
+    /// move to files, and a stalled one stays known as stalled.
+    #[test]
+    fn a_move_from_a_keychain_that_cannot_be_read_says_what_to_run_instead() {
+        let e = super::keychain_unread(
+            "worker-5",
+            anyhow!("the OS keychain could not be read: no answer"),
+        );
+        let m = format!("{e:#}");
+        assert!(m.contains("nothing was moved"), "{m}");
+        assert!(
+            m.contains("`carbon --profile worker-5 config set token_store file`"),
+            "{m}"
+        );
+        assert!(m.contains("`carbon --profile worker-5 auth login`"), "{m}");
+        assert!(
+            m.contains("the OS keychain could not be read: no answer"),
+            "{m}"
+        );
+
+        let after = std::time::Duration::from_secs(10);
+        let e = super::keychain_unread("default", anyhow!(super::KeychainStalled { after }));
+        assert!(e.downcast_ref::<super::KeychainStalled>().is_some());
     }
 
     #[test]
