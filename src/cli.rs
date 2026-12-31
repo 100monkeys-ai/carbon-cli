@@ -6161,6 +6161,8 @@ enum Outcome {
     Success,
     Failure,
     NoRuns,
+    /// A workflow the push is expected to run never reported.
+    Incomplete,
     /// The push failed, so nothing reached the remote.
     PushFailed,
     TimedOut,
@@ -6174,6 +6176,7 @@ impl Outcome {
             Outcome::Success => "success",
             Outcome::Failure => "failure",
             Outcome::NoRuns => "no_runs",
+            Outcome::Incomplete => "incomplete",
             Outcome::PushFailed => "push_failed",
             Outcome::TimedOut => "timed_out",
             Outcome::AlreadyPushed => "already_pushed",
@@ -6258,6 +6261,13 @@ async fn watch_deploys(
                 t.outcome = Some(outcome_of(&v));
             } else if phase == Phase::Waiting && deploy::push_failed(&v) {
                 t.outcome = Some(Outcome::PushFailed);
+            } else if phase == Phase::Incomplete {
+                // The workflow may start late, as one that follows another
+                // does: it has the time a cut with no runs has.
+                let since = *waiting_since[i].get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= w.no_runs_grace {
+                    t.outcome = Some(Outcome::Incomplete);
+                }
             } else if phase == Phase::Waiting && !deploy::push_pending(&v) {
                 let since = *waiting_since[i].get_or_insert_with(std::time::Instant::now);
                 if since.elapsed() >= w.no_runs_grace {
@@ -6305,6 +6315,10 @@ async fn watch_deploys(
             match t.outcome {
                 Some(Outcome::NoRuns) => println!(
                     "  no Actions runs appeared within {}s: the remote may have no workflow for this commit",
+                    w.no_runs_grace.as_secs()
+                ),
+                Some(Outcome::Incomplete) => println!(
+                    "  a workflow this cut's push should run did not report within {}s of the others ending: nothing says it was deployed",
                     w.no_runs_grace.as_secs()
                 ),
                 Some(Outcome::AlreadyPushed) => println!(

@@ -25,6 +25,9 @@ done, or if `--timeout` (default 30m) passes.
 `--interval` sets how often it reads (default 5s). `archive push --wait` does
 the same for a push already rendered. `archive deploy-status [--cut c] [--wait]`
 only reads, and without `--cut` it picks the newest cut rendered for the tree.
+Where the server names the workflows the push should run, a cut is `INCOMPLETE`
+while one of them has no run: `--wait` gives it `--no-runs-grace`, then exits
+with an error naming it. It is never reported as deployed.
 A push is a queued job, and it can take minutes. Without `--wait`,
 `archive publish` ends once the pushes are queued: it says so and names each
 tree's job. Until the cut has a run, `archive deploy-status` reports the push

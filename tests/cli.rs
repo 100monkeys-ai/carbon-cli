@@ -2455,6 +2455,32 @@ async fn push_wait_exits_1_and_names_the_failed_run() {
     );
 }
 
+/// Carbon Forge ADR-0242 D5, Update of 2026-12-23: `--wait` never ends in
+/// success while a workflow the push is expected to run has not reported.
+#[tokio::test]
+async fn deploy_wait_fails_naming_a_workflow_that_never_reported() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| {
+            handler(|name, _| match name {
+                "archives.deploy_status" => {
+                    let mut v = deploy_reply("v1", "success");
+                    v["summary"] = json!("incomplete");
+                    v["missing"] = json!(["publish site"]);
+                    Reply::Json(v)
+                }
+                other => Reply::Error(format!("unexpected {other}")),
+            })
+        })
+        .await;
+    let mut args = vec!["-w", "ws", "-t", "repos/a", "archive", "deploy-status"];
+    args.extend(["--cut", "v1", "--wait"]);
+    args.extend(FAST);
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 1, "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("publish site  has not reported"), "{}", r.stdout);
+}
+
 #[tokio::test]
 async fn deploy_status_finds_the_newest_rendered_cut_and_gives_up_without_runs() {
     let mock = Mock::builder()

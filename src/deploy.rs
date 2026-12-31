@@ -44,12 +44,15 @@ pub enum Phase {
     InProgress,
     Success,
     Failure,
+    /// Every run there is succeeded, and an expected workflow has none.
+    Incomplete,
 }
 
 impl Phase {
     pub fn of(status: &Value) -> Phase {
         match status.get("summary").and_then(Value::as_str) {
-            Some("success") => Phase::Success,
+            Some("success") if missing(status).is_empty() => Phase::Success,
+            Some("success" | "incomplete") => Phase::Incomplete,
             Some("failure") => Phase::Failure,
             Some("in_progress") => Phase::InProgress,
             _ => Phase::Waiting,
@@ -59,6 +62,18 @@ impl Phase {
     pub fn finished(self) -> bool {
         matches!(self, Phase::Success | Phase::Failure)
     }
+}
+
+/// The workflows the cut's push is expected to run that have no run yet, as
+/// the server names them (`missing`); none from a server that names none.
+pub fn missing(status: &Value) -> Vec<String> {
+    status
+        .get("missing")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// One run, as `archives.deploy_status` lists it.
@@ -196,7 +211,12 @@ pub fn without_runs(status: &Value, prior: &[String]) -> Value {
             Some("success" | "skipped" | "neutral")
         )
     }) {
-        "success"
+        // What the server says is missing is missing whichever runs are kept.
+        if Phase::of(status) == Phase::Incomplete {
+            "incomplete"
+        } else {
+            "success"
+        }
     } else {
         "failure"
     };
@@ -295,6 +315,7 @@ pub fn render(label: &str, status: &Value) -> String {
         Phase::Success => "deployed",
         Phase::Failure => "FAILED",
         Phase::InProgress => "still running",
+        Phase::Incomplete => "INCOMPLETE",
         // No run yet: the push has not reached the remote, or started none.
         Phase::Waiting => push.as_deref().unwrap_or("no runs"),
     };
@@ -323,6 +344,9 @@ pub fn render(label: &str, status: &Value) -> String {
         }
         out.push('\n');
         out.push_str(&failed_jobs(run));
+    }
+    for name in missing(status) {
+        out.push_str(&format!("  … {name}  has not reported\n"));
     }
     out.trim_end().to_string()
 }
@@ -413,6 +437,31 @@ mod tests {
     Only 10 are answered.";
         let shown = render("t", &v);
         assert_eq!(shown.split_once('\n').unwrap().1, expected);
+    }
+
+    /// Carbon Forge ADR-0242 D5, Update of 2026-12-23: a workflow that has not
+    /// reported is never a success, also when an earlier push's runs are left
+    /// out and the summary is worked out here.
+    #[test]
+    fn a_missing_workflow_is_never_a_success() {
+        let mut v = status(
+            "incomplete",
+            json!([{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"},
+                   {"id": 2, "name": "ci", "status": "completed", "conclusion": "success"}]),
+        );
+        v["missing"] = json!(["deploy"]);
+        assert_eq!(Phase::of(&v), Phase::Incomplete);
+        assert!(!Phase::of(&v).finished());
+        assert_eq!(
+            Phase::of(&without_runs(&v, &["1".to_string()])),
+            Phase::Incomplete
+        );
+        let table = render("t", &v);
+        assert!(table.starts_with("t: INCOMPLETE (cut c1"), "{table}");
+        assert!(table.contains("deploy  has not reported"), "{table}");
+        // A server that answers `missing` beside a success it should not have.
+        v["summary"] = json!("success");
+        assert_eq!(Phase::of(&v), Phase::Incomplete);
     }
 
     #[test]
