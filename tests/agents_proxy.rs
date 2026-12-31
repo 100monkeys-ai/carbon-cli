@@ -207,6 +207,17 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
                 "lanes.get" if args["label"] == "forbidden" => {
                     Reply::Http(403, "not from here".into())
                 }
+                // A list, from a harness that was not shown the argument and so
+                // sent it as a text.
+                "lanes.get" if args["fields"].is_string() => Reply::Rpc(
+                    -32602,
+                    "fields must be an array; got a string".into(),
+                    json!({"fields": {"fields": "must be an array; got a string"}}),
+                ),
+                "lanes.get" if args["label"] == "marked" => Reply::Rider(
+                    json!({"tool": name}),
+                    json!({"schema_changed": {"tool": name, "hash": "ab"}}),
+                ),
                 "tokens.exchange" => {
                     if args["grant"] == SINGLE {
                         // As the specification has it (R8.12): the same label
@@ -1775,6 +1786,128 @@ async fn the_harness_is_told_once_the_servers_tools_can_be_had_again() {
     assert!(!is_refused(&answer), "{answer}");
     let news = h.wrote.matches("notifications/tools/list_changed").count();
     assert_eq!(news, 1, "{}", h.wrote);
+}
+
+/// How often the server was asked for its tools. It gives them in two pages.
+fn lists(mock: &Mock) -> usize {
+    let seen = mock.requests();
+    seen.iter().filter(|r| r.method == "tools/list").count() / 2
+}
+
+/// A release of the server: `lanes.get` takes `fields`, and there is a new tool.
+fn has_a_release(mock: &Mock) {
+    let takes = json!({"type": "object", "properties": {
+        "workspace": {"type": "string"}, "label": {"type": "string"},
+        "fields": {"type": "array", "items": {"type": "string"}}}});
+    mock.changes.set_schema("lanes.get", takes);
+    mock.changes.add_tool("lanes.newest");
+}
+
+/// Waits until `is_so`.
+async fn until(is_so: impl Fn() -> bool) {
+    let all = async {
+        while !is_so() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let in_time = tokio::time::timeout(Duration::from_secs(20), all).await;
+    assert!(in_time.is_ok(), "not in time");
+}
+
+/// A harness keeps the list of tools it was given. After a release of the
+/// server it would send what that list knows, for as long as the chat goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_harness_is_told_when_the_servers_tools_changed() {
+    let ground = json!({"workspace": "w-5"});
+    let refused = json!({"workspace": "w-5", "label": "x", "fields": "[\"status\"]"});
+    let marked = json!({"workspace": "w-5", "label": "marked"});
+    for (agent, lane, refuses) in [
+        (MAIN, &refused, true),
+        ("a1", &refused, true),
+        (MAIN, &marked, false),
+    ] {
+        let mock = server(Revoked::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Harness::start(dir.path(), &mock.url, &FIRST);
+        let listed = h.ask("tools/list", json!({})).await;
+        assert!(!names(&listed).contains(&"lanes.newest"), "{listed}");
+        h.call(agent, "cortex.ground", ground.clone()).await;
+        let sessions = calls(&mock, "tokens.exchange").len();
+
+        has_a_release(&mock);
+        let answer = h.call(agent, "lanes.get", lane.clone()).await;
+        assert_eq!(is_refused(&answer), refuses, "{answer}");
+        h.is_told_of_tools().await;
+        let listed = h.ask("tools/list", json!({})).await;
+        assert!(names(&listed).contains(&"lanes.newest"), "{listed}");
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let tool = tools.iter().find(|t| t["name"] == "lanes.get").unwrap();
+        let takes = &tool["inputSchema"]["properties"];
+        assert_eq!(takes["fields"]["type"], "array", "{tool}");
+
+        // The agent works on in its session, and what it has read still counts.
+        for tool in ["lanes.get", "lanes.newest"] {
+            let answer = h.call(agent, tool, ground.clone()).await;
+            assert!(!is_refused(&answer), "{answer}");
+        }
+        assert_eq!(calls(&mock, "tokens.exchange").len(), sessions);
+        let news = h.wrote.matches("notifications/tools/list_changed").count();
+        assert_eq!(news, 1, "{}", h.wrote);
+    }
+}
+
+/// Most refused arguments are an agent's mistake and no release.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_did_not_change_is_not_announced() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &[]);
+    h.ask("tools/list", json!({})).await;
+    assert_eq!(lists(&mock), 1);
+    let wrong = json!({"workspace": "w-5", "label": "x", "fields": "status"});
+    let answer = h.call(MAIN, "lanes.get", wrong.clone()).await;
+    assert!(is_refused(&answer), "{answer}");
+    until(|| lists(&mock) == 2).await;
+    // It looked in vain, so the next mistakes do not make it look at once.
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let answer = h.call(MAIN, "lanes.get", wrong.clone()).await;
+        assert!(is_refused(&answer), "{answer}");
+    }
+    h.reads(MAIN, "w-5").await;
+    assert_eq!(lists(&mock), 2);
+    assert!(!h.wrote.contains("list_changed"), "{}", h.wrote);
+}
+
+/// The tools are those of the main agent's seat. Where only a helper works, that
+/// seat is held no longer than it takes to ask for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_for_new_tools_keeps_no_seat_and_tells_who_subscribed() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let args = [&ON_SINGLE[..], &["--helpers", "hand"]].concat();
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let newest = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28"});
+    h.ask("tools/list", json!({"_meta": newest})).await;
+    until(|| calls(&mock, "seats.release").len() == 1).await;
+    let wants = json!({"_meta": newest, "notifications": {"toolsListChanged": true}});
+    let stream = h.send("subscriptions/listen", wants).await;
+    let ground = json!({"workspace": "w-5"});
+    h.call("a1", "cortex.ground", ground).await;
+
+    has_a_release(&mock);
+    let lane = json!({"workspace": "w-5", "label": "x", "fields": "status"});
+    let answer = h.call("a1", "lanes.get", lane).await;
+    assert!(is_refused(&answer), "{answer}");
+    h.is_told_of_tools().await;
+    let method = "notifications/tools/list_changed";
+    let news = json!({"jsonrpc": "2.0", "method": method, "params": {
+        "_meta": {"io.modelcontextprotocol/subscriptionId": stream}}});
+    let said: Vec<&Value> = h.said.iter().filter(|s| s["method"] == method).collect();
+    assert_eq!(said, [&news]);
+    until(|| calls(&mock, "seats.release").len() == 2).await;
+    let answer = h.reads("a1", "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

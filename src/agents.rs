@@ -21,7 +21,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -32,6 +32,7 @@ use tokio::task::{JoinSet, LocalSet};
 use crate::call_owner::{Agent, CallOwners, Refusal, WAIT};
 use crate::call_tickets;
 use crate::ground_first::{self, GroundFirst, Started, WHOLE};
+use crate::list_age::ListAge;
 use crate::mcp::{self, McpClient, McpError};
 use crate::own_run::Run;
 use crate::own_tools::{self, OwnTools};
@@ -552,6 +553,10 @@ struct Proxy {
     /// sessions through one program, so there it is the main agent of the first.
     places: RefCell<HashMap<Option<String>, Rc<Place>>>,
     tools: Mutex<Option<Rc<Vec<Value>>>>,
+    /// When to ask the server for them again.
+    list_age: ListAge,
+    /// The harness was given others than these.
+    is_outdated: Cell<bool>,
     /// The harness has a stand-in in place of the server's tools.
     stands_in: Cell<bool>,
     /// It has it because the main agent's seat is full.
@@ -787,6 +792,14 @@ impl Proxy {
         if let Some(tools) = held.as_ref().filter(|_| !again) {
             return Ok(tools.clone());
         }
+        let tools = Rc::new(self.ask_for_tools().await?);
+        *held = Some(tools.clone());
+        Ok(tools)
+    }
+
+    /// Asks the server for the tools, in the main agent's session.
+    async fn ask_for_tools(&self) -> Result<Vec<Value>> {
+        self.list_age.asked(Instant::now());
         let main = self.place(None);
         let mut tools = self
             .send(&main, |open| async move {
@@ -822,9 +835,37 @@ impl Proxy {
             }
             tools.push(tool);
         }
-        let tools = Rc::new(tools);
-        *held = Some(tools.clone());
         Ok(tools)
+    }
+
+    /// After a call: where the server may have other tools by now, asks for them
+    /// and tells the harness if it has. Calls go on meanwhile by the list there
+    /// is, which also stays where no other can be had.
+    async fn look_again(&self) {
+        let before = self.tools.lock().await.clone();
+        let Some(before) = before else {
+            return;
+        };
+        if !self.list_age.begins(Instant::now()) {
+            return;
+        }
+        let found = self.ask_for_tools().await;
+        let mut is_new = false;
+        if let Ok(tools) = found {
+            let mut held = self.tools.lock().await;
+            // The harness may have asked for the list meanwhile, and has it.
+            let is_same = held.as_ref().is_some_and(|held| Rc::ptr_eq(held, &before));
+            if is_same && *before != tools {
+                *held = Some(Rc::new(tools));
+                self.is_outdated.set(true);
+                is_new = true;
+            }
+        }
+        self.list_age.looked(Instant::now(), is_new);
+        if is_new {
+            self.has_tools().await;
+        }
+        self.give_back().await;
     }
 
     /// The answer to `tools/list`. A harness that gets an error there tells
@@ -836,6 +877,7 @@ impl Proxy {
         self.is_full.set(tools.as_ref().is_err_and(is_at_cap));
         match tools {
             Ok(tools) => {
+                self.is_outdated.set(false);
                 let tools: Vec<Value> = tools.iter().map(|t| self.harness.lists(t)).collect();
                 json!({ "tools": tools })
             }
@@ -851,13 +893,18 @@ impl Proxy {
         }
     }
 
-    /// Tells the harness to list the tools again, now that they can be had. In
-    /// the newest revision only a harness that subscribed may be told; one that
-    /// has not yet is told when it does.
+    /// Tells the harness to list the tools again, where they can be had now or
+    /// are others than it was given. In the newest revision only a harness that
+    /// subscribed may be told; one that has not yet is told when it does.
     async fn has_tools(&self) {
         let is_newest = self.speaks_newest.get();
         let listeners = self.listeners.borrow().clone();
-        if (is_newest && listeners.is_empty()) || !self.stands_in.replace(false) {
+        if is_newest && listeners.is_empty() {
+            return;
+        }
+        let had_none = self.stands_in.replace(false);
+        let had_others = self.is_outdated.replace(false);
+        if !had_none && !had_others {
             return;
         }
         let mut news = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
@@ -1028,7 +1075,13 @@ impl Proxy {
     async fn forward(&self, place: &Rc<Place>, tool: &str, arguments: &Value) -> Result<Value> {
         self.send(place, |open| {
             let arguments = arguments.clone();
-            async move { anyhow::Ok(open.client.forward(tool, arguments).await?) }
+            async move {
+                let answer = open.client.forward(tool, arguments).await;
+                if mcp::says_schema_changed(&answer) {
+                    self.list_age.doubted();
+                }
+                anyhow::Ok(answer?)
+            }
         })
         .await
     }
@@ -1312,6 +1365,8 @@ pub async fn serve(
         first_session: RefCell::default(),
         places: RefCell::default(),
         tools: Mutex::new(None),
+        list_age: ListAge::default(),
+        is_outdated: Cell::new(false),
         stands_in: Cell::new(false),
         is_full: Cell::new(false),
         looks: Cell::new(false),
@@ -1359,10 +1414,13 @@ pub async fn serve(
                 let proxy = proxy.clone();
                 running.spawn_local(async move {
                     let is_list = message["method"] == "tools/list";
+                    let is_call = message["method"] == "tools/call";
                     proxy.reply(id, message).await;
                     // Beside the calls, which the end of this program waits for.
                     if is_list {
                         tokio::task::spawn_local(async move { proxy.after_the_list().await });
+                    } else if is_call {
+                        tokio::task::spawn_local(async move { proxy.look_again().await });
                     }
                 });
             };

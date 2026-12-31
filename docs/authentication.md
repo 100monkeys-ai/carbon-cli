@@ -252,6 +252,12 @@ did what:
   and so does every call. Once the tools can be had, the harness is told. Where
   the seat was full, the program looks by itself whether it still is, at first
   after five seconds and later once a minute.
+- A release of the server may change its tools while the program runs. The program
+  asks for the list again when an agent calls and the list is ten minutes old, and
+  at once when the server refuses an argument or says that a tool has changed. If
+  such a look finds nothing new, the next refusal within a minute starts none. The
+  harness is told only when the list did change. No agent loses its session or
+  has to begin again.
 - Where the server lists a short answer for a tool, agents get it without asking:
   this program sets the tool's argument `answer` to `short`. An agent that needs
   the rest sets it to `whole`. A server that lists none is called as before.

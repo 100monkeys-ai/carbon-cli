@@ -296,7 +296,7 @@ const PROTOCOL_CHANGED: &str = "Unsupported protocol version";
 /// True when the answer to a call says the tool's schema is not the one this
 /// session was shown (`schema_changed`, Carbon Forge ADR-0241 D4), or refuses
 /// the arguments, which may be the same thing said another way.
-fn says_schema_changed(answer: &Result<Value, McpError>) -> bool {
+pub(crate) fn says_schema_changed(answer: &Result<Value, McpError>) -> bool {
     let named = |v: &Value| v.get("schema_changed").is_some();
     match answer {
         Ok(result) => tool_result_riders(result)
