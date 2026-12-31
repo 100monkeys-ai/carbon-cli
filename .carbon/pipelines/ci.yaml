@@ -92,11 +92,14 @@ spec:
             set -eu
             rustup component add rustfmt clippy
             cp -a /workspace/. /src/ && cd /src
-            cargo fmt --all --check
-            cargo clippy --all-targets --locked -- -D warnings
-            cargo test --locked
+            # Each check runs, also after one has failed: one run names every fault.
+            status=0
+            cargo fmt --all --check || status=1
+            cargo clippy --all-targets --locked -- -D warnings || status=1
+            cargo test --locked || status=1
+            exit "$status"
         env:
-          CARGO_TERM_COLOR: always
+          CARGO_TERM_COLOR: never
           CARGO_TARGET_DIR: /cache/target
           CARBON_KEYRING: 'off'
         volumes:

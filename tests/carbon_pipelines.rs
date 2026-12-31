@@ -217,14 +217,42 @@ fn every_github_workflow_is_translated_or_stays_with_a_reason() {
     );
 }
 
+/// One run names every fault: a check that fails stops none after it, and any
+/// makes the step red at its end. The output has no colour codes.
+#[test]
+fn check_runs_clippy_and_the_tests_after_a_format_fault() {
+    let command = command_of("CHECK");
+    let lines: Vec<&str> = command.lines().map(str::trim).collect();
+    let checks: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("cargo "))
+        .collect();
+    assert_eq!(
+        checks,
+        [
+            "cargo fmt --all --check || status=1",
+            "cargo clippy --all-targets --locked -- -D warnings || status=1",
+            "cargo test --locked || status=1",
+        ]
+    );
+    assert!(lines.contains(&"status=0"), "status starts at 0");
+    assert_eq!(lines.last(), Some(&"exit \"$status\""));
+    let check = &states()[&Value::String("CHECK".into())];
+    assert_eq!(check["env"]["CARGO_TERM_COLOR"].as_str(), Some("never"));
+}
+
 /// GitHub's commands run unchanged: every `run` line of the job is a line of
-/// its state's command.
+/// its state's command, which may go on after it failed (`|| status=1`).
 #[test]
 fn the_states_run_the_github_commands() {
     let jobs = github_jobs();
     for job in SAME_COMMANDS {
         let command = command_of(&state_of_job(job));
-        let lines: BTreeSet<&str> = command.lines().map(str::trim).collect();
+        let lines: BTreeSet<&str> = command
+            .lines()
+            .map(|l| l.trim().trim_end_matches(" || status=1"))
+            .collect();
         let steps = jobs[&Value::String(job.to_string())]["steps"]
             .as_sequence()
             .unwrap_or_else(|| panic!("{job} has steps"));
