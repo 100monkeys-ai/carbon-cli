@@ -66,6 +66,9 @@ spec:
     labels:
       pipeline: ci
   spec:
+    # The time a step waits for room counts against the run, and a run that names
+    # no limit ends after 6 hours (AEGIS ADR-015, Update of 2026-12-23).
+    timeout: 12h
     initial_state: START
     states:
       # The initial state cannot declare needs (AEGIS ADR-015, Update of
@@ -90,6 +93,9 @@ spec:
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             rustup component add rustfmt clippy
             cp -a /workspace/. /src/ && cd /src
             # Each check runs, also after one has failed: one run names every fault.
@@ -129,6 +135,9 @@ spec:
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
@@ -171,6 +180,9 @@ spec:
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             cp -a /workspace/. /src/ && cd /src
             CARGO_TARGET_DIR=/cache/release cargo build --locked --release
             manifest="${CARBON_MANIFEST:-}"
@@ -209,6 +221,9 @@ spec:
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             cp -a /workspace/. /src/ && cd /src
             cargo package --locked --list
             cargo publish --locked --dry-run

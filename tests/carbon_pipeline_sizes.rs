@@ -13,12 +13,17 @@ use serde_yaml::{Mapping, Value};
 const MOST_MEMORY_MIB: u64 = 3072;
 const MOST_CPU_MILLICORES: u64 = 2000;
 
-fn states() -> Mapping {
+/// The pipeline's own manifest: its states and its limit.
+fn workflow() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".carbon/pipelines/ci.yaml");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("{} is not readable: {e}", path.display()));
     let ci: Value = serde_yaml::from_str(&text).expect("ci.yaml is YAML");
-    ci["spec"]["spec"]["states"]
+    ci["spec"]["spec"].clone()
+}
+
+fn states() -> Mapping {
+    workflow()["states"]
         .as_mapping()
         .expect("ci.yaml's manifest has states")
         .clone()
@@ -73,6 +78,38 @@ fn together(states: &Mapping) -> Vec<Vec<String>> {
         sets.extend(joined);
     }
     sets
+}
+
+/// The hours a step waits for room count against the run, and a run that names
+/// no limit has six (AEGIS ADR-015, Update of 2026-12-23).
+#[test]
+fn a_run_may_wait_for_room_for_hours() {
+    assert_eq!(workflow()["timeout"].as_str(), Some("12h"));
+}
+
+/// The first lines of every step: the most memory it used, printed at its
+/// end; the tree, or it fails, since an empty one could pass and say nothing;
+/// and the number of files it sees (zaru ITEM-1341).
+#[test]
+fn every_step_begins_by_saying_what_it_saw() {
+    let first = [
+        "set -eu",
+        "trap 'echo \"memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)\"' EXIT",
+        "[ -n \"$(ls -A /workspace)\" ] || { echo \"the tree is not mounted\"; exit 1; }",
+        "echo \"tree-files $(find /workspace ! -type d | wc -l)\"",
+    ]
+    .join("\n");
+    let mut silent = Vec::new();
+    for (name, state) in &states() {
+        if state["kind"].as_str() != Some("ContainerRun") {
+            continue;
+        }
+        let script = state["command"][0].as_str().unwrap_or_default();
+        if !script.starts_with(&first) {
+            silent.push(name.as_str().unwrap().to_string());
+        }
+    }
+    assert!(silent.is_empty(), "{silent:?} do not");
 }
 
 #[test]
