@@ -99,6 +99,8 @@ const LINKS: &[(&str, &str)] = &[
     ("through", "a/b/up/../secret.txt"),
 ];
 const GROUNDING: &str = "THE WHOLE GROUNDING";
+/// Claude Code ends the connection over one message longer than this.
+const CUT_OFF: usize = 16 * 1024 * 1024;
 
 /// A long text about `what`.
 fn long(what: &str) -> String {
@@ -204,6 +206,13 @@ async fn server_whose_tokens_last(life: u64, revoked: Revoked) -> Mock {
                         {"id": "run-9", "finished_at": null},
                         {"id": "run-1", "finished_at": finished_at, "conclusion": "success"}
                     ]}))
+                }
+                "lanes.get" if args["label"] == "huge" => Reply::Rider(
+                    json!({"text": "x".repeat(CUT_OFF + 1)}),
+                    json!({"_notices": ["NOTE-1"]}),
+                ),
+                "cortex.ground" if args["workspace"] == "w-huge" => {
+                    Reply::Json(json!({"text": "x".repeat(CUT_OFF + 1)}))
                 }
                 "lanes.get" if args["label"] == "forbidden" => {
                     Reply::Http(403, "not from here".into())
@@ -1277,6 +1286,52 @@ async fn a_refusal_of_the_servers_reaches_the_agent_with_all_it_says() {
     assert!(text(&answer).contains("No lane `none`."), "{answer}");
     let beside = answer["content"][1]["text"].as_str().unwrap();
     assert!(beside.contains("unknown"), "{answer}");
+}
+
+/// A harness ends the connection of all its agents over one message that is too
+/// long. So such an answer is not passed on, and only its own call hears of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_too_long_for_the_harness_costs_no_other_call() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &[]);
+    let huge = json!({"workspace": "w-5", "label": "huge"});
+    let one = h.begin("a1", "lanes.get", huge.clone()).await;
+    let other = h.begin("a2", "lanes.get", huge).await;
+    let small = json!({"workspace": "w-5", "label": "x"});
+    let small = h.begin(MAIN, "lanes.get", small).await;
+    for n in [one, other] {
+        let message = h.answer(n).await;
+        let length = message.to_string().len();
+        assert!(length < CUT_OFF, "{length} bytes on one line");
+        let answer = &message["result"];
+        assert!(is_refused(answer), "{answer}");
+        assert!(text(answer).contains("too long"), "{answer}");
+        // What the server put beside it still reaches the agent.
+        let beside = answer["content"][1]["text"].as_str().unwrap();
+        assert!(beside.contains("NOTE-1"), "{answer}");
+    }
+    let answer = h.answer(small).await["result"].take();
+    assert!(!is_refused(&answer), "{answer}");
+    // Each goes on in its own session.
+    for agent in ["a1", "a2", MAIN] {
+        let answer = h.reads(agent, "w-5").await;
+        assert!(!is_refused(&answer), "{answer}");
+    }
+    assert_eq!(calls(&mock, "tokens.exchange").len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_too_long_to_pass_on_was_not_read() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &FIRST);
+    let ground = json!({"workspace": "w-huge"});
+    let answer = h.call(MAIN, "cortex.ground", ground).await;
+    assert!(is_refused(&answer), "the text was passed on");
+    let answer = h.reads(MAIN, "w-huge").await;
+    assert!(is_refused(&answer), "{answer}");
+    assert!(calls(&mock, "lanes.get").is_empty());
 }
 
 /// One chat, two coordinators it started, and two workers of each. On one

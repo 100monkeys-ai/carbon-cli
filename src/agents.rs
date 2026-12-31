@@ -38,6 +38,7 @@ use crate::mcp::{self, McpClient, McpError};
 use crate::own_run::Run;
 use crate::own_tools::{self, OwnTools};
 use crate::short_answers;
+use crate::too_long;
 
 /// Where Claude Code puts the id of a tool call, in the call's `_meta`.
 const CALL_ID: &str = "claudecode/toolUseId";
@@ -1448,6 +1449,9 @@ impl Proxy {
                 json!({"jsonrpc": "2.0", "id": id, "error": error})
             }
         };
+        let (line, is_whole) = too_long::line(&line);
+        // Nobody has read a text that was not passed on.
+        let read = read.filter(|_| is_whole);
         let mut out = self.out.lock().await;
         let given_up = self.under_way.borrow_mut().remove(&id.to_string());
         if given_up == Some(true) {
@@ -1462,7 +1466,7 @@ impl Proxy {
         if let Some(started) = read {
             self.gate.answered(started);
         }
-        let _ = write_line(&mut out, &line).await;
+        let _ = write_text(&mut out, &line).await;
     }
 
     /// Ends the sessions this program opened, side by side, so that others
@@ -1500,8 +1504,13 @@ impl Proxy {
     }
 }
 
+/// Writes a message of this program's own, which is short.
 async fn write_line(out: &mut Stdout, message: &Value) -> std::io::Result<()> {
-    out.write_all(format!("{message}\n").as_bytes()).await?;
+    write_text(out, &message.to_string()).await
+}
+
+async fn write_text(out: &mut Stdout, line: &str) -> std::io::Result<()> {
+    out.write_all(format!("{line}\n").as_bytes()).await?;
     out.flush().await
 }
 

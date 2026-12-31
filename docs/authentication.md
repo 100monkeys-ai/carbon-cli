@@ -272,6 +272,11 @@ did what:
 - Where the server lists a short answer for a tool, agents get it without asking:
   this program sets the tool's argument `answer` to `short`. An agent that needs
   the rest sets it to `whole`. A server that lists none is called as before.
+- An answer of more than 8 MB is not passed on. Claude Code ends the connection
+  of all its agents over a message of more than 16 MB. The call is answered with
+  a sentence that says so, and with the notices that came beside the long text.
+  All other calls go on. The server has answered by then, so what the call
+  changes may be done.
 - No agent is offered a tool that makes or ends tokens.
 - Agents get tools of this program's own. `materialize` writes a read-only copy
   of a code tree, or of a lane up to a checkpoint, into the folder of `--folder`,

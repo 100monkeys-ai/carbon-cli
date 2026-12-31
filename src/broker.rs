@@ -256,7 +256,8 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
             eprintln!("carbon mcp proxy: {}", crate::output::printable(reason));
         }
         for a in answers {
-            stdout.write_all(format!("{a}\n").as_bytes()).await?;
+            let (line, _) = crate::too_long::line(&a);
+            stdout.write_all(format!("{line}\n").as_bytes()).await?;
         }
         stdout.flush().await?;
     }
