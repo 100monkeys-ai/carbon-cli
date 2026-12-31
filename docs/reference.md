@@ -761,7 +761,7 @@ Options:
 
 ### `carbon cut prepare`
 
-Prepare a candidate for a cut that `.cut-rules` gates (snapshots.prepare): a sealed snapshot that names no cut until it is approved and named with `carbon cut <name> --candidate <id>`
+Prepare a candidate for a cut that `.cut-rules` gates (snapshots.prepare): a sealed snapshot that names no cut until it is approved and named with `carbon cut <name> --candidate <id>`. It stays open as the trunk moves; --from and --to move it to another point
 
 ```text
 carbon cut prepare [OPTIONS] <NAME>
@@ -770,6 +770,13 @@ carbon cut prepare [OPTIONS] <NAME>
 Arguments:
 
 - `<NAME>` (required): The cut name the candidate is prepared for
+
+Options:
+
+- `--from <SNAPSHOT_ID>`: Move this open candidate of the same name to the point in --to: a new candidate, which supersedes it and needs its approvals again
+- `--to <CHANGESET_ID>`: With --from: the changeset to move to. The candidate holds the trunk as it stood right after it
+- `--reason <REASON>`: With --from: why, kept with the move. Required to move to an earlier point
+- `--dry-run`: With --from: show what the move would bring in or leave out, and write nothing
 
 ### `carbon cut approve`
 
@@ -811,7 +818,7 @@ carbon archive [OPTIONS] <COMMAND>
 
 ### `carbon archive render`
 
-Render a revision or cut into the git archive (archives.render)
+Render a revision, cut or candidate into the git archive (archives.render)
 
 ```text
 carbon archive render [OPTIONS]
@@ -821,6 +828,7 @@ Options:
 
 - `--cut <CUT>`: Render the revision this cut holds, and tag it nn/<cut>
 - `--revision <REVISION>`: Render this revision of the tree
+- `--candidate <SNAPSHOT_ID>`: Render the tree as this open candidate holds it, on the branch carbon/candidates/<name>: main does not move and no tag is written
 - `--pending <PENDING_ID>`: Run this prepared, approved render (`carbon archive prepare render`): what it is bound to renders, once. Required where an `.archive-rules` row matches
 - `--queue`: Queue the render as a job and answer the job: for the first render of a long history, which outlasts one request
 - `--wait`: Queue the render and wait for it, then answer the finished render; exit 1 if it fails

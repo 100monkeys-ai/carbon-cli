@@ -70,6 +70,7 @@ carbon lane land fix/typo --intent "fix: a typo"
 | `carbon clearance request <lane> --upstream [--title <t>]` | `clearances.request` | from a lane on a fork, ask on its upstream; again, push the lane's change since |
 | `carbon cut <name>` | `snapshots.cut` | a sealed snapshot of the whole workspace, named; a cut never moves, and the same name over the same state answers it (`replayed`) |
 | `carbon cut prepare <name>` | `snapshots.prepare` | a candidate for a cut that `.cut-rules` gates: sealed, named by nothing yet |
+| `carbon cut prepare <name> --from <candidate> --to <changeset> [--reason <why>] [--dry-run]` | `snapshots.prepare` | move an open candidate to another point of the trunk: a new candidate, approved again |
 | `carbon cut approve <candidate> [--failure] [--note <why>]` | `snapshots.approve` | approve a candidate, or report a failure, bound to its manifest hash |
 | `carbon cut <name> --candidate <id>` | `snapshots.cut` | name an approved candidate; refused until every matching rule is satisfied |
 | `carbon cut notes --to <cut> [--from <cut>]` / `carbon cut list` | `cuts.notes` / `cuts.list` | notes from changeset intents; the cuts |

@@ -4324,6 +4324,97 @@ async fn cut_prepares_approves_and_names_a_candidate() {
     assert_eq!(calls[3].1["scope"], "workspace");
 }
 
+/// carbon-scm ADR-0010 D11, D12: a candidate moves to another point of the
+/// trunk, is previewed first, and is rendered on its own branch. A plain
+/// prepare sends none of the move's arguments.
+#[tokio::test]
+async fn cut_moves_a_candidate_and_archive_renders_one() {
+    let mock = Mock::builder()
+        .tools(&["snapshots.prepare", "archives.render"])
+        .start(|_, _| echo())
+        .await;
+    let id = "9312dc7f-2efc-4200-979d-9d05a12f3f3e";
+    let point = "5b0c1f4e-7d1a-4c55-9f0e-2a7a3b1c9d10";
+    let prepare = ["-w", "ws-9", "cut", "prepare", "v2"];
+    let to = ["--from", id, "--to", point];
+    let render = ["-w", "ws-9", "-t", "repos/app", "archive", "render"];
+    for args in [
+        prepare.to_vec(),
+        [&prepare[..], &to[..], &["--dry-run"]].concat(),
+        [&prepare[..], &to[..], &["--reason", "the fix broke it"]].concat(),
+        [&render[..], &["--candidate", id]].concat(),
+    ] {
+        let r = carbon(&mock.url, &args, &[]).await;
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+    }
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].1, json!({ "workspace": "ws-9", "name": "v2" }));
+    assert_eq!(
+        calls[1].1,
+        json!({ "workspace": "ws-9", "name": "v2", "from": id, "to": point, "dry_run": true })
+    );
+    assert_eq!(
+        calls[2].1,
+        json!({ "workspace": "ws-9", "name": "v2", "from": id, "to": point,
+            "reason": "the fix broke it" })
+    );
+    assert_eq!(calls[3].0, "archives.render");
+    assert_eq!(
+        calls[3].1,
+        json!({ "workspace": "ws-9", "tree": "repos/app", "candidate": id })
+    );
+}
+
+/// A move names both its ends, and a candidate's render nothing else to
+/// render and no job: each is refused before any call.
+#[tokio::test]
+async fn a_half_named_move_and_a_mixed_candidate_render_are_refused() {
+    let mock = Mock::builder()
+        .tools(&["snapshots.prepare", "archives.render"])
+        .start(|_, _| echo())
+        .await;
+    let id = "9312dc7f-2efc-4200-979d-9d05a12f3f3e";
+    let prepare = ["-w", "ws-9", "cut", "prepare", "v2"];
+    let half: [&[&str]; 4] = [
+        &["--from", id],
+        &["--to", id],
+        &["--reason", "why"],
+        &["--dry-run"],
+    ];
+    for more in half {
+        let r = carbon(&mock.url, &[&prepare[..], more].concat(), &[]).await;
+        assert_eq!(r.code, 2, "{more:?}: {}", r.stderr);
+    }
+    let render = [
+        "-w",
+        "ws-9",
+        "-t",
+        "repos/app",
+        "archive",
+        "render",
+        "--candidate",
+        id,
+    ];
+    let mixed: [&[&str]; 5] = [
+        &["--cut", "v2"],
+        &["--revision", "4"],
+        &["--pending", id],
+        &["--queue"],
+        &["--wait"],
+    ];
+    for more in mixed {
+        let r = carbon(&mock.url, &[&render[..], more].concat(), &[]).await;
+        assert_eq!(r.code, 2, "{more:?}: {}", r.stderr);
+        assert!(
+            r.stderr.contains("cannot be used with"),
+            "{more:?}: {}",
+            r.stderr
+        );
+    }
+    assert!(mock.tool_calls().is_empty());
+}
+
 #[tokio::test]
 async fn archive_prepares_approves_lists_and_runs_a_pending() {
     // carbon-scm ADR-0010 D8: a render or push an `.archive-rules` row gates

@@ -1383,6 +1383,30 @@
           "name": "<NAME>",
           "required": true,
           "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--from",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--to",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--reason",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--dry-run",
+          "required": false,
+          "takes_value": false
         }
       ],
       "command": "carbon cut prepare",
@@ -1457,6 +1481,12 @@
         {
           "multiple": false,
           "name": "--revision",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--candidate",
           "required": false,
           "takes_value": true
         },

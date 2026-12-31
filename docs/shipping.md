@@ -61,10 +61,25 @@ carbon cut approve <candidate> --failure --note "integration tests red"
 carbon cut 1.4.0 --candidate <candidate>          # refused until every matching row is satisfied
 ```
 
-Each approval is bound to the candidate's manifest hash. A later candidate
-for the same name, or any write that moves the trunk, supersedes it; its
-approvals then count for nothing. `carbon call snapshots.get
-'{"snapshot_id":"<candidate>"}'` shows what each row still needs.
+Each approval is bound to the candidate's manifest hash. A candidate stays
+open while the trunk moves on: what lands later is not in it. Only a later
+candidate for the same name supersedes it; its approvals then count for
+nothing. `carbon call snapshots.get '{"snapshot_id":"<candidate>"}'` shows
+what each row still needs.
+
+To take a fix in, land it and move the candidate to its changeset. The move
+makes a new candidate, which is approved again. A move to an earlier point
+needs `--reason`.
+
+```sh
+carbon cut prepare 1.4.0 --from <candidate> --to <changeset> --dry-run  # what it would bring in or leave out
+carbon cut prepare 1.4.0 --from <candidate> --to <changeset>
+carbon archive render -t repos/app --candidate <candidate>              # the branch carbon/candidates/1.4.0
+```
+
+A candidate's render moves no main and writes no tag, so CI can test the very
+commit the cut will tag. The move and `--candidate` need a server of Carbon
+MCP API 4.5.0.
 
 ## Reading a deploy later
 

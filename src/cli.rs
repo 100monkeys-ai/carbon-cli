@@ -1133,10 +1133,27 @@ pub enum CutCmd {
     },
     /// Prepare a candidate for a cut that `.cut-rules` gates
     /// (snapshots.prepare): a sealed snapshot that names no cut until it is
-    /// approved and named with `carbon cut <name> --candidate <id>`.
+    /// approved and named with `carbon cut <name> --candidate <id>`. It stays
+    /// open as the trunk moves; --from and --to move it to another point.
     Prepare {
         /// The cut name the candidate is prepared for.
         name: String,
+        /// Move this open candidate of the same name to the point in --to: a
+        /// new candidate, which supersedes it and needs its approvals again.
+        #[arg(long, value_name = "SNAPSHOT_ID", requires = "to")]
+        from: Option<String>,
+        /// With --from: the changeset to move to. The candidate holds the
+        /// trunk as it stood right after it.
+        #[arg(long, value_name = "CHANGESET_ID", requires = "from")]
+        to: Option<String>,
+        /// With --from: why, kept with the move. Required to move to an
+        /// earlier point.
+        #[arg(long, requires = "from")]
+        reason: Option<String>,
+        /// With --from: show what the move would bring in or leave out, and
+        /// write nothing.
+        #[arg(long, requires = "from")]
+        dry_run: bool,
     },
     /// Approve a prepared candidate (snapshots.approve), bound to its
     /// manifest hash: as yourself, as a gate's execution, or as a check
@@ -1164,7 +1181,7 @@ pub enum CutCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum ArchiveCmd {
-    /// Render a revision or cut into the git archive (archives.render).
+    /// Render a revision, cut or candidate into the git archive (archives.render).
     Render {
         /// Render the revision this cut holds, and tag it nn/<cut>.
         #[arg(long, conflicts_with = "revision")]
@@ -1172,6 +1189,14 @@ pub enum ArchiveCmd {
         /// Render this revision of the tree.
         #[arg(long)]
         revision: Option<u64>,
+        /// Render the tree as this open candidate holds it, on the branch
+        /// carbon/candidates/<name>: main does not move and no tag is written.
+        #[arg(
+            long,
+            value_name = "SNAPSHOT_ID",
+            conflicts_with_all = ["cut", "revision", "pending", "queue", "wait"]
+        )]
+        candidate: Option<String>,
         /// Run this prepared, approved render (`carbon archive prepare render`):
         /// what it is bound to renders, once. Required where an
         /// `.archive-rules` row matches.
@@ -5713,9 +5738,21 @@ async fn cut_cmd(ctx: &Ctx, a: CutArgs) -> Result<ExitCode> {
             put(&mut m, "offset", offset.map(|o| json!(o)));
             ("cuts.list", m)
         }
-        Some(CutCmd::Prepare { name }) => {
+        Some(CutCmd::Prepare {
+            name,
+            from,
+            to,
+            reason,
+            dry_run,
+        }) => {
             let mut m = Map::new();
             m.insert("name".into(), json!(name));
+            put(&mut m, "from", from.map(|f| json!(f)));
+            put(&mut m, "to", to.map(|t| json!(t)));
+            put(&mut m, "reason", reason.map(|r| json!(r)));
+            if dry_run {
+                m.insert("dry_run".into(), json!(true));
+            }
             ("snapshots.prepare", m)
         }
         Some(CutCmd::Approve {
@@ -5809,6 +5846,7 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
         ArchiveCmd::Render {
             cut,
             revision,
+            candidate,
             pending,
             queue,
             wait,
@@ -5817,6 +5855,7 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
         } => {
             put(&mut args, "cut", cut.map(|c| json!(c)));
             put(&mut args, "revision_id", revision.map(|r| json!(r)));
+            put(&mut args, "candidate", candidate.map(|c| json!(c)));
             put(&mut args, "pending", pending.map(|p| json!(p)));
             if queue || wait {
                 args.insert("queue".into(), json!(true));
