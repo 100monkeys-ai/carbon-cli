@@ -391,6 +391,12 @@ struct Place {
     opened: Mutex<Option<Rc<Opened>>>,
     /// An agent has called from here.
     is_used: Cell<bool>,
+    /// It has had a session, so its seat is settled.
+    had_session: Cell<bool>,
+    /// How many of its calls are under way.
+    calls: Cell<usize>,
+    /// The harness said that the agent has finished, and it has not called since.
+    has_finished: Cell<bool>,
     /// What goes beside the calls of the agent that called here last.
     carried: RefCell<Carried>,
 }
@@ -403,8 +409,36 @@ impl Place {
             name,
             opened: Mutex::new(None),
             is_used: Cell::new(false),
+            had_session: Cell::new(false),
+            calls: Cell::new(0),
+            has_finished: Cell::new(false),
             carried: RefCell::default(),
         })
+    }
+
+    /// Whether its agent has finished, and no call of it is under way: one that
+    /// is would open a session again.
+    fn is_done(&self) -> bool {
+        self.has_finished.get() && self.calls.get() == 0
+    }
+}
+
+/// A call under way at a place. Its agent is at work, also where the harness
+/// had said that it has finished.
+struct UnderWay(Rc<Place>);
+
+impl UnderWay {
+    fn at(place: &Rc<Place>) -> Self {
+        place.is_used.set(true);
+        place.has_finished.set(false);
+        place.calls.set(place.calls.get() + 1);
+        Self(place.clone())
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.0.calls.set(self.0.calls.get() - 1);
     }
 }
 
@@ -452,6 +486,7 @@ impl Sessions {
         match (self.begin(place).await, good) {
             (Ok(open), _) => {
                 self.run.borrow().has_opened();
+                place.had_session.set(true);
                 let open = Rc::new(open);
                 *held = Some(open.clone());
                 Ok(open)
@@ -767,7 +802,7 @@ impl Proxy {
     }
 
     /// The place of an agent that names the `seat` it is on: under the profile
-    /// of that name. An agent with a session keeps the seat it has.
+    /// of that name. An agent that has had a session keeps its seat.
     async fn place_on(&self, agent: &Agent, seat: &str) -> Result<Rc<Place>> {
         let before = self.place(Some(agent));
         let own = &before.profile.name;
@@ -779,7 +814,9 @@ impl Proxy {
                 "Refused: you are the main agent and work on the seat `{own}`, so you can't take the seat `{seat}`."
             );
         }
-        if before.opened.lock().await.is_some() {
+        // Waits for a session that is being opened.
+        drop(before.opened.lock().await);
+        if before.had_session.get() {
             bail!(
                 "Refused: you work on the seat `{own}` already, so you can't take the seat `{seat}`."
             );
@@ -1058,14 +1095,47 @@ impl Proxy {
         }
     }
 
+    /// Ends the session of each helper that has finished, with the helper's own
+    /// token, so that its place on the seat is free. It is tried once: a session
+    /// the server did not confirm as ended is kept, and serves the helper if it
+    /// goes on.
+    async fn end_finished(&self) {
+        let places = self.places.borrow().values().cloned().collect::<Vec<_>>();
+        for place in places {
+            if !place.is_done() {
+                continue;
+            }
+            // A helper that goes on waits here, and then opens a new one.
+            let mut held = place.opened.lock().await;
+            if !place.is_done() {
+                continue;
+            }
+            place.has_finished.set(false);
+            let Some(open) = held.clone() else {
+                continue;
+            };
+            let ending = self.sessions.end(&place, &open);
+            if tokio::time::timeout(LAST_WORD, ending).await == Ok(true) {
+                *held = None;
+            }
+        }
+    }
+
     async fn hook(&self, tool: &str, said: &Value) -> Result<()> {
         match tool {
             "name_caller" => self.owners.name(said, None)?,
             "helper_started" => self.owners.helper_started(said, None)?,
             "helper_ended" => {
-                let agent = self.helper(&Agent::reported(said)?);
-                let agent = agent.ok_or(Refusal::HookSaidTooLittle)?;
-                self.own.agent_ended(&agent).await?;
+                let agent = Agent::reported(said)?;
+                let name = self.helper(&agent);
+                let name = name.ok_or(Refusal::HookSaidTooLittle)?;
+                let agent = key(&agent);
+                self.gate.finished(&agent);
+                // Its session is ended once the harness has its answer.
+                if let Some(place) = self.places.borrow().get(&Some(agent)) {
+                    place.has_finished.set(true);
+                }
+                self.own.agent_ended(&name).await?;
             }
             _ => self.gate.compacted(&key(&Agent::reported(said)?)),
         }
@@ -1198,7 +1268,7 @@ impl Proxy {
         } else {
             self.place(Some(&agent))
         };
-        place.is_used.set(true);
+        let _under_way = UnderWay::at(&place);
         let mut arguments = sent.as_object().cloned().unwrap_or_default();
         let mut workspace = None;
         if takes("workspace") {
@@ -1496,6 +1566,8 @@ pub async fn serve(
                     if is_list {
                         tokio::task::spawn_local(async move { proxy.after_the_list().await });
                     } else if is_call {
+                        let ending = proxy.clone();
+                        tokio::task::spawn_local(async move { ending.end_finished().await });
                         tokio::task::spawn_local(async move { proxy.look_again().await });
                     }
                 });

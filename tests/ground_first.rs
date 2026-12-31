@@ -111,6 +111,23 @@ fn after_a_compaction_every_workspace_is_read_again() {
 }
 
 #[test]
+fn an_agent_that_goes_on_after_it_finished_reads_again() {
+    let g = gate();
+    read(&g, "a", Some("w1"));
+    read(&g, "b", Some("w1"));
+    g.finished("a");
+    assert_eq!(
+        refusal(&g, "a", Some("w1")),
+        "Refused: you had finished, so what `rules.read` answered for the workspace w1 before that does not count any more. Call `rules.read` for the workspace w1, read all of its answer, then make this call again. Name the workspace the same way in both calls."
+    );
+    assert!(refusal(&g, "a", Some("w2")).contains("not called"));
+    assert!(g.check("a", "mail.list", Some("w1")).is_ok());
+    assert!(g.check("b", "trees.get", Some("w1")).is_ok());
+    read(&g, "a", Some("w1"));
+    assert!(g.check("a", "trees.get", Some("w1")).is_ok());
+}
+
+#[test]
 fn an_answer_a_compaction_overtook_does_not_count() {
     let g = gate();
     let early = g.started("a", Some("w1"));

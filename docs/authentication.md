@@ -220,6 +220,12 @@ did what:
   that `--release <tool>` names. One that was killed leaves them open; the next
   program for the same profile then goes by its name, and the server hands them
   over. Of a run only its name is kept, in an empty file in `carbon`'s cache.
+- With `--release`, a helper's session also ends when a hook reports that the
+  helper has finished, after the last of its calls. Its place on the seat is free
+  at once. A helper that is only silent keeps its session. One that goes on after
+  its end gets a session again, on the same seat, and has to call the tool of
+  `--first` again before anything else. Where no hook reports the end, the session
+  stays until the program or its lease ends.
 - A harness may start the next program before the old one is gone. Where a seat
   is full, the program asks again for up to three seconds. If the old one has
   ended by then, each agent gets its own session back. The session of a program

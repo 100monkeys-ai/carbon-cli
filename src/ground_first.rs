@@ -72,12 +72,23 @@ fn is_just_now(at: i64, now: i64) -> bool {
 /// Tells a text from every other, and from the same one in another place.
 type Print = [u8; 32];
 
+/// Why what an agent had read does not count any more.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Loss {
+    /// Its context was compacted.
+    #[default]
+    Compacted,
+    /// It had finished, and goes on.
+    Finished,
+}
+
 /// Why a call is held: what the agent has to do before it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Held {
     first: String,
     workspace: Option<String>,
-    compacted: bool,
+    /// Set where the agent had read it once.
+    lost: Option<Loss>,
     /// The answer comes in parts.
     in_parts: bool,
     /// The part whose code has to come back next, once the first was given.
@@ -92,12 +103,15 @@ impl fmt::Display for Held {
             None => String::new(),
         };
         if self.in_parts {
-            let why = match self.waits_for {
-                Some(_) => format!("you have not read all of what `{first}` answers{of}"),
-                None if self.compacted => format!(
+            let why = match (self.waits_for, self.lost) {
+                (Some(_), _) => format!("you have not read all of what `{first}` answers{of}"),
+                (None, Some(Loss::Compacted)) => format!(
                     "your context was compacted and what `{first}` answered{of} is gone from it"
                 ),
-                None => format!("you have not called `{first}`{of} yet"),
+                (None, Some(Loss::Finished)) => format!(
+                    "you had finished, and what `{first}` answered{of} before that does not count any more"
+                ),
+                (None, None) => format!("you have not called `{first}`{of} yet"),
             };
             let with = self.waits_for.map_or_else(String::new, |part| {
                 format!(" with `{CODE}` set to the code in the middle of part {part}")
@@ -107,13 +121,16 @@ impl fmt::Display for Held {
                 "Refused: {why}, so call `{first}`{of}{with}, do what each part says until it answers that you have read all of them, then make this call again."
             );
         }
-        if self.compacted {
-            write!(
+        match self.lost {
+            Some(Loss::Compacted) => write!(
                 f,
                 "Refused: your context was compacted, so what `{first}` answered{of} is gone from it."
-            )?;
-        } else {
-            write!(f, "Refused: you have not called `{first}`{of} yet.")?;
+            )?,
+            Some(Loss::Finished) => write!(
+                f,
+                "Refused: you had finished, so what `{first}` answered{of} before that does not count any more."
+            )?,
+            None => write!(f, "Refused: you have not called `{first}`{of} yet.")?,
         }
         write!(
             f,
@@ -182,8 +199,11 @@ struct Reading {
 struct Read {
     /// The workspaces, as the agent named them; none for a call that named none.
     now: HashSet<Option<String>>,
-    /// What it had read before its context was compacted, and not again since.
+    /// What it had read before its context was compacted or it had finished, and
+    /// not again since.
     lost: HashSet<Option<String>>,
+    /// Which of the two it was last.
+    loss: Loss,
     /// The latest answer for each workspace. A text given before that and
     /// changed since is not among them, though the agent can still see it.
     given: HashMap<Option<String>, Given>,
@@ -193,6 +213,7 @@ struct Read {
     codes: Arc<Codes>,
     /// The latest answer for each workspace, where it is given in parts.
     parts: HashMap<Option<String>, Reading>,
+    /// How often all it had read was lost.
     compactions: u64,
 }
 
@@ -338,9 +359,10 @@ impl GroundFirst {
             return Ok(());
         }
         let reading = read.and_then(|r| r.parts.get(&workspace));
+        let lost = read.filter(|r| covers(&r.lost, &workspace));
         Err(Held {
             first: first.clone(),
-            compacted: read.is_some_and(|r| covers(&r.lost, &workspace)),
+            lost: lost.map(|r| r.loss),
             in_parts: self.gives_parts(),
             waits_for: reading.map(|r| r.parts.waits_for()),
             workspace,
@@ -542,8 +564,19 @@ impl GroundFirst {
 
     /// The context of `agent` was compacted: it has read nothing any more.
     pub fn compacted(&self, agent: &str) {
+        self.lose(agent, Loss::Compacted);
+    }
+
+    /// `agent` has finished. If it goes on, it reads again: its session with the
+    /// server has ended, and what is asked of it may have changed since.
+    pub fn finished(&self, agent: &str) {
+        self.lose(agent, Loss::Finished);
+    }
+
+    fn lose(&self, agent: &str, loss: Loss) {
         let mut agents = self.agents();
         let read = agents.entry(agent.to_string()).or_default();
+        read.loss = loss;
         read.compactions += 1;
         read.given.clear();
         read.parts.clear();

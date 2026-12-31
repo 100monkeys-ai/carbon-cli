@@ -817,6 +817,119 @@ async fn a_program_that_only_listed_its_tools_keeps_no_helper_from_its_session()
     assert_eq!(of_the_seat.first(), of_the_seat.last());
 }
 
+/// The tokens with which sessions of helpers were ended. The main agent's
+/// profile names a workspace, those of the helpers' seats name none.
+fn helpers_ended(mock: &Mock) -> Vec<String> {
+    let back = json!({"seat": "worker", "reason": "handoff"});
+    calls(mock, "seats.release")
+        .into_iter()
+        .filter(|(_, sent)| *sent == back)
+        .map(|(token, _)| token)
+        .collect()
+}
+
+/// A seat holds so many sessions and no more. A helper that has finished kept
+/// its own until the lease ended, and the next helper was refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_that_finished_leaves_its_place_and_one_at_work_keeps_its_own() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["--helpers", "single", "--release", "seats.release"];
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let answer = h.reads("a1", "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    let of_a1 = calls(&mock, "lanes.get")[0].0.clone();
+    // The end of another helper, or of one that never called, is not its end.
+    for other in ["a2", "a3"] {
+        assert_eq!(text(&h.finished(other).await), "{}");
+    }
+    let answer = h.reads("a2", "w-5").await;
+    assert!(is_refused(&answer), "a1 is at work: {answer}");
+    let answer = h.reads("a1", "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    assert_eq!(helpers_ended(&mock), Vec::<String>::new());
+
+    assert_eq!(text(&h.finished("a1").await), "{}");
+    until(|| !helpers_ended(&mock).is_empty()).await;
+    let answer = h.reads("a2", "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    // Its own token ended it, once.
+    assert_eq!(helpers_ended(&mock), [of_a1]);
+}
+
+/// Whoever goes on after its end gets a session again, under the same name and
+/// on the same seat, and reads first what comes first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_that_goes_on_after_its_end_reads_first_again() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let args = [FIRST, ["--release", "seats.release"]].concat();
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let on = |seat: &str| json!({"workspace": "w-5", "seat": seat});
+    let answer = h.call("a1", "cortex.ground", on("north")).await;
+    assert!(!is_refused(&answer), "{answer}");
+    let answer = h.reads("a1", "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+    h.finished("a1").await;
+    until(|| helpers_ended(&mock).len() == 1).await;
+
+    let answer = h.reads("a1", "w-5").await;
+    assert!(is_refused(&answer), "{answer}");
+    assert!(text(&answer).contains("`cortex.ground`"), "{answer}");
+    assert_eq!(calls(&mock, "lanes.get").len(), 1);
+    let answer = h.call("a1", "cortex.ground", on("south")).await;
+    assert!(text(&answer).contains("already"), "{answer}");
+    let ground = json!({"workspace": "w-5"});
+    let answer = h.call("a1", "cortex.ground", ground).await;
+    assert!(!is_refused(&answer), "{answer}");
+    let answer = h.reads("a1", "w-5").await;
+    assert!(!is_refused(&answer), "{answer}");
+
+    let exchanges = calls(&mock, "tokens.exchange");
+    let of_the_seat: Vec<&Value> = exchanges
+        .iter()
+        .filter(|(_, sent)| sent["grant"] == SEATS[0].1)
+        .map(|(_, sent)| &sent["session_label"])
+        .collect();
+    assert_eq!(of_the_seat.len(), 2, "{exchanges:?}");
+    assert_eq!(of_the_seat[0], of_the_seat[1]);
+    let used = calls(&mock, "lanes.get");
+    assert_ne!(used[0].0, used[1].0);
+    // It works on in the new one.
+    assert_eq!(helpers_ended(&mock).len(), 1);
+}
+
+/// A call that is still under way when its helper finishes ends in the session
+/// it began in. Without that it would open one that nobody ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_ended_after_the_last_call_in_it() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let args = [
+        "--helpers",
+        "single",
+        "--release",
+        "seats.release",
+        "--runs",
+        "pipelines.runs",
+    ];
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let run = json!({"workspace": "w-5", "run": "run-1", "seconds": 30});
+    let watch = h.begin("a1", "watch", run).await;
+    until(|| calls(&mock, "pipelines.runs").len() == 1).await;
+    assert_eq!(text(&h.finished("a1").await), "{}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(helpers_ended(&mock), Vec::<String>::new());
+
+    let answer = h.answer(watch).await["result"].take();
+    assert_eq!(told(&answer)["ended"], true, "{answer}");
+    until(|| !helpers_ended(&mock).is_empty()).await;
+    let looks = calls(&mock, "pipelines.runs");
+    assert_eq!(looks.len(), 2);
+    assert_eq!(looks[0].0, looks[1].0);
+    assert_eq!(helpers_ended(&mock), [looks[0].0.clone()]);
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_told_to_stop_gives_its_seats_back() {
