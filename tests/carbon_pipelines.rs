@@ -219,32 +219,41 @@ fn every_github_workflow_is_translated_or_stays_with_a_reason() {
 
 /// One run names every fault: a check that fails stops none after it, a test
 /// file that fails stops none after it (`--no-fail-fast`), and any makes the
-/// step red at its end. The output has no colour codes.
+/// step red at its end. The step says which: each check's name is printed
+/// before it begins, and the line before the step's end names the checks that
+/// failed, each with its exit code, or none. A check can fail without a word
+/// a reader searches for, as `cargo fmt --check` does. The output has no
+/// colour codes.
 #[test]
 fn check_runs_clippy_and_the_tests_after_a_format_fault() {
     let command = command_of("CHECK");
     let lines: Vec<&str> = command.lines().map(str::trim).collect();
-    let checks: Vec<&str> = lines
+    let from = lines
         .iter()
-        .copied()
-        .filter(|l| l.starts_with("cargo "))
-        .collect();
+        .position(|l| *l == "status=0")
+        .expect("status starts at 0");
     assert_eq!(
-        checks,
+        lines[from..],
         [
-            "cargo fmt --all --check || status=1",
-            "cargo clippy --all-targets --locked -- -D warnings || status=1",
-            "cargo test --locked --no-fail-fast || status=1",
+            "status=0",
+            "failed=\"\"",
+            "echo \"check-begins fmt\"",
+            "cargo fmt --all --check || { failed=\"$failed fmt:$?\"; status=1; }",
+            "echo \"check-begins clippy\"",
+            "cargo clippy --all-targets --locked -- -D warnings || { failed=\"$failed clippy:$?\"; status=1; }",
+            "echo \"check-begins test\"",
+            "cargo test --locked --no-fail-fast || { failed=\"$failed test:$?\"; status=1; }",
+            "echo \"check-failed:${failed:- none}\"",
+            "exit \"$status\"",
         ]
     );
-    assert!(lines.contains(&"status=0"), "status starts at 0");
-    assert_eq!(lines.last(), Some(&"exit \"$status\""));
     let check = &states()[&Value::String("CHECK".into())];
     assert_eq!(check["env"]["CARGO_TERM_COLOR"].as_str(), Some("never"));
 }
 
 /// GitHub's commands run unchanged: every `run` line of the job is a line of
-/// its state's command, which may go on after it failed (`|| status=1`).
+/// its state's command, which may go on after it failed: what follows ` || `
+/// on the line notes the failure.
 #[test]
 fn the_states_run_the_github_commands() {
     let jobs = github_jobs();
@@ -252,7 +261,7 @@ fn the_states_run_the_github_commands() {
         let command = command_of(&state_of_job(job));
         let lines: BTreeSet<&str> = command
             .lines()
-            .map(|l| l.trim().trim_end_matches(" || status=1"))
+            .map(|l| l.trim().split(" || ").next().unwrap_or_default())
             .collect();
         let steps = jobs[&Value::String(job.to_string())]["steps"]
             .as_sequence()

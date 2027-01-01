@@ -37,6 +37,9 @@
 # 3 GiB and 2 CPUs; cargo starts as many compilers as it is given CPUs. The
 # sizes are estimates, not measured; ITEM-1939 says what each rests on. A
 # compiler that is killed for memory shows as "signal: 9" in cargo's output.
+# memory-peak is the cgroup's, which counts the files the kernel keeps in
+# memory as well: a step that reads and writes as much as a build does ends at
+# its limit without having been short of memory, and nothing judges the number.
 #
 name: ci
 
@@ -99,11 +102,18 @@ spec:
             rustup component add rustfmt clippy
             cp -a /workspace/. /src/ && cd /src
             # Each check runs, also after one has failed, and so does each test
-            # file (--no-fail-fast): one run names every fault.
+            # file (--no-fail-fast): one run names every fault. The step says
+            # which check failed, and with what exit code, on the line before
+            # its end: cargo fmt fails with a diff and no word of an error.
             status=0
-            cargo fmt --all --check || status=1
-            cargo clippy --all-targets --locked -- -D warnings || status=1
-            cargo test --locked --no-fail-fast || status=1
+            failed=""
+            echo "check-begins fmt"
+            cargo fmt --all --check || { failed="$failed fmt:$?"; status=1; }
+            echo "check-begins clippy"
+            cargo clippy --all-targets --locked -- -D warnings || { failed="$failed clippy:$?"; status=1; }
+            echo "check-begins test"
+            cargo test --locked --no-fail-fast || { failed="$failed test:$?"; status=1; }
+            echo "check-failed:${failed:- none}"
             exit "$status"
         env:
           CARGO_TERM_COLOR: never
