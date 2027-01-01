@@ -105,7 +105,8 @@ pub const MCP_API_VERSION: &str = crate::mcp_api_version!();
 pub const MCP_API_MAJORS: [u64; 2] = [4, 5];
 
 /// The most seconds one command waits out the server's rate limit (HTTP 429)
-/// in all (zaru ITEM-1071); `0` never waits.
+/// in all (zaru ITEM-1071), and the most it waits for its turn on a busy
+/// seat; `0` never waits.
 pub const RATE_LIMIT_WAIT_ENV: &str = "CARBON_RATE_LIMIT_WAIT";
 /// The bound on waiting out rate limits unless `CARBON_RATE_LIMIT_WAIT` sets one.
 pub const RATE_LIMIT_WAIT_DEFAULT_SECS: u64 = 60;
@@ -146,6 +147,59 @@ fn jitter() -> Duration {
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     Duration::from_millis(u64::from(n % 250))
+}
+
+/// The turn of a call that opens a session on a seat. The server opens the
+/// sessions of one seat one after another and refuses a call whose turn did
+/// not come in time; that call opened nothing and may be sent again (Carbon
+/// SCM R8.12c).
+pub(crate) struct SeatTurn {
+    since: std::time::Instant,
+}
+
+impl SeatTurn {
+    pub(crate) fn begin() -> Self {
+        Self {
+            since: std::time::Instant::now(),
+        }
+    }
+
+    /// How long to pause before the call refused with `e` is sent again, which
+    /// is said on stderr. None where `e` is another refusal, or the bound on
+    /// waiting out rate limits is reached: what the server took to refuse
+    /// counts too. The pause is not doubled, since a call that is not sent has
+    /// no place in the line.
+    pub(crate) fn pause_after(&self, e: &McpError) -> Option<Duration> {
+        let pause = rate_limit_delay(Some(e.seat_busy_for()?), 0);
+        if self.since.elapsed() + pause > rate_limit_budget() {
+            return None;
+        }
+        eprintln!(
+            "carbon: the seat is busy opening other sessions; trying again in {} s",
+            pause.as_secs()
+        );
+        Some(pause + jitter())
+    }
+}
+
+/// The answer of a call that opens a session on a seat, sent again while the
+/// seat is busy, as [`SeatTurn`] has it.
+pub(crate) async fn in_its_turn<T, F, A>(mut send: F) -> Result<T, McpError>
+where
+    F: FnMut() -> A,
+    A: Future<Output = Result<T, McpError>>,
+{
+    let turn = SeatTurn::begin();
+    loop {
+        let refused = match send().await {
+            Ok(answer) => return Ok(answer),
+            Err(e) => e,
+        };
+        match turn.pause_after(&refused) {
+            Some(pause) => tokio::time::sleep(pause).await,
+            None => return Err(refused),
+        }
+    }
 }
 
 /// Whether a call's arguments carry an `idempotency_key`.
@@ -307,6 +361,22 @@ impl McpError {
                     ..
                 }
         )
+    }
+
+    /// The seconds to wait, where the server refused to open a session because
+    /// the seat is busy opening others (Carbon SCM R8.12c); None for another
+    /// error.
+    pub(crate) fn seat_busy_for(&self) -> Option<u64> {
+        let McpError::Rpc {
+            code: -32005,
+            data: Some(data),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let is_busy = data["fields"]["seat"] == "busy";
+        is_busy.then(|| data["retryAfterSec"].as_u64().unwrap_or(1))
     }
 
     /// True when the server refused the credentials.

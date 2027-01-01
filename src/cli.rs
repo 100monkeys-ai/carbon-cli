@@ -1721,7 +1721,8 @@ impl Ctx {
             ..self.clone()
         };
         let server = ctx.server();
-        let held = exchanged_now(&ctx, &server, &grant, None)
+        // A busy seat is waited for where it is known whether anybody waits.
+        let held = exchanged_now(&ctx, &server, &grant, None, false)
             .await?
             .map_err(|e| {
                 let label = auth::session_label(&ctx.profile, ctx.session.as_deref());
@@ -4603,7 +4604,9 @@ fn carbon_scope_env(ctx: &Ctx, cmd: &mut std::process::Command) {
 async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
     let before = auth::held_get(server, &ctx.profile, ctx.session.as_deref(), grant).await;
     let ends = before.as_ref().map(|h| h.expires_at);
-    let held = match exchanged_now(ctx, server, grant, ends).await? {
+    // With a token to go on with, a busy seat is not waited for.
+    let waits = ends.is_none_or(|end| end - crate::oauth::now() <= 30);
+    let held = match exchanged_now(ctx, server, grant, ends, waits).await? {
         Ok(held) => held,
         Err(e) => {
             // The renewal comes before the held token's end, so a server too
@@ -4647,12 +4650,14 @@ async fn exchange(ctx: &Ctx, server: &str, grant: &str) -> Result<auth::Held> {
 /// found in R13.8's order with the via profile's store entry last. The
 /// exchange is never traced, since its answer holds the token; a refusal is
 /// never answered by acting with the person's credential. The server's own
-/// refusal is the inner error.
+/// refusal is the inner error. Where the seat is busy opening other sessions,
+/// an exchange that `waits` is sent again ([`mcp::in_its_turn`]).
 async fn exchanged_now(
     ctx: &Ctx,
     server: &str,
     grant: &str,
     before: Option<i64>,
+    waits: bool,
 ) -> Result<std::result::Result<auth::Held, McpError>> {
     let via = ctx.settings.via();
     // The token never outlives the credential, so one near its end is
@@ -4682,7 +4687,12 @@ async fn exchanged_now(
     let arguments = Value::Object(exchange_arguments(grant, &label, |name| {
         std::env::var(name).ok()
     }));
-    let v = match exchanged_by(&client, arguments).await {
+    let answer = if waits {
+        mcp::in_its_turn(|| exchanged_by(&client, arguments.clone())).await
+    } else {
+        exchanged_by(&client, arguments).await
+    };
+    let v = match answer {
         Ok(v) => v,
         Err(e) => return Ok(Err(e)),
     };
@@ -5077,7 +5087,8 @@ async fn parent_token(ctx: &Ctx, server: &str, grant: &str, force: bool) -> Resu
 }
 
 /// A call with the session's token, untraced. A token the server no longer
-/// takes is exchanged again once.
+/// takes is exchanged again once. A spawn that finds its seat busy made
+/// nothing and is sent again.
 #[cfg(unix)]
 async fn parent_call(
     ctx: &Ctx,
@@ -5088,15 +5099,12 @@ async fn parent_call(
     args: Value,
 ) -> Result<Value> {
     let mut held = parent.lock().await;
-    match quiet_client(ctx, server, held.token.clone())?
-        .call_tool(tool, args.clone())
-        .await
-    {
+    let client = quiet_client(ctx, server, held.token.clone())?;
+    match mcp::in_its_turn(|| client.call_tool(tool, args.clone())).await {
         Err(e) if e.is_auth() => {
             *held = parent_token(ctx, server, grant, true).await?;
-            Ok(quiet_client(ctx, server, held.token.clone())?
-                .call_tool(tool, args)
-                .await?)
+            let client = quiet_client(ctx, server, held.token.clone())?;
+            Ok(mcp::in_its_turn(|| client.call_tool(tool, args.clone())).await?)
         }
         other => Ok(other?),
     }

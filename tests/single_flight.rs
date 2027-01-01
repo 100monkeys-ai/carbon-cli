@@ -324,6 +324,36 @@ async fn a_renewal_the_server_is_too_busy_for_leaves_the_held_token_in_use() {
     assert_eq!(last.headers["authorization"], "Bearer exch_held");
 }
 
+/// A busy seat is waited for only where there is no token to go on with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_that_finds_its_seat_busy_goes_on_with_the_held_token_at_once() {
+    let mock = exchange_server(3600).await;
+    mock.changes.seat_is_busy("tokens.exchange", usize::MAX);
+    let tmp = tempfile::tempdir().unwrap();
+    let config = seat_config(tmp.path(), &mock.url);
+    let account = carbon_cli::auth::held_account(&mock.url, "worker-5", None);
+    let held = json!({
+        "access_token": "exch_minted",
+        "expires_at": carbon_cli::oauth::now() + 50,
+        "grant": SEAT_GRANT,
+        "seat": "worker-5",
+        "session": "6f1c2a3b-0000-4000-8000-0000000000d4",
+    });
+    let file = format!("{}.json", &hex::encode(Sha256::digest(&account))[..32]);
+    std::fs::write(
+        tmp.path().join(file),
+        json!({"account": account, "secret": held.to_string()}).to_string(),
+    )
+    .unwrap();
+
+    let out = one_call(tmp.path(), &config, &[("CARBON_TOKEN", TOKEN)]).await;
+
+    assert_all_ok(&[out]);
+    assert_eq!(exchanges(&mock), 1);
+    let last = mock.requests().pop().unwrap();
+    assert_eq!(last.headers["authorization"], "Bearer exch_minted");
+}
+
 /// zaru ITEM-2079: a token that could not be kept makes each call open a new
 /// session, so the call says so; it still runs.
 #[tokio::test(flavor = "multi_thread")]

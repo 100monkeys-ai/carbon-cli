@@ -77,9 +77,31 @@ pub struct Changes {
     pub ended: Arc<Mutex<Vec<String>>>,
     /// The MCP protocol revision the server speaks in place of 2025-06-18.
     pub protocol: Arc<Mutex<Option<String>>>,
+    /// How many more calls of a tool find their seat busy, by the tool's name.
+    pub busy: Arc<Mutex<HashMap<String, usize>>>,
 }
 
+/// What a server says when a call's turn on its seat did not come in time.
+pub const SEAT_BUSY: &str = "This seat is busy opening other sessions, and its turn for this one did not come within 10 seconds. Nothing was opened; send the same call again.";
+
 impl Changes {
+    /// The next `times` calls of `tool` are refused because the seat is busy
+    /// opening other sessions (Carbon SCM R8.12c).
+    pub fn seat_is_busy(&self, tool: &str, times: usize) {
+        self.busy.lock().unwrap().insert(tool.to_string(), times);
+    }
+
+    fn finds_it_busy(&self, tool: &str) -> bool {
+        let mut busy = self.busy.lock().unwrap();
+        match busy.get_mut(tool) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn set_schema(&self, tool: &str, schema: Value) {
         self.schemas
             .lock()
@@ -491,6 +513,13 @@ async fn mcp(State(st): State<St>, headers: HeaderMap, body: String) -> Response
                 return reply(
                     &st,
                     json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": message, "data": {"requestId": "r-404"}}}),
+                    None,
+                );
+            }
+            if st.changes.finds_it_busy(name) {
+                return reply(
+                    &st,
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32005, "message": SEAT_BUSY, "data": {"requestId": "r-busy", "fields": {"seat": "busy"}, "retryAfterSec": 1}}}),
                     None,
                 );
             }

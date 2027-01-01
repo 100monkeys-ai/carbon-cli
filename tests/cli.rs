@@ -3704,6 +3704,77 @@ async fn an_exchange_at_the_session_cap_names_the_cap() {
     assert_eq!(names, ["tokens.exchange"]);
 }
 
+/// Carbon SCM R8.12c: an exchange refused because its seat is busy opened
+/// nothing, so the same one is sent again after the seconds the server names.
+#[tokio::test]
+async fn an_exchange_that_finds_its_seat_busy_is_sent_again() {
+    let mock = grant_server(None).await;
+    mock.changes.seat_is_busy("tokens.exchange", 1);
+    let (_tmp, cfg) = grant_config(&mock.url);
+    let r = carbon(
+        "unused",
+        &["--profile", "worker-5", "lane", "get", "x"],
+        &[("CARBON_CONFIG", cfg.as_str()), ("CARBON_SERVER", "")],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    let names: Vec<&str> = calls.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["tokens.exchange", "tokens.exchange", "lanes.get"]);
+    assert_eq!(calls[0].1, calls[1].1);
+    let said = "carbon: the seat is busy opening other sessions; trying again in 1 s";
+    assert_eq!(r.stderr.matches(said).count(), 1, "{}", r.stderr);
+}
+
+#[tokio::test]
+async fn a_seat_that_stays_busy_stops_the_command_with_the_servers_sentence() {
+    for (wait, exchanges) in [("2", 2), ("0", 1)] {
+        let mock = grant_server(None).await;
+        mock.changes.seat_is_busy("tokens.exchange", usize::MAX);
+        let (_tmp, cfg) = grant_config(&mock.url);
+        let r = carbon(
+            "unused",
+            &["--profile", "worker-5", "lane", "get", "x"],
+            &[
+                ("CARBON_CONFIG", cfg.as_str()),
+                ("CARBON_SERVER", ""),
+                ("CARBON_RATE_LIMIT_WAIT", wait),
+            ],
+        )
+        .await;
+        assert_eq!(r.code, 1, "{wait}: {}", r.stderr);
+        assert!(
+            r.stderr.contains(common::SEAT_BUSY) && r.stderr.contains(GRANT),
+            "{wait}: {}",
+            r.stderr
+        );
+        let names: Vec<String> = mock.tool_calls().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["tokens.exchange"; exchanges], "{wait}");
+    }
+}
+
+/// Only a busy seat is waited for: another refusal of the same code says
+/// nothing of whether the exchange may be sent again.
+#[tokio::test]
+async fn an_exchange_refused_for_another_reason_is_sent_once() {
+    for data in [
+        json!({"retryAfterSec": 1}),
+        json!({"fields": {"seat": "other"}, "retryAfterSec": 1}),
+    ] {
+        let mock = grant_server(Some((-32005, "Not now.", data.clone()))).await;
+        let (_tmp, cfg) = grant_config(&mock.url);
+        let r = carbon(
+            "unused",
+            &["--profile", "worker-5", "lane", "get", "x"],
+            &[("CARBON_CONFIG", cfg.as_str()), ("CARBON_SERVER", "")],
+        )
+        .await;
+        assert_eq!(r.code, 1, "{data}: {}", r.stderr);
+        assert!(r.stderr.contains("Not now."), "{data}: {}", r.stderr);
+        assert_eq!(mock.tool_calls().len(), 1, "{data}");
+    }
+}
+
 /// The client a session opened by this carbon records (carbon-scm ITEM-3).
 const CLIENT: &str = concat!("carbon ", env!("CARGO_PKG_VERSION"));
 

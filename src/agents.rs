@@ -34,7 +34,7 @@ use crate::call_tickets;
 use crate::carried::Carried;
 use crate::ground_first::{self, GroundFirst, Started, WHOLE};
 use crate::list_age::ListAge;
-use crate::mcp::{self, McpClient, McpError};
+use crate::mcp::{self, McpClient, McpError, SeatTurn};
 use crate::orders::{self, Item, Orders, Work};
 use crate::own_run::Run;
 use crate::own_tools::{self, OwnTools};
@@ -383,6 +383,13 @@ fn is_at_cap(e: &anyhow::Error) -> bool {
     e.downcast_ref::<AtCap>().is_some()
 }
 
+/// Whether the seat is full, or busy opening other sessions: either may have
+/// changed a little later.
+fn has_no_place(e: &anyhow::Error) -> bool {
+    let refused = e.downcast_ref::<McpError>();
+    is_at_cap(e) || refused.is_some_and(|e| e.seat_busy_for().is_some())
+}
+
 /// A call of a tool that is in the list, because the main agent's seat has it,
 /// and that the seat of the agent has not.
 #[derive(Debug, thiserror::Error)]
@@ -506,8 +513,14 @@ fn sessions_in<'a>(text: &'a str, own: &str) -> Vec<&'a str> {
 impl Sessions {
     /// The session at `place`: the one that is open, or a new one when none
     /// is, when its token is about to end, or when the server `refused` it. A
-    /// token that is still good serves on where no new one can be had.
-    async fn opened(&self, place: &Place, refused: Option<&Rc<Opened>>) -> Result<Rc<Opened>> {
+    /// token that is still good serves on where no new one can be had. Without
+    /// one, a caller that `waits` waits for its turn on a busy seat.
+    async fn opened(
+        &self,
+        place: &Place,
+        refused: Option<&Rc<Opened>>,
+        waits: bool,
+    ) -> Result<Rc<Opened>> {
         let mut held = place.opened.lock().await;
         let good = held.clone().filter(|open| {
             let is_refused = refused.is_some_and(|r| Rc::ptr_eq(r, open));
@@ -521,7 +534,8 @@ impl Sessions {
         if self.is_ending.get() {
             bail!("Refused: this program is ending.");
         }
-        match (self.begin(place).await, good) {
+        let waits = waits && good.is_none();
+        match (self.begin(place, waits).await, good) {
             (Ok(open), _) => {
                 self.run.borrow().has_opened();
                 place.had_session.set(true);
@@ -540,13 +554,13 @@ impl Sessions {
     /// Opens a session at `place`. Where the seat is full, the agent may have a
     /// session on it from a run that is dead: that one is handed over. The
     /// session of a run that lives, or of another agent, is never asked for.
-    async fn begin(&self, place: &Place) -> Result<Opened> {
+    async fn begin(&self, place: &Place, waits: bool) -> Result<Opened> {
         let until = tokio::time::Instant::now() + PATIENCE;
         let mut pause = FIRST_PAUSE;
         let mut tried = HashSet::new();
         loop {
             let session = place.session.borrow().clone();
-            let refused = match (self.open)(place.profile.name.clone(), session).await {
+            let refused = match self.open_as(&session, place, waits).await {
                 Err(e) if is_at_cap(&e) => e,
                 done => return done,
             };
@@ -555,7 +569,7 @@ impl Sessions {
                 if !tried.insert(name.clone()) {
                     continue;
                 }
-                if let Some(open) = self.begin_under(&name, place).await? {
+                if let Some(open) = self.begin_under(&name, place, waits).await? {
                     return Ok(open);
                 }
             }
@@ -564,7 +578,7 @@ impl Sessions {
                 if !tried.insert(dead.name.clone()) {
                     continue;
                 }
-                if let Some(open) = self.begin_under(&dead.name, place).await? {
+                if let Some(open) = self.begin_under(&dead.name, place, waits).await? {
                     self.run.borrow().adopt(dead);
                     return Ok(open);
                 }
@@ -581,14 +595,36 @@ impl Sessions {
         }
     }
 
-    /// Opens the session at `place` by the name the run `other` gave it. None
+    /// Opens the session at `place` by the name `session`. Where the seat is busy
+    /// opening others, one that `waits` asks again.
+    async fn open_as(&self, session: &str, place: &Place, waits: bool) -> Result<Opened> {
+        let turn = SeatTurn::begin();
+        loop {
+            let opening = (self.open)(place.profile.name.clone(), session.to_string());
+            let e = match opening.await {
+                Ok(open) => return Ok(open),
+                Err(e) => e,
+            };
+            let refused = e.downcast_ref::<McpError>().filter(|_| waits);
+            let Some(pause) = refused.and_then(|refused| turn.pause_after(refused)) else {
+                return Err(e);
+            };
+            tokio::time::sleep(pause).await;
+            // The harness may not wait for a session that is opened now.
+            if self.is_ending.get() {
+                return Err(e);
+            }
+        }
+    }
+
+    /// Opens the session at `place` by the name the other run `run` gave it. None
     /// where the seat is full for that one too.
-    async fn begin_under(&self, other: &str, place: &Place) -> Result<Option<Opened>> {
+    async fn begin_under(&self, run: &str, place: &Place, waits: bool) -> Result<Option<Opened>> {
         if self.is_ending.get() {
             return Ok(None);
         }
-        let session = self.run.borrow().session_under(other, &place.name);
-        match (self.open)(place.profile.name.clone(), session.clone()).await {
+        let session = self.run.borrow().session_under(run, &place.name);
+        match self.open_as(&session, place, waits).await {
             Ok(open) => {
                 *place.session.borrow_mut() = session;
                 Ok(Some(open))
@@ -674,7 +710,7 @@ struct Proxy {
     is_outdated: Cell<bool>,
     /// The harness has a stand-in in place of the server's tools.
     stands_in: Cell<bool>,
-    /// It has it because the main agent's seat is full.
+    /// It has it because the main agent's seat is full or busy.
     is_full: Cell<bool>,
     /// This program looks by itself whether the seat still is.
     looks: Cell<bool>,
@@ -927,9 +963,19 @@ impl Proxy {
     /// own: when this program is told to stop while the server opens a session,
     /// that one is still noted, and so it is ended with the others.
     async fn opened(&self, place: &Rc<Place>, refused: Option<&Rc<Opened>>) -> Result<Rc<Opened>> {
+        self.opened_if(place, refused, true).await
+    }
+
+    /// The same, where a busy seat is waited for only if the caller `waits`.
+    async fn opened_if(
+        &self,
+        place: &Rc<Place>,
+        refused: Option<&Rc<Opened>>,
+        waits: bool,
+    ) -> Result<Rc<Opened>> {
         let (sessions, place) = (self.sessions.clone(), place.clone());
         let refused = refused.cloned();
-        let opening = async move { sessions.opened(&place, refused.as_ref()).await };
+        let opening = async move { sessions.opened(&place, refused.as_ref(), waits).await };
         tokio::task::spawn_local(opening).await?
     }
 
@@ -965,6 +1011,10 @@ impl Proxy {
         let mut held = self.tools.lock().await;
         if let Some(tools) = held.as_ref().filter(|_| !again) {
             return Ok(tools.clone());
+        }
+        // Asked for again, they are for the harness, which does not wait long.
+        if again {
+            self.opened_if(&self.place(None), None, false).await?;
         }
         let tools = Rc::new(self.ask_for_tools().await?);
         *held = Some(tools.clone());
@@ -1051,7 +1101,7 @@ impl Proxy {
     async fn listed(&self) -> Value {
         let tools = self.tools(true).await;
         self.stands_in.set(tools.is_err());
-        self.is_full.set(tools.as_ref().is_err_and(is_at_cap));
+        self.is_full.set(tools.as_ref().is_err_and(has_no_place));
         match tools {
             Ok(tools) => {
                 self.is_outdated.set(false);
@@ -1141,7 +1191,7 @@ impl Proxy {
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(LONGEST_LOOK);
             let tools = self.tools(true).await;
-            self.is_full.set(tools.as_ref().is_err_and(is_at_cap));
+            self.is_full.set(tools.as_ref().is_err_and(has_no_place));
             if tools.is_ok() {
                 self.has_tools().await;
             }

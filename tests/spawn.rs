@@ -645,6 +645,22 @@ async fn a_refused_spawn_runs_nothing() {
     assert_eq!(names, ["tokens.exchange", "tokens.spawn"]);
 }
 
+/// A spawn opens the child's session on a seat too, and one refused because
+/// that seat is busy made nothing.
+#[tokio::test]
+async fn a_spawn_that_finds_its_seat_busy_is_sent_again() {
+    let mock = spawn_server(None, 3600).await;
+    mock.changes.seat_is_busy("tokens.spawn", 1);
+    let work = tempfile::tempdir().unwrap();
+    let out = work.path().join("seen.txt");
+    let script = harness(work.path(), &out, 0, 0);
+    let (r, _cfg) = carbon(&mock.url, &["spawn", "--seat", "worker-a", "--", &script]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let spawns = spawn_args(&mock);
+    assert_eq!(spawns.len(), 2, "{spawns:?}");
+    assert_eq!(spawns[0], spawns[1]);
+}
+
 /// The `tokens.spawn` arguments the server was sent, in order.
 fn spawn_args(mock: &Mock) -> Vec<Value> {
     mock.tool_calls()

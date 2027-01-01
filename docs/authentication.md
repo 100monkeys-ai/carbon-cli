@@ -256,8 +256,11 @@ did what:
 - Where the server's tools can't be had, for example because a profile has no
   seat, the harness still gets the tool of `--first`. It says what is missing,
   and so does every call. Once the tools can be had, the harness is told. Where
-  the seat was full, the program looks by itself whether it still is, at first
-  after five seconds and later once a minute.
+  the seat was full, or busy opening other sessions, the program looks by itself
+  whether it still is, at first after five seconds and later once a minute.
+- An agent's call waits for its turn on a busy seat, as under
+  [Rate limits](#rate-limits). The harness's question for the tools does not
+  wait, because a harness may give a program up that takes long to answer it.
 - A release of the server may change its tools while the program runs. The program
   asks for the list again when an agent calls and the list is ten minutes old, and
   at once when the server refuses an argument or says that a tool has changed. If
@@ -533,6 +536,15 @@ command (`CARBON_RATE_LIMIT_WAIT` sets another bound; `0` never waits), then
 stops with exit 1 and says it gave up. Agents that share one profile share its
 token's limit unless each acts in its own session (`--session`, above), whose
 limit is its own.
+
+A server opens the sessions of one seat one after another. When many agents
+start at once on one seat, it refuses a call whose turn did not come in time,
+and has opened nothing for it. carbon then says so on stderr (`carbon: the seat
+is busy opening other sessions; trying again in 1 s`), waits as long as the
+server asks, and sends the call again. It does so for at most 60 seconds, the
+server's own time included, and `CARBON_RATE_LIMIT_WAIT` sets this bound too.
+After that it stops with the server's sentence. A command that still has a good
+token for its session goes on with that one and does not wait.
 
 ### A write with no answer
 

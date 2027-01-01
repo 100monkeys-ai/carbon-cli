@@ -60,7 +60,7 @@ pub const READS_ENV: &[(&str, &str)] = &[
     ),
     (
         "CARBON_RATE_LIMIT_WAIT",
-        "seconds one command may wait out the server's rate limit (HTTP 429) in all; 60 by default, 0 never waits",
+        "seconds one command may wait out the server's rate limit (HTTP 429) in all, and for its turn on a busy seat; 60 by default, 0 never waits",
     ),
     (
         "CARBON_KEYCHAIN_TIMEOUT",

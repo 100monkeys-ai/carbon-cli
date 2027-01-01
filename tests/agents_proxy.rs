@@ -569,6 +569,45 @@ async fn each_agent_has_a_session_of_its_own_and_its_token_is_written_nowhere() 
     assert_eq!(kept[0].metadata().unwrap().len(), 0);
 }
 
+/// Of many agents started at once on one seat, some are refused because their
+/// turn did not come in time. Each gets its session without calling again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_first_call_waits_for_a_busy_seat() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &[]);
+    for agent in [MAIN, "a1"] {
+        mock.changes.seat_is_busy("tokens.exchange", 1);
+        let answer = h.reads(agent, "w-5").await;
+        assert!(!is_refused(&answer), "{answer}");
+    }
+    let exchanges = calls(&mock, "tokens.exchange");
+    assert_eq!(exchanges.len(), 4, "{exchanges:?}");
+    assert_eq!(exchanges[0], exchanges[1]);
+    assert_eq!(exchanges[2], exchanges[3]);
+    assert_ne!(exchanges[1], exchanges[2]);
+}
+
+/// A harness does not wait long for its tools. It is answered after the first
+/// refusal, and told as soon as the tools can be had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harness_is_not_kept_waiting_for_its_tools_by_a_busy_seat() {
+    let mock = server(Revoked::default()).await;
+    mock.changes.seat_is_busy("tokens.exchange", 1);
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(dir.path(), &mock.url, &[]);
+    let listed = h.ask("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1, "{listed}");
+    let said = tools[0]["description"].as_str().unwrap();
+    assert!(said.contains(common::SEAT_BUSY), "{said}");
+    assert_eq!(calls(&mock, "tokens.exchange").len(), 1);
+
+    h.is_told_of_tools().await;
+    let listed = h.ask("tools/list", json!({})).await;
+    assert!(listed["result"]["tools"].as_array().unwrap().len() > 1);
+}
+
 /// A harness starts its programs anew when a person reloads its plugins, and
 /// may kill the old one. On a seat that holds one session, nobody could work
 /// until the dead one's lease had ended.
