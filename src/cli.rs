@@ -6020,7 +6020,7 @@ async fn release_cmd(ctx: &Ctx, cmd: ReleaseCmd, matches: &ArgMatches) -> Result
     };
     let mut a = Map::new();
     put(&mut a, "tree", tree.as_ref().map(|t| json!(t)));
-    let trial = |dry_run: bool| dry_run.then(|| json!(true));
+    let trial = |dry_run: bool| dry_run.then_some(json!(true));
     let s = ctx.session().await?;
     let tool = match cmd {
         ReleaseCmd::Prepare { dry_run } => {
@@ -6029,7 +6029,7 @@ async fn release_cmd(ctx: &Ctx, cmd: ReleaseCmd, matches: &ArgMatches) -> Result
         }
         ReleaseCmd::Show { number, notes } => {
             put(&mut a, "number", number.map(|n| json!(n)));
-            put(&mut a, "notes", notes.then(|| json!(true)));
+            put(&mut a, "notes", notes.then_some(json!(true)));
             "releases.get"
         }
         ReleaseCmd::Fix(change) => {
@@ -6068,7 +6068,7 @@ async fn release_cmd(ctx: &Ctx, cmd: ReleaseCmd, matches: &ArgMatches) -> Result
             offset,
         } => {
             put(&mut a, "status", status.map(|x| json!(x)));
-            put(&mut a, "cuts", cuts.then(|| json!(true)));
+            put(&mut a, "cuts", cuts.then_some(json!(true)));
             put(&mut a, "limit", limit.map(|l| json!(l)));
             put(&mut a, "offset", offset.map(|o| json!(o)));
             "releases.list"
