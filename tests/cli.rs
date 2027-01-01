@@ -4478,6 +4478,173 @@ async fn cut_prepares_approves_and_names_a_candidate() {
     assert_eq!(calls[3].1["scope"], "workspace");
 }
 
+/// What the server answers of release 3 of `repos/app`, in one status.
+fn tree_release(status: &str, standing: &str) -> Value {
+    json!({
+        "tree_path": "repos/app",
+        "number": 3,
+        "status": status,
+        "standing": standing,
+        "waiting_for": [{"kind": "ci", "tree": "repos/app", "text": "it has no run there."}],
+        "content_hash": "ab".repeat(32),
+        "lane": {"label": "releases/repos/app/3", "status": "open"},
+        "fixes": [{"sequence": 1, "intent": "fix: the leak"}],
+        "prepared_at": "2027-01-01T10:00:00.000Z",
+    })
+}
+
+const RELEASE_TOOLS: &[&str] = &[
+    "releases.prepare",
+    "releases.get",
+    "releases.make",
+    "releases.abandon",
+    "releases.list",
+    "trees.apply_patch",
+];
+
+/// carbon-scm ADR-0025, spec 6.8: each step of a release is one command, and
+/// each sends what its tool takes and nothing else.
+#[tokio::test]
+async fn release_carries_a_candidate_from_preparing_to_released() {
+    let mock = Mock::builder()
+        .tools(RELEASE_TOOLS)
+        .start(|_, _| handler(|_, _| Reply::Json(tree_release("candidate", "testing"))))
+        .await;
+    let content = "ab".repeat(32);
+    let on = ["-w", "ws-9", "-t", "repos/app", "release"];
+    let steps: [&[&str]; 7] = [
+        &["prepare"],
+        &["show"],
+        &["show", "2", "--notes"],
+        &["make", "--expect", &content],
+        &["make", "--dry-run"],
+        &["abandon", "3", "--reason", "the wrong point"],
+        &["list", "--status", "released", "--cuts", "--limit", "5"],
+    ];
+    for step in steps {
+        let r = carbon(&mock.url, &[&on[..], step].concat(), &[]).await;
+        assert_eq!(r.code, 0, "{step:?}: {}", r.stderr);
+    }
+    let app = |more: Value| {
+        let mut args = json!({"workspace": "ws-9", "tree": "repos/app"});
+        for (k, v) in more.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let want = [
+        ("releases.prepare", app(json!({}))),
+        ("releases.get", app(json!({}))),
+        ("releases.get", app(json!({"number": 2, "notes": true}))),
+        (
+            "releases.make",
+            app(json!({"expected_content_hash": content})),
+        ),
+        ("releases.make", app(json!({"dry_run": true}))),
+        (
+            "releases.abandon",
+            app(json!({"number": 3, "reason": "the wrong point"})),
+        ),
+        (
+            "releases.list",
+            app(json!({"status": "released", "cuts": true, "limit": 5})),
+        ),
+    ];
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), want.len());
+    for ((tool, args), (want_tool, want_args)) in calls.iter().zip(&want) {
+        assert_eq!((tool.as_str(), args), (*want_tool, want_args));
+    }
+}
+
+/// A release is shown by its tree and its number, with how it stands, what it
+/// waits for, and its fixes.
+#[tokio::test]
+async fn release_show_says_how_the_candidate_stands() {
+    let mock = Mock::builder()
+        .tools(RELEASE_TOOLS)
+        .start(|_, _| handler(|_, _| Reply::Json(tree_release("candidate", "testing"))))
+        .await;
+    let on = ["-w", "ws-9", "-t", "repos/app", "release", "show"];
+    let r = carbon(&mock.url, &on, &[]).await;
+    for line in [
+        "repos/app, release 3: waiting for CI",
+        "lane: releases/repos/app/3 (open)",
+        "waits for: it has no run there.",
+        "1  fix: the leak",
+    ] {
+        assert!(r.stdout.contains(line), "{line}: {}", r.stdout);
+    }
+}
+
+/// A fix goes on the lane of the candidate that is open now: nobody types the
+/// lane, and without a candidate nothing is stored.
+#[tokio::test]
+async fn release_fix_patches_the_open_candidates_lane() {
+    let fix = [
+        "-w",
+        "ws-9",
+        "-t",
+        "repos/app",
+        "release",
+        "fix",
+        "--intent",
+        "fix: the leak",
+        "--replace",
+        "src/a.rs",
+        "--old",
+        "x",
+        "--new",
+        "y",
+    ];
+    let mock = Mock::builder()
+        .tools(RELEASE_TOOLS)
+        .start(|_, _| handler(|_, _| Reply::Json(tree_release("candidate", "failed"))))
+        .await;
+    let r = carbon(&mock.url, &fix, &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let calls = mock.tool_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "releases.get");
+    assert_eq!(calls[1].0, "trees.apply_patch");
+    assert_eq!(calls[1].1["path"], "repos/app");
+    assert_eq!(calls[1].1["lane"], "releases/repos/app/3");
+    assert_eq!(calls[1].1["intent"], "fix: the leak");
+
+    let none = Mock::builder()
+        .tools(RELEASE_TOOLS)
+        .start(|_, _| handler(|_, _| Reply::Json(tree_release("released", "released"))))
+        .await;
+    let r = carbon(&none.url, &fix, &[]).await;
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr.contains("has no open release candidate"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(none.tool_calls().len(), 1);
+}
+
+/// Only the list goes without a tree, and its cuts are one tree's.
+#[tokio::test]
+async fn release_names_its_tree() {
+    let mock = Mock::builder()
+        .tools(RELEASE_TOOLS)
+        .start(|_, _| handler(|_, _| Reply::Json(json!({"releases": [], "trees": []}))))
+        .await;
+    let on = ["-w", "ws-9", "release"];
+    let r = carbon(&mock.url, &[&on[..], &["list"]].concat(), &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stdout.contains("(no releases)"), "{}", r.stdout);
+    assert_eq!(mock.tool_calls()[0].1, json!({"workspace": "ws-9"}));
+    for step in [&["prepare"][..], &["make"], &["list", "--cuts"]] {
+        let r = carbon(&mock.url, &[&on[..], step].concat(), &[]).await;
+        assert_eq!(r.code, 1, "{step:?}");
+        assert!(r.stderr.contains("--tree"), "{}", r.stderr);
+    }
+    assert_eq!(mock.tool_calls().len(), 1);
+}
+
 /// carbon-scm ADR-0010 D11, D12: a candidate moves to another point of the
 /// trunk, is previewed first, and is rendered on its own branch. A plain
 /// prepare sends none of the move's arguments.

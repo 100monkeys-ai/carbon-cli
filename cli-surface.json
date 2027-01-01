@@ -1476,6 +1476,244 @@
       "json_checked": false
     },
     {
+      "command": "carbon release",
+      "subcommands": [
+        "prepare",
+        "show",
+        "fix",
+        "make",
+        "abandon",
+        "list"
+      ]
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--dry-run",
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "command": "carbon release prepare",
+      "json": "tool:releases.prepare",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<NUMBER>",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--notes",
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "command": "carbon release show",
+      "json": "tool:releases.get",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--intent",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--upsert",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--replaces",
+          "required": false,
+          "takes_value": true,
+          "values": [
+            "generated",
+            "vendored",
+            "rewrite"
+          ]
+        },
+        {
+          "multiple": true,
+          "name": "--remove",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--move",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--replace",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--old",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--new",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--mode",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--submodule",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--ops",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--dry-run",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--expected-revision",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
+          "name": "--expect",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--base",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--idempotency-key",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--checkpoint",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon release fix",
+      "json": "tool:trees.apply_patch",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--expect",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--dry-run",
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "command": "carbon release make",
+      "json": "tool:releases.make",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<NUMBER>",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--reason",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--dry-run",
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "command": "carbon release abandon",
+      "json": "tool:releases.abandon",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "--status",
+          "required": false,
+          "takes_value": true,
+          "values": [
+            "candidate",
+            "released",
+            "abandoned",
+            "all"
+          ]
+        },
+        {
+          "multiple": false,
+          "name": "--cuts",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "multiple": false,
+          "name": "--limit",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--offset",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon release list",
+      "json": "tool:releases.list",
+      "json_checked": false
+    },
+    {
       "command": "carbon archive",
       "subcommands": [
         "render",

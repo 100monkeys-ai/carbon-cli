@@ -84,6 +84,27 @@ A candidate's render moves no main and writes no tag, so CI can test the very
 commit the cut will tag. The move and `--candidate` need a server of Carbon
 MCP API 4.5.0.
 
+## A release of one code tree
+
+A cut seals the whole workspace. A release seals one code tree (spec 6.8).
+Only a tree that the workspace's `.release-rules` page lists has releases.
+Its candidate has a lane of its own, so it is fixed where it stands while
+other work lands on the trunk.
+
+```sh
+carbon release prepare -t repos/app      # a candidate at the trunk as it is now
+carbon release show -t repos/app         # how it stands, and what it waits for
+carbon release fix -t repos/app --intent "fix: the leak" \
+  --replace src/a.rs --old "a" --new "b" # on the candidate's lane; its CI runs again
+carbon release make -t repos/app         # refused until its CI passed on what it holds
+```
+
+A tree has one candidate at a time. `carbon release abandon <number> --reason
+<why>` gives one up, and the next can be prepared at once. After the release,
+the fixes land on the trunk from the same lane. `carbon release list -t
+repos/app --cuts` shows the tree's releases and the cuts that held it in one
+list. These commands need a server that offers the release tools.
+
 ## Reading a deploy later
 
 ```sh

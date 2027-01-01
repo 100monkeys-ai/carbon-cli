@@ -811,6 +811,115 @@ Options:
 - `--limit <LIMIT>`: At most this many cuts in one answer
 - `--offset <OFFSET>`: Start at this cut (from a previous answer's next_offset)
 
+## `carbon release`
+
+The releases of one code tree, named with --tree: prepare a candidate on a lane of its own, show it, fix it there, release it or abandon it
+
+```text
+carbon release [OPTIONS] <COMMAND>
+```
+
+### `carbon release prepare`
+
+Prepare a release candidate: the tree as the trunk holds it now, with a lane of its own. What lands on the trunk afterwards does not reach it. Only a tree that the workspace's `.release-rules` page lists has releases, and it has one candidate at a time
+
+```text
+carbon release prepare [OPTIONS]
+```
+
+Options:
+
+- `--dry-run`: Check that a candidate could be prepared; write nothing
+
+### `carbon release show`
+
+Show the open candidate, else the latest release: how it stands, what it waits for, its fixes and the latest run of its CI
+
+```text
+carbon release show [OPTIONS] [NUMBER]
+```
+
+Arguments:
+
+- `<NUMBER>`: The release of this number instead
+
+Options:
+
+- `--notes`: Also its notes: what landed in the tree since the release before it, and its fixes
+
+### `carbon release fix`
+
+Store a fix on the open candidate's lane, with the operations of `carbon patch`. Its CI runs again, and approvals given before count for nothing. The fix lands on the trunk once the candidate is released
+
+```text
+carbon release fix [OPTIONS] --intent <INTENT>
+```
+
+Options:
+
+- `--intent <INTENT>` (required): What the change is for: the changeset's message
+- `--upsert <PATH=@FILE>`: Create an entry from a file's bytes: <entry_path>=@<file> (repeatable). Replacing the whole text of a file the tree holds needs --replaces
+- `--replaces <REASON>` (one of `generated`, `vendored`, `rewrite`): Why each --upsert of a file the tree holds as text replaces its whole text: generated (a tool's output, such as a lockfile), vendored (a copy of a file kept elsewhere) or rewrite (most of its text changes). Without it such an --upsert is refused before any call; edit a file in place with --replace (carbon-scm ADR-0017 D6)
+- `--remove <PATH>`: Drop an entry (repeatable)
+- `--move <FROM=TO>`: Rename an entry: <from>=<to> (repeatable)
+- `--replace <PATH>`: Substitute text in an entry; pairs with the next --old and --new
+- `--old <old>`: The text --replace finds; it must occur once
+- `--new <new>`: The text --replace writes
+- `--mode <PATH=MODE>`: The mode of an upserted entry: <entry_path>=<100644|100755|120000>
+- `--submodule <PATH=tree:WS/TREE@CUT>`: Write a submodule link (mode 160000) to another tree at a cut: <entry_path>=tree:<workspace>/<tree>@<cut> (repeatable). Guarded like --upsert, by the materialize marker or --expect; the server holds no hash for a link, so --expect PATH=absent names a link and an absence alike
+- `--ops <OPS>`: Operations in trees.apply_patch's own JSON shape, from a file
+- `--dry-run`: Predict each operation; write nothing
+- `--expected-revision <EXPECTED_REVISION>`: Refuse unless the tree's current revision is this one
+- `--expect <PATH=SHA256|absent>`: What an entry held when you read it: <path>=<sha256|absent> (repeatable). Overrides --base and the materialize marker; the server refuses the patch if the lane now holds something else
+- `--base <REVISION>`: The trunk revision your copy was read at, for a copy with no materialize marker (`materialize --no-marker`, or files from elsewhere): each whole entry the patch replaces, removes or moves names what that revision held. Overrides the marker
+- `--idempotency-key <IDEMPOTENCY_KEY>`: Retry key: a repeat with the same arguments answers the first result
+- `--checkpoint <NAME>`: Name the patch this call stores on the lane as a checkpoint, in the same call: `red` for the failing test of red first (ADR-0014). `carbon tree get --lane LANE --through NAME` reads the lane as though it ended there
+
+### `carbon release make`
+
+Release the open candidate. It is refused until its CI has passed on what it holds now
+
+```text
+carbon release make [OPTIONS]
+```
+
+Options:
+
+- `--expect <HEX>`: The content hash you tested or reviewed (64 hex), as `carbon release show` prints it: refused when the candidate was changed since
+- `--dry-run`: Check that the candidate could be released; write nothing
+
+### `carbon release abandon`
+
+Abandon the open candidate for good. Its number is not used again, its fixes can still land from its lane, and the next candidate can be prepared at once
+
+```text
+carbon release abandon [OPTIONS] --reason <REASON> <NUMBER>
+```
+
+Arguments:
+
+- `<NUMBER>` (required): The candidate's number, so that no other one is abandoned by mistake
+
+Options:
+
+- `--reason <REASON>` (required): Why it is abandoned: kept with it
+- `--dry-run`: Check that it could be abandoned; write nothing
+
+### `carbon release list`
+
+List releases and candidates, newest first: of the tree --tree names, or without one of every tree that has releases, each with how it stands
+
+```text
+carbon release list [OPTIONS]
+```
+
+Options:
+
+- `--status <STATUS>` (one of `candidate`, `released`, `abandoned`, `all`): candidate, released, abandoned, or all (the default)
+- `--cuts`: With --tree: also every cut that held the tree, in the same list
+- `--limit <LIMIT>`: At most this many in one answer
+- `--offset <OFFSET>`: Start at this one (from a previous answer's next_offset)
+
 ## `carbon archive`
 
 The git archive, Carbon's phenotype: render, push, publish, verify, deploy status

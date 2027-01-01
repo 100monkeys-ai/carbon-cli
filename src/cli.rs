@@ -25,6 +25,7 @@ use crate::output::{self, emit, field};
 use crate::patch::{self, Content};
 use crate::review;
 use crate::session::Session;
+use crate::tree_release;
 use crate::verify;
 
 /// `carbon --version`: the client's own version and the Carbon MCP API
@@ -177,6 +178,12 @@ pub enum Command {
     /// Cut a sealed snapshot of the workspace (snapshots.cut), prepare and
     /// approve a gated cut's candidate, or read cut notes.
     Cut(CutArgs),
+    /// The releases of one code tree, named with --tree: prepare a candidate
+    /// on a lane of its own, show it, fix it there, release it or abandon it.
+    Release {
+        #[command(subcommand)]
+        cmd: ReleaseCmd,
+    },
     /// The git archive, Carbon's phenotype: render, push, publish, verify, deploy status.
     Archive {
         #[command(subcommand)]
@@ -832,6 +839,14 @@ pub struct PatchArgs {
     /// The lane the patch is stored on.
     #[arg(long)]
     pub lane: String,
+    #[command(flatten)]
+    pub change: ChangeArgs,
+}
+
+// What a patch changes and why, whichever lane it goes on. No doc comment:
+// clap would take one as the help of a command that flattens this.
+#[derive(Debug, Args)]
+pub struct ChangeArgs {
     /// What the change is for: the changeset's message.
     #[arg(long)]
     pub intent: String,
@@ -1222,6 +1237,76 @@ pub enum CutCmd {
         #[arg(long)]
         limit: Option<u32>,
         /// Start at this cut (from a previous answer's next_offset).
+        #[arg(long)]
+        offset: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReleaseCmd {
+    /// Prepare a release candidate: the tree as the trunk holds it now, with a
+    /// lane of its own. What lands on the trunk afterwards does not reach it.
+    /// Only a tree that the workspace's `.release-rules` page lists has
+    /// releases, and it has one candidate at a time.
+    Prepare {
+        /// Check that a candidate could be prepared; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show the open candidate, else the latest release: how it stands, what
+    /// it waits for, its fixes and the latest run of its CI.
+    Show {
+        /// The release of this number instead.
+        number: Option<u32>,
+        /// Also its notes: what landed in the tree since the release before
+        /// it, and its fixes.
+        #[arg(long)]
+        notes: bool,
+    },
+    /// Store a fix on the open candidate's lane, with the operations of
+    /// `carbon patch`. Its CI runs again, and approvals given before count for
+    /// nothing. The fix lands on the trunk once the candidate is released.
+    Fix(Box<ChangeArgs>),
+    /// Release the open candidate. It is refused until its CI has passed on
+    /// what it holds now.
+    Make {
+        /// The content hash you tested or reviewed (64 hex), as `carbon
+        /// release show` prints it: refused when the candidate was changed
+        /// since.
+        #[arg(long, value_name = "HEX")]
+        expect: Option<String>,
+        /// Check that the candidate could be released; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Abandon the open candidate for good. Its number is not used again, its
+    /// fixes can still land from its lane, and the next candidate can be
+    /// prepared at once.
+    Abandon {
+        /// The candidate's number, so that no other one is abandoned by
+        /// mistake.
+        number: u32,
+        /// Why it is abandoned: kept with it.
+        #[arg(long)]
+        reason: String,
+        /// Check that it could be abandoned; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List releases and candidates, newest first: of the tree --tree names,
+    /// or without one of every tree that has releases, each with how it
+    /// stands.
+    List {
+        /// candidate, released, abandoned, or all (the default).
+        #[arg(long, value_parser = ["candidate", "released", "abandoned", "all"])]
+        status: Option<String>,
+        /// With --tree: also every cut that held the tree, in the same list.
+        #[arg(long)]
+        cuts: bool,
+        /// At most this many in one answer.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Start at this one (from a previous answer's next_offset).
         #[arg(long)]
         offset: Option<u64>,
     },
@@ -2121,6 +2206,7 @@ pub async fn run(cli: Cli, matches: &ArgMatches) -> Result<ExitCode> {
             ClearanceCmd::Request(a) => clearance_request(&ctx, a).await,
         },
         Command::Cut(a) => cut_cmd(&ctx, a).await,
+        Command::Release { cmd } => release_cmd(&ctx, cmd, matches).await,
         Command::Archive { cmd } => archive_cmd(&ctx, cmd).await,
         Command::Seal { cmd } => match cmd {
             SealCmd::Verify(a) => seal_verify_cmd(&ctx, a),
@@ -3725,10 +3811,11 @@ pub(crate) fn whole_entry_path(op: &Value) -> Option<&str> {
 pub async fn patch_arguments(
     s: &Session,
     tree: &str,
-    a: &PatchArgs,
+    lane: &str,
+    a: &ChangeArgs,
     m: &ArgMatches,
 ) -> Result<Map<String, Value>> {
-    Ok(prepare_patch(s, tree, a, m).await?.args)
+    Ok(prepare_patch(s, tree, lane, a, m).await?.args)
 }
 
 /// [`patch_arguments`], with the stale-copy guard (ADR-0006 D3): each
@@ -3737,7 +3824,8 @@ pub async fn patch_arguments(
 pub async fn prepare_patch(
     s: &Session,
     tree: &str,
-    a: &PatchArgs,
+    lane: &str,
+    a: &ChangeArgs,
     m: &ArgMatches,
 ) -> Result<PreparedPatch> {
     let cwd = std::env::current_dir().ok();
@@ -3861,7 +3949,7 @@ pub async fn prepare_patch(
 
     let mut args = Map::new();
     args.insert("path".into(), json!(tree));
-    args.insert("lane".into(), json!(a.lane));
+    args.insert("lane".into(), json!(lane));
     args.insert("intent".into(), json!(a.intent));
     args.insert("operations".into(), Value::Array(operations));
     if a.dry_run {
@@ -4107,7 +4195,20 @@ fn record_patch(p: &mut PreparedPatch, reply: &Value) -> Result<()> {
 async fn patch_cmd(ctx: &Ctx, a: PatchArgs, m: &ArgMatches) -> Result<ExitCode> {
     let tree = ctx.tree(None)?;
     let s = ctx.session().await?;
-    let mut prepared = prepare_patch(&s, &tree, &a, m).await?;
+    store_patch(ctx, &s, &tree, &a.lane, &a.change, m).await
+}
+
+/// Store one patch on a lane, and note in the copies it was read from what
+/// they hold now.
+async fn store_patch(
+    ctx: &Ctx,
+    s: &Session,
+    tree: &str,
+    lane: &str,
+    a: &ChangeArgs,
+    m: &ArgMatches,
+) -> Result<ExitCode> {
+    let mut prepared = prepare_patch(s, tree, lane, a, m).await?;
     let v = match s
         .call("trees.apply_patch", Value::Object(prepared.args.clone()))
         .await
@@ -4116,8 +4217,7 @@ async fn patch_cmd(ctx: &Ctx, a: PatchArgs, m: &ArgMatches) -> Result<ExitCode> 
         Err(e) => {
             if e.to_string().contains("since you read") {
                 eprintln!(
-                    "carbon: `carbon lane review {}` shows what changed under the lane; materialize again and redo the change from what it holds now.",
-                    a.lane
+                    "carbon: `carbon lane review {lane}` shows what changed under the lane; materialize again and redo the change from what it holds now."
                 );
             }
             return Err(e.into());
@@ -5907,6 +6007,81 @@ async fn cut_cmd(ctx: &Ctx, a: CutArgs) -> Result<ExitCode> {
     };
     let v = s.call(tool, Value::Object(args)).await?;
     emit(ctx.json, &v, output::summary);
+    ok()
+}
+
+// ------------------------------------------------------------------ releases
+
+async fn release_cmd(ctx: &Ctx, cmd: ReleaseCmd, matches: &ArgMatches) -> Result<ExitCode> {
+    let listing = matches!(cmd, ReleaseCmd::List { .. });
+    let tree = match &cmd {
+        ReleaseCmd::List { cuts: false, .. } => ctx.tree.clone(),
+        _ => Some(ctx.tree(None)?),
+    };
+    let mut a = Map::new();
+    put(&mut a, "tree", tree.as_ref().map(|t| json!(t)));
+    let trial = |dry_run: bool| dry_run.then(|| json!(true));
+    let s = ctx.session().await?;
+    let tool = match cmd {
+        ReleaseCmd::Prepare { dry_run } => {
+            put(&mut a, "dry_run", trial(dry_run));
+            "releases.prepare"
+        }
+        ReleaseCmd::Show { number, notes } => {
+            put(&mut a, "number", number.map(|n| json!(n)));
+            put(&mut a, "notes", notes.then(|| json!(true)));
+            "releases.get"
+        }
+        ReleaseCmd::Fix(change) => {
+            let m = matches
+                .subcommand_matches("release")
+                .and_then(|r| r.subcommand_matches("fix"))
+                .ok_or_else(|| anyhow!("internal: no fix arguments"))?;
+            let tree = tree.unwrap_or_default();
+            let open = s.call("releases.get", Value::Object(a)).await?;
+            let Some(lane) = tree_release::open_lane(&open) else {
+                bail!(
+                    "{tree} has no open release candidate; `carbon release prepare` makes one. Nothing was stored."
+                );
+            };
+            return store_patch(ctx, &s, &tree, lane, &change, m).await;
+        }
+        ReleaseCmd::Make { expect, dry_run } => {
+            put(&mut a, "expected_content_hash", expect.map(|h| json!(h)));
+            put(&mut a, "dry_run", trial(dry_run));
+            "releases.make"
+        }
+        ReleaseCmd::Abandon {
+            number,
+            reason,
+            dry_run,
+        } => {
+            a.insert("number".into(), json!(number));
+            a.insert("reason".into(), json!(reason));
+            put(&mut a, "dry_run", trial(dry_run));
+            "releases.abandon"
+        }
+        ReleaseCmd::List {
+            status,
+            cuts,
+            limit,
+            offset,
+        } => {
+            put(&mut a, "status", status.map(|x| json!(x)));
+            put(&mut a, "cuts", cuts.then(|| json!(true)));
+            put(&mut a, "limit", limit.map(|l| json!(l)));
+            put(&mut a, "offset", offset.map(|o| json!(o)));
+            "releases.list"
+        }
+    };
+    let v = s.call(tool, Value::Object(a)).await?;
+    emit(ctx.json, &v, |v| {
+        if listing {
+            tree_release::list(v)
+        } else {
+            tree_release::report(v)
+        }
+    });
     ok()
 }
 

@@ -74,6 +74,10 @@ carbon lane land fix/typo --intent "fix: a typo"
 | `carbon cut approve <candidate> [--failure] [--note <why>]` | `snapshots.approve` | approve a candidate, or report a failure, bound to its manifest hash |
 | `carbon cut <name> --candidate <id>` | `snapshots.cut` | name an approved candidate; refused until every matching rule is satisfied |
 | `carbon cut notes --to <cut> [--from <cut>]` / `carbon cut list` | `cuts.notes` / `cuts.list` | notes from changeset intents; the cuts |
+| `carbon release prepare -t <tree>` | `releases.prepare` | a candidate of one code tree, with a lane of its own that later landings do not reach |
+| `carbon release show [n] [--notes]` / `carbon release list [--cuts]` | `releases.get` / `releases.list` | how a candidate or a release stands and what it waits for; a tree's releases and its cuts in one list |
+| `carbon release fix --intent <why> [ops]` | `trees.apply_patch` | change the open candidate on its lane; its CI runs again |
+| `carbon release make [--expect <hash>]` / `carbon release abandon <n> --reason <why>` | `releases.make` / `releases.abandon` | release the open candidate once its CI passed, or give it up |
 | `carbon archive render\|push\|verify\|deploy-status` | `archives.*` | the git phenotype |
 | `carbon archive publish --cut <cut> [TREE...] [--wait]` | `archives.render` + `archives.push` | render a cut and push it: the trees named and each tree they pin, those first, or with no tree every tree whose remote lacks it |
 | `carbon archive push --wait` / `deploy-status --wait` | `archives.deploy_status` | follow the cut's Actions runs until they finish |
