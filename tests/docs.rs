@@ -10,6 +10,63 @@ fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// Where a generated file and what the parser says now differ: the lines
+/// between the first and the last difference, on each side with their numbers,
+/// at most `SHOWN` of each.
+fn differing_lines(file: &str, now: &str) -> String {
+    const SHOWN: usize = 40;
+    let file: Vec<&str> = file.split_inclusive('\n').collect();
+    let now: Vec<&str> = now.split_inclusive('\n').collect();
+    let start = file.iter().zip(&now).take_while(|(a, b)| a == b).count();
+    let end = file[start..]
+        .iter()
+        .rev()
+        .zip(now[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out = String::new();
+    for (name, lines) in [("file", &file), ("parser", &now)] {
+        let differ = &lines[start..lines.len() - end];
+        let (from, count) = (start + 1, differ.len());
+        out.push_str(&format!("the {name}, {count} line(s) from line {from}:\n"));
+        for (i, line) in differ.iter().take(SHOWN).enumerate() {
+            let text = match line.strip_suffix('\n') {
+                Some(text) => text.to_string(),
+                None => format!("{line} (no line break after it)"),
+            };
+            out.push_str(&format!("  {}: {text}\n", from + i));
+        }
+        if count > SHOWN {
+            out.push_str(&format!("  and {} more\n", count - SHOWN));
+        }
+    }
+    out
+}
+
+/// A stale file is mended by reading the failure alone: it names the lines
+/// that differ, in the file and as the parser says them.
+#[test]
+fn a_stale_file_is_told_by_the_lines_that_differ() {
+    assert_eq!(
+        differing_lines("a\nb\nd\n", "a\nc\ne\nd\n"),
+        "the file, 1 line(s) from line 2:\n  2: b\nthe parser, 2 line(s) from line 2:\n  2: c\n  3: e\n"
+    );
+    // A line that is missing on one side moves none of the others.
+    assert_eq!(
+        differing_lines("a\nd\n", "a\nb\nd\n"),
+        "the file, 0 line(s) from line 2:\nthe parser, 1 line(s) from line 2:\n  2: b\n"
+    );
+    // A missing line break at the end is a difference that shows.
+    assert_eq!(
+        differing_lines("a", "a\n"),
+        "the file, 1 line(s) from line 1:\n  1: a (no line break after it)\nthe parser, 1 line(s) from line 1:\n  1: a\n"
+    );
+    // Only the first lines are shown, and how many more there are.
+    let long = differing_lines("", &"x\n".repeat(50));
+    assert_eq!(long.matches(": x\n").count(), 40, "{long}");
+    assert!(long.ends_with("  40: x\n  and 10 more\n"), "{long}");
+}
+
 #[test]
 fn the_reference_is_what_the_parser_says() {
     let out = Command::new(env!("CARGO_BIN_EXE_carbon"))
@@ -27,7 +84,8 @@ fn the_reference_is_what_the_parser_says() {
     let file = std::fs::read_to_string(root().join("docs/reference.md")).unwrap();
     assert!(
         file == now,
-        "docs/reference.md is stale: run `carbon reference > docs/reference.md` and patch the file in"
+        "docs/reference.md is stale: run `carbon reference > docs/reference.md` and patch the file in\n{}",
+        differing_lines(&file, &now)
     );
 }
 
@@ -356,7 +414,8 @@ fn the_cli_surface_is_what_the_parser_says() {
     let file = std::fs::read_to_string(root().join("cli-surface.json")).unwrap();
     assert!(
         file == now,
-        "cli-surface.json is stale: run `carbon reference --surface > cli-surface.json` and patch the file in"
+        "cli-surface.json is stale: run `carbon reference --surface > cli-surface.json` and patch the file in\n{}",
+        differing_lines(&file, &now)
     );
 }
 

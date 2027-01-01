@@ -217,8 +217,9 @@ fn every_github_workflow_is_translated_or_stays_with_a_reason() {
     );
 }
 
-/// One run names every fault: a check that fails stops none after it, and any
-/// makes the step red at its end. The output has no colour codes.
+/// One run names every fault: a check that fails stops none after it, a test
+/// file that fails stops none after it (`--no-fail-fast`), and any makes the
+/// step red at its end. The output has no colour codes.
 #[test]
 fn check_runs_clippy_and_the_tests_after_a_format_fault() {
     let command = command_of("CHECK");
@@ -233,7 +234,7 @@ fn check_runs_clippy_and_the_tests_after_a_format_fault() {
         [
             "cargo fmt --all --check || status=1",
             "cargo clippy --all-targets --locked -- -D warnings || status=1",
-            "cargo test --locked || status=1",
+            "cargo test --locked --no-fail-fast || status=1",
         ]
     );
     assert!(lines.contains(&"status=0"), "status starts at 0");

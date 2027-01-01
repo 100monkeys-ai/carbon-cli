@@ -1076,6 +1076,12 @@
         },
         {
           "multiple": true,
+          "name": "--replaces",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": true,
           "name": "--remove",
           "required": false,
           "takes_value": true

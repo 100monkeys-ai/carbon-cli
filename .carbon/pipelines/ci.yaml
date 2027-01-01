@@ -98,11 +98,12 @@ spec:
             echo "tree-files $(find /workspace ! -type d | wc -l)"
             rustup component add rustfmt clippy
             cp -a /workspace/. /src/ && cd /src
-            # Each check runs, also after one has failed: one run names every fault.
+            # Each check runs, also after one has failed, and so does each test
+            # file (--no-fail-fast): one run names every fault.
             status=0
             cargo fmt --all --check || status=1
             cargo clippy --all-targets --locked -- -D warnings || status=1
-            cargo test --locked || status=1
+            cargo test --locked --no-fail-fast || status=1
             exit "$status"
         env:
           CARGO_TERM_COLOR: never
