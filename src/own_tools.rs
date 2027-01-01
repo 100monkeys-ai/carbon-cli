@@ -450,6 +450,15 @@ impl OwnTools {
         program.owner(sessions.get(agent).map_or("", String::as_str), agent)
     }
 
+    /// What `agent` is noted as by the program that makes copies now; none
+    /// where no copy was begun. It does not wait, so its borrow ends with it:
+    /// a caller that waits holds none. A guard that is dropped by hand in a
+    /// function that waits still counts as held over the wait.
+    fn owner_if_any(&self, agent: &str) -> Option<Owner> {
+        let program = self.program.borrow();
+        program.as_ref().map(|p| self.as_owner(p, agent))
+    }
+
     /// `agent` calls, in the harness's `session`. Where it made copies through a
     /// program of the same run that has ended since, they are this one's now.
     pub async fn goes_on(&self, agent: &str, session: &str) -> Result<()> {
@@ -464,10 +473,7 @@ impl OwnTools {
         let folder = self.folder()?.real;
         // The next program will know the agent by the session it has now.
         if before.is_some_and(|before| before != session) {
-            let program = self.program.borrow();
-            let own = program.as_ref().map(|p| self.as_owner(p, agent));
-            drop(program);
-            if let Some(own) = own {
+            if let Some(own) = self.owner_if_any(agent) {
                 let folder = folder.clone();
                 aside(move || copies::give(&folder, |o| o.is_same_here(&own), &own)).await?;
             }
@@ -509,10 +515,7 @@ impl OwnTools {
         // What can't be taken over goes with the time of its own program.
         let _ = self.goes_on(agent, session).await;
         let _turn = self.turn.lock().await;
-        let program = self.program.borrow();
-        let owner = program.as_ref().map(|p| self.as_owner(p, agent));
-        drop(program);
-        let Some(owner) = owner else {
+        let Some(owner) = self.owner_if_any(agent) else {
             return Ok(());
         };
         let folder = self.folder()?.real;
