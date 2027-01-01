@@ -2478,7 +2478,11 @@ async fn deploy_wait_fails_naming_a_workflow_that_never_reported() {
     args.extend(FAST);
     let r = carbon(&mock.url, &args, &[]).await;
     assert_eq!(r.code, 1, "{}\n{}", r.stdout, r.stderr);
-    assert!(r.stdout.contains("publish site  has not reported"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("publish site  has not reported"),
+        "{}",
+        r.stdout
+    );
 }
 
 #[tokio::test]

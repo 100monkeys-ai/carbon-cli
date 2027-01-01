@@ -300,9 +300,9 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
         // A harness waits for the answer to each of its requests, so one the
         // server left out is said as well.
         if let Some(id) = id.as_ref().filter(|_| msg.get("method").is_some()) {
-            let is_answered = answers.iter().any(|a| {
-                a["id"] == *id && (a.get("result").is_some() || a.get("error").is_some())
-            });
+            let is_answered = answers
+                .iter()
+                .any(|a| a["id"] == *id && (a.get("result").is_some() || a.get("error").is_some()));
             if is_answered {
                 lost = None;
             } else if failure.is_none() && lost.is_none() {

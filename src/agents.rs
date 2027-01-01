@@ -1929,7 +1929,9 @@ impl Proxy {
             item,
         };
         let Some(checked) = orders.take(&key(agent), &work) else {
-            let on = work.item.map_or_else(String::new, |i| format!(" and the item {i}"));
+            let on = work
+                .item
+                .map_or_else(String::new, |i| format!(" and the item {i}"));
             bail!(
                 "No start of yours on the seat `{}`{on} was checked here. After a restart of this program each helper has to be started anew.",
                 work.seat

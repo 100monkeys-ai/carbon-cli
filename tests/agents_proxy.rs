@@ -2967,7 +2967,10 @@ async fn a_publish_that_meets_a_notice_midway_says_what_was_pushed() {
     assert_eq!(told(&answer), broadcast());
     let pushed = calls(&mock, "archives.push");
     assert_eq!(pushed.len(), 1);
-    let before = format!("Pushed before that: {}", pushed[0].1["tree"].as_str().unwrap());
+    let before = format!(
+        "Pushed before that: {}",
+        pushed[0].1["tree"].as_str().unwrap()
+    );
     let after = answer["content"][1]["text"].as_str().expect("what it was");
     assert!(after.contains(&before), "{after}");
 }

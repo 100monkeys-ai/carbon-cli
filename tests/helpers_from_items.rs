@@ -458,8 +458,12 @@ impl Harness {
     }
 
     async fn reads(&mut self, by: (&str, &str)) -> Value {
-        self.call(by, "lanes.get", json!({"workspace": "w-home", "label": "x"}))
-            .await
+        self.call(
+            by,
+            "lanes.get",
+            json!({"workspace": "w-home", "label": "x"}),
+        )
+        .await
     }
 }
 
@@ -595,7 +599,11 @@ async fn no_other_field_of_a_start_says_anything_of_its_own() {
     }
     // A start begins a new helper, of whatever type.
     for kind in [WORKER, "Explore"] {
-        for (before, is_new) in [(json!("a-1"), false), (json!(""), true), (Value::Null, true)] {
+        for (before, is_new) in [
+            (json!("a-1"), false),
+            (json!(""), true),
+            (Value::Null, true),
+        ] {
             let mut input = with(json!({"resume": before}));
             input["subagent_type"] = json!(kind);
             let answer = h.order(MAIN, "start", input).await;
@@ -733,7 +741,9 @@ async fn the_item_is_set_as_the_sessions_own_brief_before_the_worker_reads_it() 
     );
     let own = format!("exch_{}", nth("north-hand"));
     let all = calls(&mock);
-    let set = all.iter().position(|(tool, _, _)| tool == "seats.set_brief");
+    let set = all
+        .iter()
+        .position(|(tool, _, _)| tool == "seats.set_brief");
     let read = all
         .iter()
         .position(|(tool, token, _)| tool == "cortex.ground" && *token == own);
@@ -1472,7 +1482,10 @@ async fn switched_off_nothing_is_held() {
         let dir = tempfile::tempdir().unwrap();
         let mut h = Harness::start_with(dir.path(), &mock.url, settings);
         for (what, input) in [
-            ("start", json!({"subagent_type": WORKER, "prompt": "Do it."})),
+            (
+                "start",
+                json!({"subagent_type": WORKER, "prompt": "Do it."}),
+            ),
             (
                 "start",
                 json!({"subagent_type": COORDINATOR, "prompt": "Do it.", "name": "main"}),
@@ -1626,7 +1639,10 @@ async fn a_name_is_no_way_round_a_setting_against_messages_up() {
 async fn a_helper_reads_beside_its_grounding_how_to_reach_the_one_that_started_it() {
     let last = |answer: &Value| {
         let content = answer["content"].as_array().unwrap();
-        content.last().unwrap()["text"].as_str().unwrap().to_string()
+        content.last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
     };
     let home = json!({"workspace": "w-home"});
     for up in [true, false] {

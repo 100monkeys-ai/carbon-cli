@@ -112,7 +112,11 @@ async fn a_write_without_an_answer_is_sent_once_and_says_how_to_look() {
     messages.extend([
         call(4, "snapshots.cut", json!({"name": "v1"})),
         call(5, "lanes.create", json!({"label": "x"})),
-        call(6, "lanes.land", json!({"label": "x", "idempotency_key": "k-1"})),
+        call(
+            6,
+            "lanes.land",
+            json!({"label": "x", "idempotency_key": "k-1"}),
+        ),
         call(7, "lanes.get", json!({"label": "x"})),
         call(8, "lanes.abandon", json!({"label": "x"})),
     ]);

@@ -94,7 +94,10 @@ mod tests {
         assert_eq!(result["resultType"], "complete");
         assert!(result.get("structuredContent").is_none());
         let said = result["content"][0]["text"].as_str().unwrap();
-        assert!(said.contains("too long") && said.contains("17 MB"), "{said}");
+        assert!(
+            said.contains("too long") && said.contains("17 MB"),
+            "{said}"
+        );
         let content = result["content"].as_array().unwrap();
         assert_eq!(content[1..], [text("NOTE-1"), text("NOTE-2")]);
     }

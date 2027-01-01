@@ -5729,13 +5729,14 @@ async fn agents_cmd(ctx: &Ctx, a: ProxyArgs) -> Result<ExitCode> {
         bail!("--tickets goes with `--harness grok`, and only with it");
     }
     let own = crate::own_tools::OwnTools::new(given(a.folder), given(a.runs));
-    let is_on = |option: &str, text: Option<String>, left_out: bool| {
-        match given(text).as_deref().map(str::trim) {
-            None => Ok(left_out),
-            Some("true") => Ok(true),
-            Some("false") => Ok(false),
-            Some(other) => Err(anyhow!("{option} is `true` or `false`, not `{other}`")),
-        }
+    let is_on = |option: &str, text: Option<String>, left_out: bool| match given(text)
+        .as_deref()
+        .map(str::trim)
+    {
+        None => Ok(left_out),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(anyhow!("{option} is `true` or `false`, not `{other}`")),
     };
     let orders = crate::orders::Orders::new(
         a.start,
