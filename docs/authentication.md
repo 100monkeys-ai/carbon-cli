@@ -347,15 +347,20 @@ did what:
   new files from the folder, but none of a copy.
 - A copy notes the agent that made it and the program it was made through. When
   a hook reports that a helper has finished, the helper's copies are deleted; one
-  that goes on afterwards is told so once. When the program ends, all copies made
-  through it go. After a crash the next program deletes them when it starts, and
-  `carbon mcp clear-copies` does the same by hand. The copies of a program that
-  still runs stay, and so does a copy that notes no owner.
+  that goes on afterwards is told so once. When a hook reports that the harness's
+  run has ended, all copies made through the program are deleted.
+- When only the program ends, as when the harness starts it anew, its copies stay
+  for ten minutes. An agent of the same run that makes a call through the next
+  program in that time keeps its copies. An agent of another run never gets them.
+  The rest is deleted by any program that runs on the folder then or starts on it
+  later, and `carbon mcp clear-copies` does the same by hand. After a crash the ten
+  minutes begin when another program, or that command, first finds it. The copies
+  of a program that still runs stay, and so does a copy that notes no owner.
 - Give each computer a folder for copies of its own. On a shared or network
   folder, a program may not see that one on another computer still runs, and then
   deletes its copies.
 - Clearing the chat, as with `/clear`, deletes no copies. Those of helpers from
-  before it may stay until the program ends.
+  before it may stay until ten minutes after the program ends.
 - The harness asks you before a call lands code, reviews, approves, cuts,
   renders, pushes, publishes a site, or starts or resumes a pipeline. A call that
   would land code without a lane is refused. `--ask false` switches both off.

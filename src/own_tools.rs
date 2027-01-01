@@ -9,9 +9,10 @@
 //! name, never a path, and a copy holds no link that leads out of it. No file
 //! of a copy is sent back: code is changed on the lane. The person names the
 //! folder when the program starts; no agent can change it. A copy goes when its
-//! agent or this program ends ([`crate::copies`]).
+//! agent ends, or some time after this program unless the agent goes on through
+//! the next one ([`crate::copies`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -19,6 +20,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::cli::{WaitArgs, publish_plan, put_blob, render_and_push, whole_entry_path};
@@ -76,6 +78,15 @@ pub struct OwnTools {
     ended: RefCell<HashMap<String, u32>>,
     /// The agents that lost copies when they ended and were not told yet.
     lost: RefCell<HashSet<String>>,
+    /// The harness's session in which each agent called last.
+    sessions: RefCell<HashMap<String, String>>,
+    /// The programs that were found to have ended, and whose copies each left
+    /// that were not taken over here.
+    left: RefCell<HashMap<String, Vec<Owner>>>,
+    /// Held while copies get another owner or are deleted for their owner's end.
+    turn: Mutex<()>,
+    /// The harness said that its run has ended.
+    is_over: Cell<bool>,
 }
 
 /// The folder for copies: as the person knows it, and with every link in it
@@ -237,6 +248,10 @@ impl OwnTools {
             program: RefCell::default(),
             ended: RefCell::default(),
             lost: RefCell::default(),
+            sessions: RefCell::default(),
+            left: RefCell::default(),
+            turn: Mutex::default(),
+            is_over: Cell::new(false),
         }
     }
 
@@ -427,22 +442,81 @@ impl OwnTools {
         if !program.as_ref().is_some_and(Program::is_noted) {
             *program = Program::begin(folder);
         }
-        program.as_ref().map(|program| program.owner(agent))
+        program.as_ref().map(|p| self.as_owner(p, agent))
+    }
+
+    fn as_owner(&self, program: &Program, agent: &str) -> Owner {
+        let sessions = self.sessions.borrow();
+        program.owner(sessions.get(agent).map_or("", String::as_str), agent)
+    }
+
+    /// `agent` calls, in the harness's `session`. Where it made copies through a
+    /// program of the same run that has ended since, they are this one's now.
+    pub async fn goes_on(&self, agent: &str, session: &str) -> Result<()> {
+        let _turn = self.turn.lock().await;
+        let before = self
+            .sessions
+            .borrow_mut()
+            .insert(agent.into(), session.into());
+        if !self.shown()?.is_dir() {
+            return Ok(());
+        }
+        let folder = self.folder()?.real;
+        // The next program will know the agent by the session it has now.
+        if before.is_some_and(|before| before != session) {
+            let program = self.program.borrow();
+            let own = program.as_ref().map(|p| self.as_owner(p, agent));
+            drop(program);
+            if let Some(own) = own {
+                let folder = folder.clone();
+                aside(move || copies::give(&folder, |o| o.is_same_here(&own), &own)).await?;
+            }
+        }
+
+        let known: HashSet<String> = self.left.borrow().keys().cloned().collect();
+        let place = folder.clone();
+        let found = aside(move || copies::left_over(&place, &known)).await?;
+        self.left.borrow_mut().extend(found);
+        let is_its = |o: &Owner| o.agent == agent && o.session == session;
+        let from: Vec<String> = self
+            .left
+            .borrow()
+            .iter()
+            .filter(|(_, owners)| owners.iter().any(is_its))
+            .map(|(program, _)| program.clone())
+            .collect();
+        for program in from {
+            let Some(own) = self.owner(&folder, agent) else {
+                break;
+            };
+            let (place, dead) = (folder.clone(), program.clone());
+            let is_settled = aside(move || copies::take_over(&place, &dead, &own)).await?;
+            if let Some(owners) = self.left.borrow_mut().get_mut(&program) {
+                owners.retain(|o| !(is_settled && is_its(o)));
+            }
+        }
+        Ok(())
     }
 
     fn times_ended(&self, agent: &str) -> u32 {
         self.ended.borrow().get(agent).copied().unwrap_or_default()
     }
 
-    /// Deletes the copies of a helper that has ended.
-    pub async fn agent_ended(&self, agent: &str) -> Result<()> {
+    /// Deletes the copies of a helper that has ended, in the harness's
+    /// `session`. It may not have called through this program yet.
+    pub async fn agent_ended(&self, agent: &str, session: &str) -> Result<()> {
         *self.ended.borrow_mut().entry(agent.into()).or_default() += 1;
-        let owner = self.program.borrow().as_ref().map(|p| p.owner(agent));
+        // What can't be taken over goes with the time of its own program.
+        let _ = self.goes_on(agent, session).await;
+        let _turn = self.turn.lock().await;
+        let program = self.program.borrow();
+        let owner = program.as_ref().map(|p| self.as_owner(p, agent));
+        drop(program);
         let Some(owner) = owner else {
             return Ok(());
         };
         let folder = self.folder()?.real;
-        let clear = move || copies::clear(&folder, |_, noted| *noted == owner);
+        let clear = move || copies::clear(&folder, |_, noted| noted.is_same_here(&owner));
         if !aside(clear).await?.deleted.is_empty() {
             self.lost.borrow_mut().insert(agent.into());
         }
@@ -459,19 +533,48 @@ impl OwnTools {
         self.lost.borrow_mut().insert(agent);
     }
 
-    /// Deletes the copies made through this program, which ends.
-    pub async fn end(&self) -> Result<()> {
+    /// Deletes the copies made through this program: the harness says that its
+    /// run has ended, so nobody goes on with them.
+    pub async fn run_ended(&self) -> Result<()> {
+        self.is_over.set(true);
+        let _turn = self.turn.lock().await;
         let program = self.program.borrow_mut().take();
         if let Some(program) = program {
             let folder = self.folder()?.real;
-            aside(move || program.end(&folder)).await?;
+            let clear = move || {
+                program.clear(&folder);
+                program
+            };
+            let program = aside(clear).await?;
+            // A copy may have been begun meanwhile, through a new one.
+            self.program.borrow_mut().get_or_insert(program);
         }
         Ok(())
     }
 
-    /// Deletes the copies whose program no longer runs. Answers the folder too,
-    /// which is not made for it.
+    /// This program ends. Its copies wait for the next one, unless the run has
+    /// ended too. From the end of the input alone nobody can tell.
+    pub async fn end(&self) -> Result<()> {
+        let _turn = self.turn.lock().await;
+        let program = self.program.borrow_mut().take();
+        if let Some(program) = program {
+            let folder = self.folder()?.real;
+            let is_over = self.is_over.get();
+            let end = move || {
+                if is_over {
+                    program.clear(&folder);
+                }
+                program.end(&folder);
+            };
+            aside(end).await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the copies that nobody took over in time after their program had
+    /// ended. Answers the folder too, which is not made for it.
     pub async fn clear_left_over(&self) -> Result<(PathBuf, Cleared)> {
+        let _turn = self.turn.lock().await;
         let shown = self.shown()?;
         if !shown.is_dir() {
             return Ok((shown, Cleared::default()));
@@ -527,7 +630,7 @@ impl OwnTools {
         let report = materialize::materialize(&session, &request, &place, &options).await?;
         // Its end found no copy here yet, and may be the last one reported.
         if let Some(owner) = owner.filter(|_| self.times_ended(agent) != ended) {
-            let is_it = move |at: &str, noted: &Owner| at == name && *noted == owner;
+            let is_it = move |at: &str, noted: &Owner| at == name && noted.is_same_here(&owner);
             aside(move || copies::clear(&folder.real, is_it)).await?;
             bail!(
                 "Refused: you finished while this copy was written, so it was deleted. Make it again if you still need it."

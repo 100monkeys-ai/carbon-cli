@@ -79,9 +79,25 @@ pub struct Marker {
 pub struct Owner {
     /// The program, by the name of its file in the folder for copies.
     pub program: String,
-    /// The agent, by the name its sessions go by. A session is renewed while
-    /// its agent goes on working, and the name stays.
+    /// The harness's own session, by which its next program knows the agent as
+    /// one of the same run. Empty in a copy of an older program.
+    #[serde(default)]
+    pub session: String,
+    /// The agent, by what tells it from the others of its harness.
     pub agent: String,
+}
+
+impl Owner {
+    /// Whether both are one agent of one run, through whichever program.
+    pub fn is_same_agent(&self, other: &Self) -> bool {
+        self.session == other.session && self.agent == other.agent
+    }
+
+    /// Whether both are one agent through one program. The harness names
+    /// another session once a person clears the chat.
+    pub fn is_same_here(&self, other: &Self) -> bool {
+        self.program == other.program && self.agent == other.agent
+    }
 }
 
 /// A submodule link as the marker remembers it.

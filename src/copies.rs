@@ -1,23 +1,29 @@
 //! When the copies of code that agents made are deleted (Carbon Forge ADR-0249
-//! D5, Update of 2026-12-30).
+//! D5, Updates of 2026-12-30 and 2026-12-31).
 //!
 //! A copy notes in its marker the agent that made it and the running program it
-//! was made through. It goes when either ends. A program that was killed deletes
-//! nothing any more, so the next one does it, or a person by hand.
+//! was made through. It goes when the agent ends. When only the program ends,
+//! the harness may start another one and its agents go on: each then takes its
+//! copies over with its first call there. What nobody took over in ten minutes
+//! is deleted by any program that runs on the folder, or by a person by hand.
 //!
 //! Several programs can share one folder for copies. Each holds the lock on a
 //! file of its own there, which the operating system lets go when the program
 //! ends, also when it is killed. A name or the number of a process would not
-//! do: both are used again. The file is empty.
+//! do: both are used again. The file is empty while the program runs, and then
+//! holds the time of its end, in seconds since 1970. A program that was killed
+//! wrote none, so whoever finds it first writes the time it did.
 //!
 //! A folder without a marker, and a copy that notes no owner, are never touched
 //! here.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::marker::{self, Marker, Owner};
+use crate::oauth::now;
 
 /// Where the programs keep their files, in the folder for copies.
 const PROGRAMS: &str = ".carbon-programs";
@@ -28,12 +34,16 @@ const GOING: &str = ".carbon-going-";
 /// How often a program tries to get a file of its own.
 const TRIES: usize = 3;
 
+/// How long after the end of their program copies wait for their agents, in
+/// seconds.
+const KEPT: i64 = 600;
+
 /// A running program that writes copies into a folder.
 pub struct Program {
     id: String,
     path: PathBuf,
     /// Locked as long as the program runs.
-    _file: File,
+    file: File,
 }
 
 /// What was deleted, by the copies' names, and what could not be, or not whole.
@@ -71,16 +81,12 @@ impl Program {
         let path = programs.join(&id);
         let file = File::create_new(&path).ok()?;
         // Another program may have taken the file for that of a dead one before
-        // it was locked. It has removed it by the time it lets the lock go.
-        if file.try_lock().is_err() || !path.exists() {
+        // it was locked, and removed it or noted an end there.
+        if file.try_lock().is_err() || !path.exists() || file.set_len(0).is_err() {
             let _ = std::fs::remove_file(&path);
             return None;
         }
-        Some(Self {
-            id,
-            path,
-            _file: file,
-        })
+        Some(Self { id, path, file })
     }
 
     /// Whether its file is still there. A person may have removed the folder.
@@ -88,22 +94,129 @@ impl Program {
         self.path.exists()
     }
 
-    /// What a copy notes that `agent` makes through this program.
-    pub fn owner(&self, agent: &str) -> Owner {
+    /// What a copy notes that `agent` makes through this program, in the
+    /// harness's `session`.
+    pub fn owner(&self, session: &str, agent: &str) -> Owner {
         Owner {
             program: self.id.clone(),
+            session: session.to_string(),
             agent: agent.to_string(),
         }
     }
 
-    /// Deletes the copies made through this program, which ends.
-    pub fn end(self, folder: &Path) -> Cleared {
-        let cleared = clear(folder, |_, owner| owner.program == self.id);
-        if cleared.failed.is_empty() {
+    /// Deletes the copies made through this program.
+    pub fn clear(&self, folder: &Path) -> Cleared {
+        clear(folder, |_, owner| owner.program == self.id)
+    }
+
+    /// Notes the time at which this program ends. Its copies stay for the next
+    /// one; where it has none, nothing is kept of it.
+    pub fn end(mut self, folder: &Path) {
+        let has_copies = owned(folder).iter().any(|(_, o)| o.program == self.id);
+        if has_copies {
+            // Where this fails, whoever finds the file notes the time.
+            let _ = note_end(&mut self.file, now());
+        } else {
             let _ = std::fs::remove_file(&self.path);
         }
-        cleared
     }
+}
+
+/// Writes the time of a program's end into its file.
+fn note_end(file: &mut File, at: i64) -> io::Result<()> {
+    file.set_len(0)?;
+    file.rewind()?;
+    file.write_all(at.to_string().as_bytes())
+}
+
+/// The time of a program's end, by its file. None where none was noted.
+fn noted_end(file: &mut File) -> Option<i64> {
+    let mut text = String::new();
+    file.rewind().ok()?;
+    file.read_to_string(&mut text).ok()?;
+    text.trim().parse().ok()
+}
+
+/// The files of the programs in `folder`, by their names.
+fn programs(folder: &Path) -> Vec<(String, PathBuf)> {
+    let programs = folder.join(PROGRAMS);
+    if !is_dir(&programs) {
+        return Vec::new();
+    }
+    let entries = std::fs::read_dir(&programs).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| Some((entry.file_name().to_str()?.to_string(), entry.path())))
+        .collect()
+}
+
+/// The file at `path`, locked, where its program no longer runs. As long as it
+/// is held, nobody else deletes that program's copies or takes them over.
+fn of_a_dead_one(path: &Path) -> Option<File> {
+    let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    file.try_lock().is_ok().then_some(file)
+}
+
+/// The copies in `folder` that say whose they are, by their names.
+fn owned(folder: &Path) -> Vec<(String, Owner)> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .filter_map(|entry| {
+            let owner = at(&entry.path())?.owner?;
+            Some((entry.file_name().to_str()?.to_string(), owner))
+        })
+        .collect()
+}
+
+/// Whose copies each program left that no longer runs, but for the programs
+/// that are `known`.
+pub fn left_over(folder: &Path, known: &HashSet<String>) -> HashMap<String, Vec<Owner>> {
+    let mut left: HashMap<String, Vec<Owner>> = programs(folder)
+        .into_iter()
+        .filter(|(id, path)| !known.contains(id) && of_a_dead_one(path).is_some())
+        .map(|(id, _)| (id, Vec::new()))
+        .collect();
+    if left.is_empty() {
+        return left;
+    }
+    for (_, owner) in owned(folder) {
+        if let Some(owners) = left.get_mut(&owner.program) {
+            owners.push(owner);
+        }
+    }
+    left
+}
+
+/// Makes the copies that the agent of `to` made through the dead `program`
+/// copies made through that of `to`, unless it comes too late. Answers whether
+/// that is settled; otherwise it is to be tried again.
+pub fn take_over(folder: &Path, program: &str, to: &Owner) -> bool {
+    let path = folder.join(PROGRAMS).join(program);
+    let Some(mut file) = of_a_dead_one(&path) else {
+        // Another program may look at it just now.
+        return !path.exists();
+    };
+    if noted_end(&mut file).is_some_and(|at| now() - at >= KEPT) {
+        return true;
+    }
+    give(folder, |o| o.program == program && o.is_same_agent(to), to)
+}
+
+/// Notes `to` as the owner of the copies that are meant. Answers whether each
+/// of them says so now.
+pub fn give(folder: &Path, is_meant: impl Fn(&Owner) -> bool, to: &Owner) -> bool {
+    let mut is_done = true;
+    for (name, owner) in owned(folder) {
+        if name.starts_with(GOING) || !is_meant(&owner) {
+            continue;
+        }
+        let place = folder.join(name);
+        if let Some(mut marker) = at(&place) {
+            marker.owner = Some(to.clone());
+            is_done &= marker::write(&place, &marker).is_ok();
+        }
+    }
+    is_done
 }
 
 /// The marker of the copy at `place`, where `materialize` wrote it for agents.
@@ -161,29 +274,20 @@ pub fn clear(folder: &Path, is_meant: impl Fn(&str, &Owner) -> bool) -> Cleared 
     cleared
 }
 
-/// Deletes the copies in `folder` whose program no longer runs.
+/// Deletes the copies in `folder` whose program ended long enough ago. Where
+/// one has ended and noted no time, notes it.
 pub fn clear_left_over(folder: &Path) -> Cleared {
     let mut all = Cleared::default();
-    let programs = folder.join(PROGRAMS);
-    if !is_dir(&programs) {
-        return all;
-    }
-    let Ok(entries) = std::fs::read_dir(&programs) else {
-        return all;
-    };
-    for entry in entries.flatten() {
-        let (path, id) = (entry.path(), entry.file_name());
-        let Some(id) = id.to_str() else {
+    for (id, path) in programs(folder) {
+        let Some(mut file) = of_a_dead_one(&path) else {
             continue;
         };
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            continue;
-        }
-        // Held until its copies are gone, so that nobody else deletes them too.
-        let Ok(file) = OpenOptions::new().write(true).open(&path) else {
+        // A time still to come is from a clock that was wrong.
+        let Some(ended) = noted_end(&mut file).filter(|at| *at <= now()) else {
+            let _ = note_end(&mut file, now());
             continue;
         };
-        if file.try_lock().is_err() {
+        if now() - ended < KEPT {
             continue;
         }
         let cleared = clear(folder, |_, owner| owner.program == id);
@@ -251,7 +355,7 @@ mod tests {
         let marker: Marker = serde_json::from_value(serde_json::json!({
             "format": marker::FORMAT, "workspace": "ws", "tree": "repos/app", "tree_id": null,
             "lane": null, "revision_id": 1, "snapshot": null, "partial": false,
-            "path_prefix": null, "for_agents": true, "owner": program.owner("helper-1"),
+            "path_prefix": null, "for_agents": true, "owner": program.owner("s-1", "helper-1"),
             "entries": {}
         }))
         .unwrap();
@@ -263,7 +367,15 @@ mod tests {
         clear_left_over(folder);
         assert!(program.is_noted() && going.join("code.txt").exists());
 
+        // One that was killed has said nothing. Whoever finds it first notes the
+        // time, and its copies are kept from then on.
+        let file = folder.join(PROGRAMS).join(&program.id);
         drop(program);
+        clear_left_over(folder);
+        assert!(going.join("code.txt").exists());
+        assert!(!std::fs::read_to_string(&file).unwrap().is_empty());
+
+        std::fs::write(&file, "1").unwrap();
         let cleared = clear_left_over(folder);
         assert!(cleared.failed.is_empty(), "{cleared:?}");
         assert!(!going.exists());

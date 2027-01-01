@@ -57,9 +57,10 @@ const CODEX_SESSION: &str = "sessionId";
 
 /// What only the harness's hooks call: which agent makes a call, that a helper
 /// started or has finished, which agent started it, that a start failed or was
-/// denied, that an agent's turn ended, and that its context was compacted. They
-/// are listed nowhere, and an agent that calls one is told there is no such tool.
-const FOR_HOOKS: [&str; 7] = [
+/// denied, that an agent's turn ended, that its context was compacted, and that
+/// the harness's run has ended. They are listed nowhere, and an agent that calls
+/// one is told there is no such tool.
+const FOR_HOOKS: [&str; 8] = [
     "name_caller",
     "helper_started",
     "helper_ended",
@@ -67,6 +68,7 @@ const FOR_HOOKS: [&str; 7] = [
     "start_failed",
     "turn_ended",
     "compacted",
+    "run_ended",
 ];
 
 /// Told once to a helper that goes on after its end.
@@ -141,6 +143,10 @@ const LAST_CALLS: Duration = Duration::from_secs(10);
 /// harness may kill it sooner: Claude Code does after half a second. What is
 /// open then, the next program takes over.
 const LAST_WORD: Duration = Duration::from_secs(2);
+
+/// How often this program looks for copies of code that nobody took over in time
+/// from a program that has ended.
+const NEXT_CLEARING: Duration = Duration::from_secs(10);
 
 /// How long an agent waits for a place on a seat that is full. A harness that
 /// starts its programs anew does so while the old ones are still ending.
@@ -878,11 +884,10 @@ impl Proxy {
             .clone()
     }
 
-    /// The name of a helper's sessions, which its copies note too. None for a
-    /// main agent, which ends with this program.
-    fn helper(&self, agent: &Agent) -> Option<String> {
-        let run = self.sessions.run.borrow();
-        agent.id.as_ref().map(|_| run.helper(&key(agent)))
+    /// A helper by its [`key`], which its copies note too. None for a main
+    /// agent, whose end no hook reports.
+    fn helper(agent: &Agent) -> Option<String> {
+        agent.id.as_ref().map(|_| key(agent))
     }
 
     /// The place of an agent that names the `seat` it is on: under the profile
@@ -1232,17 +1237,16 @@ impl Proxy {
                 }
             }
             "helper_ended" => {
-                let agent = Agent::reported(said)?;
-                let name = self.helper(&agent);
-                let name = name.ok_or(Refusal::HookSaidTooLittle)?;
-                let agent = key(&agent);
+                let reported = Agent::reported(said)?;
+                let agent = Self::helper(&reported).ok_or(Refusal::HookSaidTooLittle)?;
                 self.gate.finished(&agent);
                 // Its session is ended once the harness has its answer.
-                if let Some(place) = self.places.borrow().get(&Some(agent)) {
+                if let Some(place) = self.places.borrow().get(&Some(agent.clone())) {
                     place.has_finished.set(true);
                 }
-                self.own.agent_ended(&name).await?;
+                self.own.agent_ended(&agent, &reported.session).await?;
             }
+            "run_ended" => self.own.run_ended().await?,
             _ => self.gate.compacted(&key(&Agent::reported(said)?)),
         }
         Ok(())
@@ -1280,8 +1284,8 @@ impl Proxy {
     }
 
     /// One call of a tool of this program's own, answered with what the server
-    /// sent beside its answers.
-    async fn own(&self, tool: &str, place: &Rc<Place>, arguments: &Value) -> Value {
+    /// sent beside its answers. `agent` is who calls, as its copies note it.
+    async fn own(&self, tool: &str, place: &Rc<Place>, agent: &str, arguments: &Value) -> Value {
         let done = match tool {
             own_tools::DISCARD => self.own.discard(arguments).await,
             _ => {
@@ -1289,7 +1293,6 @@ impl Proxy {
                     let client = open.client.clone();
                     match tool {
                         own_tools::MATERIALIZE => {
-                            let agent = &place.name;
                             self.own.materialize(client, agent, arguments).await
                         }
                         own_tools::PATCH => self.own.patch(client, arguments).await,
@@ -1415,8 +1418,12 @@ impl Proxy {
             self.harness.confirm(params, &agent)?;
             agent
         };
-        *helper = self.helper(&agent);
+        *helper = Self::helper(&agent);
         let sent = &sent;
+        // Its copies may be those of a program before this one. Where they can't
+        // be taken over now, the call goes on without, and the next one tries.
+        let maker = self.starter(&agent);
+        let _ = self.own.goes_on(&maker, &agent.session).await;
 
         let tools = self.tools(false).await?;
         self.has_tools().await;
@@ -1475,7 +1482,8 @@ impl Proxy {
         place.carried.replace(self.gate.carried(&agent));
         let mut arguments = Value::Object(arguments);
         if own_tools::NAMES.contains(&tool) {
-            return Ok((self.own(tool, &place, &arguments).await, None));
+            let answer = self.own(tool, &place, &maker, &arguments).await;
+            return Ok((answer, None));
         }
         if self.ask && lands_at_once(tool, &arguments) {
             bail!(
@@ -2068,7 +2076,7 @@ async fn told_to_stop() {
 
 /// Serves the harness on stdin and stdout until it goes or tells this program
 /// to stop; the sessions are then ended with `release`, and the agents' copies
-/// of code deleted. Requests are answered side by side.
+/// of code left to the next program. Requests are answered side by side.
 pub async fn serve(
     profiles: Profiles,
     gate: GroundFirst,
@@ -2112,7 +2120,10 @@ pub async fn serve(
             // Beside the calls: a harness does not wait long for its tools.
             let starting = proxy.clone();
             tokio::task::spawn_local(async move {
-                let _ = starting.own.clear_left_over().await;
+                loop {
+                    let _ = starting.own.clear_left_over().await;
+                    tokio::time::sleep(NEXT_CLEARING).await;
+                }
             });
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             let mut running = JoinSet::new();
@@ -2168,8 +2179,8 @@ pub async fn serve(
             }
             proxy.sessions.is_ending.set(true);
             running.shutdown().await;
-            // What is not deleted before the harness kills this program, the
-            // next one deletes.
+            // Where the harness kills this program before it has noted its end,
+            // the next one does.
             let (_, _) = tokio::join!(proxy.release(), proxy.own.end());
             anyhow::Ok(())
         })
@@ -2230,6 +2241,7 @@ mod tests {
             "start_failed",
             "turn_ended",
             "compacted",
+            "run_ended",
             "materialize",
         ] {
             assert!(!is_offered(tool), "{tool}");

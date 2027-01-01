@@ -362,11 +362,14 @@ pub enum McpCmd {
         folder: PathBuf,
     },
     /// Delete the copies of code that agents left over: those made through a
-    /// `carbon mcp proxy --agents` that no longer runs, as after a crash. The
-    /// copies of one that runs stay, and so does everything that does not say
-    /// whose it is: your own folders, copies you made with `carbon materialize`,
-    /// and copies of a `carbon` that did not note it yet. Such a program does the
-    /// same when it starts. Exit code 1 when a copy could not be deleted.
+    /// `carbon mcp proxy --agents` that ended ten minutes ago or earlier, which
+    /// no agent took over through the next one. For a program that was killed,
+    /// the ten minutes begin when another one, or this command, first finds it
+    /// so. The copies of one that runs stay, and so does everything that does not
+    /// say whose it is: your own folders, copies you made with `carbon
+    /// materialize`, and copies of a `carbon` that did not note it yet. Such a
+    /// program does the same while it runs. Exit code 1 when a copy could not be
+    /// deleted.
     ClearCopies {
         /// The folder for copies, a full path: the same as for `carbon mcp proxy`
         /// (default: `carbon` in your home folder).
@@ -406,7 +409,8 @@ pub struct ProxyArgs {
     /// The one folder where agents write copies of code, and from which they
     /// may take new files (default: `carbon` in your home folder). Agents may
     /// delete the copies agents wrote there, and this program deletes a copy
-    /// when its agent or the program it was made through has ended.
+    /// when its agent has ended, or ten minutes after the program it was made
+    /// through has, unless its agent goes on through the next one.
     #[arg(long, value_name = "FOLDER", requires = "agents")]
     pub folder: Option<String>,
     /// Whether the harness asks you before code lands, is reviewed, approved,

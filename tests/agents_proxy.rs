@@ -312,6 +312,8 @@ struct Harness {
     /// What it said by itself.
     said: Vec<Value>,
     n: u64,
+    /// The harness's own session, which its hooks name.
+    session: &'static str,
 }
 
 impl Harness {
@@ -361,6 +363,7 @@ impl Harness {
             wrote: String::new(),
             said: Vec::new(),
             n: 0,
+            session: "s-1",
         }
     }
 
@@ -427,7 +430,7 @@ impl Harness {
     async fn begin(&mut self, agent: &str, tool: &str, arguments: Value) -> u64 {
         let id = format!("toolu_{}", self.n);
         let kind = if agent == MAIN { "" } else { "Explore" };
-        let said = json!({"id": id, "session": "s-1", "agent": agent, "kind": kind, "input": arguments.to_string()});
+        let said = json!({"id": id, "session": self.session, "agent": agent, "kind": kind, "input": arguments.to_string()});
         let named = self.hook("name_caller", said).await;
         assert_eq!(text(&named), "{}");
         let params =
@@ -453,7 +456,7 @@ impl Harness {
 
     /// The harness says that the helper `agent` has finished.
     async fn finished(&mut self, agent: &str) -> Value {
-        let said = json!({"session": "s-1", "agent": agent, "kind": "Explore"});
+        let said = json!({"session": self.session, "agent": agent, "kind": "Explore"});
         self.hook("helper_ended", said).await
     }
 
@@ -1578,8 +1581,147 @@ async fn a_helpers_copies_go_when_it_ends_and_it_is_told_once_if_it_goes_on() {
     assert!(!answer.to_string().contains("copies of code"), "{answer}");
 }
 
+/// The program that the copy at `place` says it was made through.
+fn made_through(place: &Path) -> String {
+    let marker = std::fs::read_to_string(place.join(".carbon/materialized.json")).unwrap();
+    let marker: Value = serde_json::from_str(&marker).unwrap();
+    marker["owner"]["program"].as_str().unwrap().to_string()
+}
+
+/// Has the program of the copy at `place`, which has ended, say that it did so
+/// long ago. It says when by itself, or another program does.
+async fn ended_long_ago(place: &Path) {
+    let program = made_through(place);
+    let file = place.with_file_name(".carbon-programs").join(program);
+    until(|| std::fs::read_to_string(&file).is_ok_and(|at| !at.is_empty())).await;
+    std::fs::write(file, "1").unwrap();
+}
+
+/// A harness may cut its connection to the program and start another one, while
+/// its agents go on reading the copies they made.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_program_that_ends_takes_its_copies_with_it_and_no_others() {
+async fn after_a_restart_an_agent_has_its_copies_and_those_of_nobody_go_in_time() {
+    for is_killed in [false, true] {
+        let mock = server(Revoked::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = copies(dir.path());
+        let args = ["--folder", &folder];
+        let mut h = Harness::start(dir.path(), &mock.url, &args);
+        let of_main = h.copies(MAIN, &folder, "of-main").await;
+        let of_helper = h.copies("a1", &folder, "of-helper").await;
+        let of_idle = h.copies("a2", &folder, "of-idle").await;
+        let nobodys = of_nobody(&of_main);
+        if is_killed {
+            h.child.kill().await.unwrap();
+        } else {
+            h.end().await;
+        }
+        for place in [&of_main, &of_helper, &of_idle] {
+            assert!(place.join("a/b/code.txt").exists(), "{}", place.display());
+        }
+
+        let mut next = Harness::start(dir.path(), &mock.url, &args);
+        for agent in [MAIN, "a1"] {
+            next.reads(agent, "w-5").await;
+        }
+        assert_eq!(made_through(&of_main), made_through(&of_helper));
+        assert_ne!(made_through(&of_main), made_through(&of_idle));
+        ended_long_ago(&of_idle).await;
+        gone(&of_idle).await;
+        assert!(of_main.join("a/b/code.txt").exists());
+        assert!(of_helper.join("a/b/code.txt").exists());
+        assert!(nobodys.iter().all(|place| place.exists()));
+
+        // All rules hold for them as if they were made through this program.
+        let patch = json!({"workspace": "w-5", "tree": "repos/x", "lane": "fix/x",
+            "intent": "remove", "copy": "of-main",
+            "operations": [{"op": "remove", "entry_path": "a/b/code.txt"}]});
+        told(&next.call(MAIN, "patch", patch).await);
+        told(&next.call(MAIN, "discard", json!({"name": "of-main"})).await);
+        assert!(!of_main.exists());
+        next.finished("a1").await;
+        assert!(!of_helper.exists());
+    }
+}
+
+/// A helper may finish before it has called through the new program.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_that_ends_after_a_restart_leaves_no_copy() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let args = ["--folder", &folder];
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let one = h.copies("a1", &folder, "one").await;
+    let other = h.copies("a2", &folder, "other").await;
+    h.end().await;
+
+    let mut next = Harness::start(dir.path(), &mock.url, &args);
+    let answer = next.finished("a1").await;
+    assert!(!is_refused(&answer), "{answer}");
+    assert!(!one.exists() && other.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_other_agent_and_no_other_run_gets_a_copy() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let args = ["--folder", &folder];
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let of_main = h.copies(MAIN, &folder, "of-main").await;
+    let of_helper = h.copies("a1", &folder, "of-helper").await;
+    let before = made_through(&of_main);
+    h.end().await;
+
+    let mut other_run = Harness::start(dir.path(), &mock.url, &args);
+    other_run.session = "s-9";
+    for agent in [MAIN, "a1"] {
+        other_run.reads(agent, "w-5").await;
+    }
+    let mut next = Harness::start(dir.path(), &mock.url, &args);
+    next.reads("a2", "w-5").await;
+    for place in [&of_main, &of_helper] {
+        assert_eq!(made_through(place), before, "{}", place.display());
+    }
+
+    // One that comes too late gets none either.
+    ended_long_ago(&of_main).await;
+    next.reads(MAIN, "w-5").await;
+    gone(&of_main).await;
+    gone(&of_helper).await;
+}
+
+/// When a person clears the chat the harness names another session. The run is
+/// the same, and so are its agents.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleared_chat_keeps_its_copies_over_a_restart() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let args = ["--folder", &folder];
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let of_main = h.copies(MAIN, &folder, "of-main").await;
+    let of_helper = h.copies("a1", &folder, "of-helper").await;
+    let before = made_through(&of_main);
+    h.session = "s-2";
+    for agent in [MAIN, "a1"] {
+        h.reads(agent, "w-5").await;
+    }
+    h.end().await;
+
+    let mut next = Harness::start(dir.path(), &mock.url, &args);
+    next.session = "s-2";
+    for agent in [MAIN, "a1"] {
+        next.reads(agent, "w-5").await;
+    }
+    for place in [&of_main, &of_helper] {
+        assert_ne!(made_through(place), before, "{}", place.display());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_the_run_has_ended_the_copies_of_its_program_go_at_once_and_no_others() {
     let mock = server(Revoked::default()).await;
     let dir = tempfile::tempdir().unwrap();
     let folder = copies(dir.path());
@@ -1591,8 +1733,14 @@ async fn a_program_that_ends_takes_its_copies_with_it_and_no_others() {
     let of_helper = h.copies("a1", &folder, "of-helper").await;
     let nobodys = of_nobody(&of_main);
 
-    h.end().await;
+    let said = json!({"session": "s-1", "agent": "", "kind": ""});
+    let answer = h.hook("run_ended", said).await;
+    assert_eq!(text(&answer), "{}", "{answer}");
     assert!(!of_main.exists() && !of_helper.exists());
+    // One that was still being written then goes with the program.
+    let late = h.copies(MAIN, &folder, "late").await;
+    h.end().await;
+    assert!(!late.exists());
     assert!(theirs.join("a/b/code.txt").exists());
     assert!(nobodys.iter().all(|place| place.exists()));
 }
@@ -1600,7 +1748,7 @@ async fn a_program_that_ends_takes_its_copies_with_it_and_no_others() {
 /// A program that is killed deletes nothing any more. What tells it from one
 /// that runs is no name and no number of a process: both may be used again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_start_deletes_the_copies_of_a_killed_program_and_none_of_a_running_one() {
+async fn a_start_deletes_the_copies_of_a_program_long_dead_and_none_of_a_running_one() {
     let mock = server(Revoked::default()).await;
     let dir = tempfile::tempdir().unwrap();
     let folder = copies(dir.path());
@@ -1611,7 +1759,7 @@ async fn a_start_deletes_the_copies_of_a_killed_program_and_none_of_a_running_on
     let left = killed.copies("a1", &folder, "left").await;
     let nobodys = of_nobody(&left);
     killed.child.kill().await.unwrap();
-    assert!(left.exists());
+    ended_long_ago(&left).await;
 
     let mut next = Harness::start(dir.path(), &mock.url, &args);
     gone(&left).await;
@@ -1649,19 +1797,24 @@ async fn a_person_clears_left_over_copies_by_the_same_rule() {
     assert!(!Path::new(&folder).exists());
 
     let args = ["--folder", &folder];
-    let mut running = Harness::start(dir.path(), &mock.url, &args);
-    let theirs = running.copies(MAIN, &folder, "theirs").await;
     let mut killed = Harness::start(dir.path(), &mock.url, &args);
     let left = killed.copies(MAIN, &folder, "left").await;
     let nobodys = of_nobody(&left);
     killed.child.kill().await.unwrap();
 
+    // Its agent may still come for it.
+    assert_eq!(cleared(dir.path(), &folder).await, nothing);
+    assert!(left.exists());
+    ended_long_ago(&left).await;
     let answer = cleared(dir.path(), &folder).await;
     assert_eq!(answer["deleted"], json!(["left"]), "{answer}");
     assert!(!left.exists());
-    assert!(theirs.join("a/b/code.txt").exists());
     assert!(nobodys.iter().all(|place| place.exists()));
+
+    let mut running = Harness::start(dir.path(), &mock.url, &args);
+    let theirs = running.copies(MAIN, &folder, "theirs").await;
     assert_eq!(cleared(dir.path(), &folder).await, nothing);
+    assert!(theirs.join("a/b/code.txt").exists());
 }
 
 /// A test that fails first is stored before its mend, on the same lane. To see
