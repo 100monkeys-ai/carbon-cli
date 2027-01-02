@@ -2,8 +2,8 @@
 //! Pipelines; Carbon Forge ADR-0216 D2 and ADR-0217 D2.2, D4 and D7).
 //!
 //! `.carbon/pipelines/ci.yaml` is `.github/workflows/ci.yml` translated onto
-//! AEGIS: one inline manifest that Carbon dispatches on every landing and
-//! every cut, and on a lane only when asked, with the definition read from
+//! AEGIS: one inline manifest that Carbon dispatches on every cut's
+//! candidate, and on a lane only when asked, with the definition read from
 //! the trunk (R12.6).
 //! These tests read it as Carbon reads a pipeline file (R12.2): exactly its
 //! keys, `name` the file's, `spec` an inline manifest of kind Workflow.
@@ -141,6 +141,80 @@ fn the_envelope_is_what_carbon_reads() {
     assert!(
         states().contains_key(Value::String(initial.to_string())),
         "the initial state {initial} is not a state"
+    );
+}
+
+/// AEGIS starts every state whose needs are met at once, on whichever server
+/// asks first, and three of our four have 2 CPUs and 7 GB and also run
+/// production. So the states are one row: each waits for the one before it
+/// (zaru ITEM-1341, ITEM-1939).
+#[test]
+fn the_states_run_one_after_another() {
+    let states = states();
+    let mut at = "START".to_string();
+    let mut row = vec![at.clone()];
+    loop {
+        let next: Vec<String> = states
+            .iter()
+            .filter(|(_, state)| {
+                let needs = state["needs"].as_sequence();
+                needs.is_some_and(|n| n.iter().any(|need| need.as_str() == Some(at.as_str())))
+            })
+            .map(|(name, _)| name.as_str().unwrap_or("?").to_string())
+            .collect();
+        assert!(next.len() <= 1, "{next:?} start together after {at}");
+        let Some(next) = next.into_iter().next() else {
+            break;
+        };
+        assert!(!row.contains(&next), "{next} waits for itself: {row:?}");
+        row.push(next.clone());
+        at = next;
+    }
+    assert_eq!(row.len(), states.len(), "states outside the row {row:?}");
+}
+
+/// What every step says before its work: the most memory it used, printed at
+/// its end; that the tree is there, since on an empty /workspace a step can
+/// pass and say nothing; and how many files it sees (zaru ITEM-1341).
+const FIRST_LINES: &str = r#"set -eu
+trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+[ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+echo "tree-files $(find /workspace ! -type d | wc -l)"
+"#;
+
+#[test]
+fn every_step_begins_by_saying_what_it_saw() {
+    let states = states();
+    let mut silent = Vec::new();
+    for (name, state) in &states {
+        if state["kind"].as_str() != Some("ContainerRun") {
+            continue;
+        }
+        let name = name.as_str().unwrap_or("?");
+        if !command_of(name).starts_with(FIRST_LINES) {
+            silent.push(name.to_string());
+        }
+    }
+    assert!(
+        silent.is_empty(),
+        "steps that do not begin with the lines of FIRST_LINES: {silent:?}"
+    );
+}
+
+/// The runs of one snapshot have a group of their own, so a run that gates a
+/// cut is never cancelled by another run of the same revision (zaru
+/// ITEM-1072).
+#[test]
+fn a_cut_has_a_concurrency_group_of_its_own() {
+    let ci = ci();
+    let group = key(&ci, "concurrency").and_then(|c| c["group"].as_str());
+    assert_eq!(
+        group,
+        Some(
+            "ci-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}\
+             {{#if input.carbon_pipeline.snapshot_id}}cut-{{input.carbon_pipeline.snapshot_id}}\
+             {{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}{{/if}}"
+        )
     );
 }
 
