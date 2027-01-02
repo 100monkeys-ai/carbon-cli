@@ -369,6 +369,12 @@ impl GroundFirst {
         })
     }
 
+    /// Whether `agent` was given an answer of the first tool that it still has.
+    pub fn has_read(&self, agent: &str) -> bool {
+        let agents = self.agents();
+        agents.get(agent).is_some_and(|read| !read.now.is_empty())
+    }
+
     /// The arguments to call the first tool with, so that it answers in full.
     pub fn arguments(arguments: &Value) -> Value {
         let mut kept = arguments.as_object().cloned().unwrap_or_default();

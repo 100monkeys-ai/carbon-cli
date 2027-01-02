@@ -270,7 +270,10 @@ did what:
 - A harness shows all its agents one list of tools: that of the main agent's seat.
   An agent on a seat whose grant leaves out one of them is refused when it calls
   that tool. The refusal names the tool, the agent's profile and its grant, so that
-  the person who made the grant can add the tool. A tool that only a helper's seat
+  the person who made the grant can add the tool. With `--first`, such an agent is
+  also told before it starts work: the first answer of that tool names the tools of
+  the list that its seat leaves out, and so does the first one after a compaction
+  and each one with `whole`. A tool that only a helper's seat
   has is in no list, so give the main agent's seat every tool that a helper needs.
 - Where the server lists a short answer for a tool, agents get it without asking:
   this program sets the tool's argument `answer` to `short`. An agent that needs

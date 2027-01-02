@@ -2303,6 +2303,53 @@ async fn an_agent_is_told_when_its_own_seat_lacks_a_tool_of_the_list() {
     assert_eq!(grants, [LEAD, HAND]);
 }
 
+/// No harness says for which agent it asks for the tools. So a helper whose seat
+/// has fewer of them learns it with the first answer it is given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_is_told_first_which_tools_of_the_list_its_seat_leaves_out() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let args = [&FIRST[..], &["--helpers", "hand"]].concat();
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    let listed = h.ask("tools/list", json!({})).await;
+    // The main agent has the first token, the helper the second.
+    let withheld = ["pipelines.runs", "sites.publish", "tokens.renew"];
+    mock.changes.withhold("exch_2", &withheld);
+
+    let in_5 = json!({"workspace": "w-5"});
+    let answer = h.call("a1", "cortex.ground", in_5.clone()).await;
+    assert!(!is_refused(&answer), "{answer}");
+    assert!(text(&answer).contains(GROUNDING), "{answer}");
+    let content = answer["content"].as_array().unwrap();
+    let said = content.last().unwrap()["text"].as_str().unwrap();
+    for part in ["`pipelines.runs`", "`sites.publish`", "`hand`", HAND] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // One it has, one of the program's own, and one no agent is offered.
+    for other in ["`lanes.get`", "`materialize`", "`tokens.renew`"] {
+        assert!(!said.contains(other), "{other}: {said}");
+    }
+
+    // Said once, and again when it is gone from the agent's context or wanted.
+    let is_told = |answer: &Value| answer.to_string().contains("pipelines.runs");
+    let in_6 = json!({"workspace": "w-6"});
+    let answer = h.call("a1", "cortex.ground", in_6).await;
+    assert!(!is_refused(&answer) && !is_told(&answer), "{answer}");
+    let whole = json!({"workspace": "w-5", "whole": true});
+    let answer = h.call("a1", "cortex.ground", whole).await;
+    assert!(is_told(&answer), "{answer}");
+    h.compacted("a1").await;
+    let answer = h.call("a1", "cortex.ground", in_5.clone()).await;
+    assert!(is_told(&answer), "{answer}");
+
+    // The main agent's seat has every tool of the list, which stays as it was.
+    let answer = h.call(MAIN, "cortex.ground", in_5).await;
+    assert!(!is_refused(&answer) && !is_told(&answer), "{answer}");
+    let again = h.ask("tools/list", json!({})).await;
+    assert_eq!(names(&again), names(&listed));
+    assert!(names(&again).contains(&"pipelines.runs"), "{again}");
+}
+
 /// Where the main agent's own seat has lost a tool, the list is what is wrong.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_the_main_agents_seat_lost_goes_from_the_list() {

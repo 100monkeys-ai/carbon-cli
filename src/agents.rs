@@ -1441,6 +1441,41 @@ impl Proxy {
         not_on_its_seat(&self.profiles.main, &place.profile, &lacked, e)
     }
 
+    /// What the agent at `place` is told of the tools `listed` that its own seat
+    /// leaves out. A harness does not say for which agent it asks for the tools,
+    /// so it has one list for all, and only an agent's own answer can tell that
+    /// agent. None where there is nothing to say, or the server does not answer:
+    /// a call of such a tool is still refused with the reason.
+    async fn left_out(&self, place: &Rc<Place>, listed: &[Value]) -> Option<String> {
+        let Profile { name, grant, .. } = &place.profile;
+        if *grant == self.profiles.main.grant {
+            return None;
+        }
+        let own = self.send(place, |open| async move {
+            anyhow::Ok(open.client.list_all("tools/list", "tools").await?)
+        });
+        let own = own.await.ok()?;
+        let has: HashSet<String> = own
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .map(one_form)
+            .collect();
+        let left_out: Vec<String> = listed
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .filter(|tool| !own_tools::NAMES.contains(tool) && !has.contains(&one_form(tool)))
+            .map(|tool| format!("`{tool}`"))
+            .collect();
+        if left_out.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "Tools you see that are not for you: all agents here are shown one list, that of the main agent's seat. You work under the profile `{name}`, and its seat grant {} leaves these out, so a call of one is refused: {}. If your task needs one, say to the agent that started you which one and what for: only the person who made that grant can add it.",
+            grant.as_deref().unwrap_or_default(),
+            left_out.join(", "),
+        ))
+    }
+
     /// One tool call. With the answer to what comes first, the note that the
     /// agent has it, to be given once it is on its way. `helper` is set as soon
     /// as it is known that a helper made the call, and which.
@@ -1569,6 +1604,13 @@ impl Proxy {
         if let Some(started) = &mut started {
             let whole = sent[WHOLE] == true;
             self.gate.once(started, &mut answer, whole);
+            if whole || !self.gate.has_read(&agent) {
+                let said = self.left_out(&place, &tools).await;
+                let content = answer["content"].as_array_mut();
+                if let (Some(said), Some(content)) = (said, content) {
+                    content.push(json!({"type": "text", "text": said}));
+                }
+            }
         }
         if in_parts {
             if let Some(started) = started.take() {
