@@ -4,8 +4,8 @@
     {
       "name": "forge",
       "repository": "https://github.com/100monkeys-ai/carbon-forge-cli",
-      "tag": "nn/1.3.0",
-      "version": "1.3.0"
+      "tag": "nn/1.4.0",
+      "version": "1.4.0"
     }
   ]
 }
