@@ -6427,7 +6427,7 @@ async fn resolve_shipped(
     for name in names {
         match deploy_status(s, tree, &name).await {
             Ok(v) => return Ok((Shipped::Cut(name), v)),
-            Err(e) if format!("{e:#}").to_lowercase().contains("not rendered") => continue,
+            Err(e) if format!("{e:#}").contains("no rendered cut") => continue,
             Err(e) => return Err(e),
         }
     }

@@ -2493,7 +2493,8 @@ async fn deploy_status_finds_the_newest_rendered_cut_and_gives_up_without_runs()
             handler(|name, args| match name {
                 "cuts.list" => Reply::Json(json!({"cuts": [{"name": "v3"}, {"name": "v2"}]})),
                 "archives.deploy_status" if args["cut"] == "v3" => {
-                    Reply::Error("The cut v3 is not rendered for repos/a.".into())
+                    // The server's own sentence.
+                    Reply::Error("The archive of repos/a has no rendered cut v3; render it with archives.render and the cut, and nothing was read.".into())
                 }
                 "archives.deploy_status" => {
                     Reply::Json(json!({"cut": args["cut"], "summary": "none", "runs": []}))
