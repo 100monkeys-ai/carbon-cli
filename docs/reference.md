@@ -801,6 +801,18 @@ Options:
 - `--failure`: Report a failure: it satisfies nothing and is shown with its note
 - `--note <NOTE>`: Why, 1 to 1,024 characters
 
+### `carbon cut status`
+
+The CI runs and deploys on record for a cut (cuts.list): each run's conclusion, and each deploy with what it rests on, a claim, the provider's own report or an attested run. No provider is asked; `carbon archive deploy-status` follows one tree's runs
+
+```text
+carbon cut status [OPTIONS] [NAME]
+```
+
+Arguments:
+
+- `<NAME>`: The cut; default the workspace's newest
+
 ### `carbon cut list`
 
 The workspace's cuts, newest first (cuts.list)

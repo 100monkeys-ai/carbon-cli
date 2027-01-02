@@ -214,6 +214,11 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     ("cut notes", "tool:cuts.notes", false),
     ("cut prepare", "tool:snapshots.prepare", false),
     ("cut approve", "tool:snapshots.approve", false),
+    (
+        "cut status",
+        "fields:name,snapshot_id,created_by,acted_as?,created_at,runs,deploys",
+        false,
+    ),
     ("cut list", "tool:cuts.list", false),
     ("release prepare", "tool:releases.prepare", false),
     ("release show", "tool:releases.get", false),

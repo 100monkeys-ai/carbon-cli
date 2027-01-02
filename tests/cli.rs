@@ -2522,6 +2522,75 @@ async fn deploy_status_finds_the_newest_rendered_cut_and_gives_up_without_runs()
     assert_eq!(v["deploys"][0]["outcome"], "no_runs");
 }
 
+/// Carbon Forge ADR-0242 D5: `cut status` reads the runs and deploys on
+/// record for one cut from cuts.list, the newest cut unless one is named, and
+/// asks no provider.
+#[tokio::test]
+async fn cut_status_shows_the_runs_and_deploys_of_a_cut() {
+    let cut = |name: &str, runs: Value, deploys: Value| {
+        json!({"name": name, "snapshot_id": SNAP, "created_by": "u", "created_at": "t",
+               "runs": runs, "deploys": deploys})
+    };
+    let failed = json!([{"name": "ci", "status": "completed", "conclusion": "failure",
+                         "evidence_class": "claim",
+                         "url": "https://github.com/o/r/actions/runs/7"},
+                        {"name": "deploy", "status": "in_progress", "conclusion": null, "url": null}]);
+    let shipped = json!([{"deploy": "DEP-4", "environment": "production", "outcome": "succeeded",
+                          "deployed_at": "2026-12-22T00:00:00.000Z",
+                          "evidence_class": "provider_reported"}]);
+    let newest = cut("v3", json!([]), json!([]));
+    let older = cut("v2", failed, shipped);
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(move |_, _| {
+            let (newest, older) = (newest.clone(), older.clone());
+            handler(move |name, args| match name {
+                "cuts.list" if args["offset"] == 1 => {
+                    Reply::Json(json!({"cuts": [older], "next_offset": null}))
+                }
+                "cuts.list" => Reply::Json(json!({"cuts": [newest], "next_offset": 1})),
+                other => Reply::Error(format!("unexpected {other}")),
+            })
+        })
+        .await;
+    let r = carbon(&mock.url, &["-w", "ws", "cut", "status", "v2"], &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        r.stdout.trim_end(),
+        "cut v2\n  ✗ run ci: failure (claim)  https://github.com/o/r/actions/runs/7\n  … run deploy: in_progress\n  ✓ deploy DEP-4 to production: succeeded (provider_reported)"
+    );
+    let r = carbon(&mock.url, &["-w", "ws", "cut", "status"], &[]).await;
+    assert_eq!(r.stdout.trim_end(), "cut v3\n  no run or deploy on record");
+    let r = carbon(
+        &mock.url,
+        &["-w", "ws", "--json", "cut", "status", "v2"],
+        &[],
+    )
+    .await;
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["deploys"][0]["evidence_class"], "provider_reported");
+    let r = carbon(&mock.url, &["-w", "ws", "cut", "status", "v9"], &[]).await;
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("no cut v9"), "{}", r.stderr);
+}
+
+/// A server whose cuts.list answers no reports is said to answer none: it is
+/// never shown as a cut with nothing on record.
+#[tokio::test]
+async fn cut_status_refuses_a_server_that_answers_no_reports() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| handler(|_, _| Reply::Json(json!({"cuts": [{"name": "v1"}]}))))
+        .await;
+    let r = carbon(&mock.url, &["-w", "ws", "cut", "status"], &[]).await;
+    assert_eq!(r.code, 1, "{}", r.stdout);
+    assert!(
+        r.stderr.contains("answers no runs or deploys"),
+        "{}",
+        r.stderr
+    );
+}
+
 #[tokio::test]
 async fn api_catalog_is_canonical_and_verify_and_diff_judge_it() {
     // A server with every SCM tool marked as the API, and two tools of its own.

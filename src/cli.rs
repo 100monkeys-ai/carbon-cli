@@ -1237,6 +1237,14 @@ pub enum CutCmd {
         #[arg(long)]
         note: Option<String>,
     },
+    /// The CI runs and deploys on record for a cut (cuts.list): each run's
+    /// conclusion, and each deploy with what it rests on, a claim, the
+    /// provider's own report or an attested run. No provider is asked;
+    /// `carbon archive deploy-status` follows one tree's runs.
+    Status {
+        /// The cut; default the workspace's newest.
+        name: Option<String>,
+    },
     /// The workspace's cuts, newest first (cuts.list).
     List {
         /// At most this many cuts in one answer.
@@ -6005,6 +6013,11 @@ async fn cut_cmd(ctx: &Ctx, a: CutArgs) -> Result<ExitCode> {
             put(&mut m, "offset", offset.map(|o| json!(o)));
             ("cuts.notes", m)
         }
+        Some(CutCmd::Status { name }) => {
+            let cut = find_cut(&s, name.as_deref()).await?;
+            emit(ctx.json, &cut, deploy::cut_reports);
+            return ok();
+        }
         Some(CutCmd::List { limit, offset }) => {
             let mut m = Map::new();
             put(&mut m, "limit", limit.map(|l| json!(l)));
@@ -6133,6 +6146,31 @@ async fn release_cmd(ctx: &Ctx, cmd: ReleaseCmd, matches: &ArgMatches) -> Result
         }
     });
     ok()
+}
+
+/// A cut as cuts.list answers it, by name or the newest, with the runs and
+/// deploys on record for it.
+async fn find_cut(s: &Session, name: Option<&str>) -> Result<Value> {
+    let limit = if name.is_some() { 200 } else { 1 };
+    let mut offset = 0;
+    loop {
+        let page = s
+            .call("cuts.list", json!({"limit": limit, "offset": offset}))
+            .await?;
+        let cuts = page.get("cuts").and_then(Value::as_array);
+        let wanted = |c: &&Value| name.is_none_or(|n| c["name"] == n);
+        if let Some(c) = cuts.into_iter().flatten().find(wanted) {
+            if c.get("runs").is_none() || c.get("deploys").is_none() {
+                bail!("this server's cuts.list answers no runs or deploys");
+            }
+            return Ok(c.clone());
+        }
+        match (name, page.get("next_offset").and_then(Value::as_u64)) {
+            (Some(_), Some(next)) if next > offset => offset = next,
+            (Some(n), _) => bail!("no cut {n} in this workspace"),
+            (None, _) => bail!("this workspace has no cut"),
+        }
+    }
 }
 
 // ------------------------------------------------------------------ archive

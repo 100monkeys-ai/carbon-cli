@@ -125,6 +125,7 @@ for it.
 carbon archive deploy-status -t repos/app                 # the newest rendered cut
 carbon archive deploy-status -t repos/app --cut release-42 --wait
 carbon archive verify -t repos/app                        # re-render from empty and compare
+carbon cut status release-42                              # every run and deploy on record for the cut
 ```
 
 `archive verify` answers `identical`, `unrendered` or `conflict`, and exits

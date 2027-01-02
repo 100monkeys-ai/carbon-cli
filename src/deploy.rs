@@ -9,6 +9,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use serde_json::Value;
 
+use crate::output::field;
+
 /// How long a cut whose push is done may show no runs at all before the watch
 /// gives up on it: the remote may have no workflow for it.
 pub const DEFAULT_NO_RUNS_GRACE: Duration = Duration::from_secs(180);
@@ -351,6 +353,54 @@ pub fn render(label: &str, status: &Value) -> String {
     }
     for name in missing(status) {
         out.push_str(&format!("  … {name}  has not reported\n"));
+    }
+    out.trim_end().to_string()
+}
+
+/// The runs and deploys on record for a cut, as cuts.list answers it: one
+/// line each, with its evidence class.
+pub fn cut_reports(cut: &Value) -> String {
+    let list = |k: &str| {
+        cut.get(k)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut out = format!("cut {}\n", field(cut, "name"));
+    for r in list("runs") {
+        let state = match field(&r, "conclusion") {
+            c if c.is_empty() => field(&r, "status"),
+            c => c,
+        };
+        let name = field(&r, "name");
+        out.push_str(&format!("  {} run {name}: {state}", mark(&state)));
+        // Who says so: a claim is never shown as the provider's report.
+        let class = field(&r, "evidence_class");
+        if !class.is_empty() {
+            out.push_str(&format!(" ({class})"));
+        }
+        let url = field(&r, "url");
+        if state != "success" && !url.is_empty() {
+            out.push_str(&format!("  {url}"));
+        }
+        out.push('\n');
+    }
+    for d in list("deploys") {
+        let outcome = field(&d, "outcome");
+        let sign = match outcome.as_str() {
+            "succeeded" => mark("success"),
+            "failed" => mark("failure"),
+            _ => mark("neutral"),
+        };
+        out.push_str(&format!(
+            "  {sign} deploy {} to {}: {outcome} ({})\n",
+            field(&d, "deploy"),
+            field(&d, "environment"),
+            field(&d, "evidence_class")
+        ));
+    }
+    if out.lines().count() == 1 {
+        out.push_str("  no run or deploy on record\n");
     }
     out.trim_end().to_string()
 }

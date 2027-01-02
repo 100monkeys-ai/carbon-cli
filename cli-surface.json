@@ -1372,6 +1372,7 @@
         "notes",
         "prepare",
         "approve",
+        "status",
         "list"
       ]
     },
@@ -1472,6 +1473,19 @@
       ],
       "command": "carbon cut approve",
       "json": "tool:snapshots.approve",
+      "json_checked": false
+    },
+    {
+      "args": [
+        {
+          "multiple": false,
+          "name": "<NAME>",
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "command": "carbon cut status",
+      "json": "fields:name,snapshot_id,created_by,acted_as?,created_at,runs,deploys",
       "json_checked": false
     },
     {
