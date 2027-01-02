@@ -2458,7 +2458,8 @@ async fn a_code_that_comes_with_the_grounding_goes_with_that_agents_calls_there(
     h.compacted("a1").await;
     assert!(is_refused(&h.reads("a1", "w-code").await));
     h.call("a1", "notices.ack", of("w-code")).await;
-    assert_eq!(beside(&mock, "notices.ack"), [no_code.clone()]);
+    let acked = beside(&mock, "notices.ack");
+    assert_eq!(acked, std::slice::from_ref(&no_code));
     h.reads("a2", "w-code").await;
     assert_eq!(beside(&mock, "lanes.get")[3], code("CODE-3"));
     h.call("a1", "cortex.ground", of("w-code")).await;
