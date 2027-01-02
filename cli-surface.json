@@ -1486,7 +1486,7 @@
       ],
       "command": "carbon cut status",
       "json": "fields:name,snapshot_id,created_by,acted_as?,created_at,runs,deploys",
-      "json_checked": false
+      "json_checked": true
     },
     {
       "args": [

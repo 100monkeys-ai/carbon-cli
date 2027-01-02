@@ -217,7 +217,7 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     (
         "cut status",
         "fields:name,snapshot_id,created_by,acted_as?,created_at,runs,deploys",
-        false,
+        true,
     ),
     ("cut list", "tool:cuts.list", false),
     ("release prepare", "tool:releases.prepare", false),
