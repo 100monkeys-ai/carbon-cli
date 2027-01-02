@@ -2099,7 +2099,7 @@
       ],
       "command": "carbon archive deploy-status",
       "json": "tool:archives.deploy_status | fields:deploys,success",
-      "json_checked": false
+      "json_checked": true
     },
     {
       "command": "carbon seal",

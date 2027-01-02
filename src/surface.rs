@@ -239,7 +239,7 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     (
         "archive deploy-status",
         "tool:archives.deploy_status | fields:deploys,success",
-        false,
+        true,
     ),
     (
         "seal verify",

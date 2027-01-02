@@ -29,7 +29,7 @@ jobs:
     # size". Only the Ubuntu runner has it.
     defaults:
       run:
-        shell: ${{ matrix.os == 'ubuntu-latest' && '/usr/bin/time -v bash -e {0}' || matrix.os == 'windows-latest' && 'pwsh' || 'bash' }}
+        shell: ${{ matrix.os == 'ubuntu-latest' && '/usr/bin/time -v bash -e {0}' || 'bash' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -38,9 +38,47 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked --no-fail-fast
+      - run: |
+          set -o pipefail
+          cargo test --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/tests.log"
         env:
           CARBON_KEYRING: "off"
+      # A reader of a long log gets its last part, and the failures stand in
+      # the middle: each failed test is named once more here, with the first
+      # lines of its message, and as an annotation.
+      - name: Name the failed tests
+        if: failure()
+        shell: bash
+        env:
+          LC_ALL: C
+        run: |
+          log="$RUNNER_TEMP/tests.log"
+          [ -f "$log" ] || exit 0
+          sed $'s/\033\\[[0-9;]*m//g' "$log" | tr -d '\r' | awk '
+            function tell() {
+              if (name == "") return
+              text = text name "\n" said "\n"
+              gsub(/%/, "%25", said)
+              gsub(/\n/, "%0A", said)
+              notes = notes "::error::" name "%0A" said "\n"
+              name = ""
+              said = ""
+              kept = 0
+            }
+            /^---- .* stdout ----$/ {
+              tell()
+              name = substr($0, 6, length($0) - 17)
+              next
+            }
+            /^failures:$/ { tell() }
+            name != "" && kept++ < 40 { said = said substr($0, 1, 1000) "\n" }
+            name == "" && (/^error/ || /process didn.t exit successfully/) { ends = ends $0 "\n" }
+            END {
+              tell()
+              ORS = ""
+              print notes "\nWhat failed:\n" text ends
+            }
+          '
 
   verify-phenotype:
     name: verify the Carbon-* trailers

@@ -253,7 +253,9 @@ fn check_runs_clippy_and_the_tests_after_a_format_fault() {
 
 /// GitHub's commands run unchanged: every `run` line of the job is a line of
 /// its state's command, which may go on after it failed: what follows ` || `
-/// on the line notes the failure.
+/// on the line notes the failure. A step that runs only once the job is red
+/// reports and checks nothing, and what keeps a command's output for it is no
+/// part of the command.
 #[test]
 fn the_states_run_the_github_commands() {
     let jobs = github_jobs();
@@ -270,11 +272,15 @@ fn the_states_run_the_github_commands() {
             let Some(run) = step["run"].as_str() else {
                 continue;
             };
+            if step["if"].as_str() == Some("failure()") {
+                continue;
+            }
             // `set -…` is the shell's setup, which each state makes for itself.
             for line in run
                 .lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty() && !l.starts_with("set -"))
+                .map(|l| l.split(" 2>&1 | tee ").next().unwrap_or_default())
             {
                 assert!(
                     lines.contains(line),
