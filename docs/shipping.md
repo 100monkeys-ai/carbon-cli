@@ -82,7 +82,7 @@ carbon archive render -t repos/app --candidate <candidate>              # the br
 
 A candidate's render moves no main and writes no tag, so CI can test the very
 commit the cut will tag. The move and `--candidate` need a server of Carbon
-MCP API 4.5.0.
+MCP API 5.0.0.
 
 ## A release of one code tree
 
