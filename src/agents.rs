@@ -1407,7 +1407,7 @@ impl Proxy {
         let sent = self.send(place, |open| {
             let arguments = arguments.clone();
             async move {
-                let answer = open.client.forward(tool, arguments).await;
+                let answer = open.client.forward_for_agent(tool, arguments).await;
                 if mcp::says_schema_changed(&answer) {
                     self.list_age.doubted();
                 }

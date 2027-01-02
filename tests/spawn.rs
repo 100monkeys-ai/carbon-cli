@@ -311,6 +311,15 @@ async fn a_child_outlives_its_first_token_and_ends_on_exit() {
     );
     assert!(child_beats.iter().all(|n| *n == "seats.whoami"), "{all:?}");
     assert_eq!(tc[6].1["title"], "through MCP");
+    // carbon-scm ADR-0030 D6: what comes through the proxy is an agent's call
+    // and takes a short answer. A command's own call says nothing about it.
+    let says: Vec<Value> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call" && r.body["params"]["name"] == "items.create")
+        .map(|r| r.body["params"]["_meta"]["carbon-scm.com/answers"].clone())
+        .collect();
+    assert_eq!(says, [Value::Null, Value::Null, json!("short")]);
     // R13.21: the child ends itself, with its own token, by its current id.
     assert_eq!(tc[7].1, json!({"token_id": RENEWED_ID}));
 

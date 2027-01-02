@@ -2441,7 +2441,8 @@ async fn a_code_that_comes_with_the_grounding_goes_with_that_agents_calls_there(
         let answer = h.reads(agent, workspace).await;
         assert!(!is_refused(&answer), "{answer}");
     }
-    let code = |code: &str| json!({"grounding_code": code});
+    let code = |code: &str| json!({"grounding_code": code, "carbon-scm.com/answers": "short"});
+    let no_code = json!({"carbon-scm.com/answers": "short"});
     assert_eq!(
         beside(&mock, "lanes.get"),
         [code("CODE-1"), code("CODE-2"), code("CODE-3")]
@@ -2449,24 +2450,30 @@ async fn a_code_that_comes_with_the_grounding_goes_with_that_agents_calls_there(
     // The calls that a tool of the program's own makes carry it too.
     let tree = json!({"tree": "repos/x", "name": "x", "workspace": "w-code-2"});
     told(&h.call("a1", "materialize", tree).await);
-    assert_eq!(beside(&mock, "trees.materialize"), [code("CODE-2")]);
+    assert_eq!(
+        beside(&mock, "trees.materialize"),
+        [json!({"grounding_code": "CODE-2"})]
+    );
 
     h.compacted("a1").await;
     assert!(is_refused(&h.reads("a1", "w-code").await));
     h.call("a1", "notices.ack", of("w-code")).await;
-    assert_eq!(beside(&mock, "notices.ack"), [Value::Null]);
+    assert_eq!(beside(&mock, "notices.ack"), [no_code.clone()]);
     h.reads("a2", "w-code").await;
     assert_eq!(beside(&mock, "lanes.get")[3], code("CODE-3"));
     h.call("a1", "cortex.ground", of("w-code")).await;
     let last = beside(&mock, "cortex.ground").pop().unwrap();
-    assert_eq!(last, json!({"carries_grounding_code": true}));
+    assert_eq!(
+        last,
+        json!({"carries_grounding_code": true, "carbon-scm.com/answers": "short"})
+    );
     h.reads("a1", "w-code").await;
     assert_eq!(beside(&mock, "lanes.get")[4], code("CODE-4"));
 
     // A workspace whose grounding came without one.
     h.call("a1", "cortex.ground", of("w-5")).await;
     h.reads("a1", "w-5").await;
-    assert_eq!(beside(&mock, "lanes.get")[5], Value::Null);
+    assert_eq!(beside(&mock, "lanes.get")[5], no_code);
     let wrote = h.end().await;
     assert!(!wrote.contains("CODE-"), "{wrote}");
 }
@@ -3061,6 +3068,41 @@ async fn a_refusal_that_no_new_token_changes_is_not_sent_again() {
     assert!(is_refused(&answer), "{answer}");
     assert_eq!(calls(&mock, "lanes.get").len(), 1);
     assert_eq!(calls(&mock, "tokens.exchange").len(), 1);
+}
+
+/// carbon-scm ADR-0030 D6: a server may answer short what an agent reads, and
+/// never what this program reads for its own work, such as the entries of a
+/// tree whose hashes it checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_of_an_agent_takes_a_short_answer_and_the_programs_own_does_not() {
+    let mock = server(Revoked::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = copies(dir.path());
+    let args = [
+        "--helpers",
+        "hand",
+        "--folder",
+        &folder,
+        "--release",
+        "seats.release",
+    ];
+    let mut h = Harness::start(dir.path(), &mock.url, &args);
+    for agent in [MAIN, "a1"] {
+        let answer = h.reads(agent, "w-5").await;
+        assert!(!is_refused(&answer), "{answer}");
+    }
+    let short = json!({"carbon-scm.com/answers": "short"});
+    assert_eq!(beside(&mock, "lanes.get"), [short.clone(), short]);
+
+    let tree = json!({"tree": "repos/x", "name": "x", "workspace": "w-5"});
+    let answer = h.call(MAIN, "materialize", tree).await;
+    assert!(!is_refused(&answer), "{answer}");
+    h.end().await;
+    for own in ["trees.materialize", "tokens.exchange", "seats.release"] {
+        let sent = beside(&mock, own);
+        assert!(!sent.is_empty(), "{own} was not called");
+        assert!(sent.iter().all(Value::is_null), "{own}: {sent:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

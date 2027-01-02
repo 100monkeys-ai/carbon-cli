@@ -164,12 +164,17 @@ pub async fn proxy(endpoint: &str, socket: &Path) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+        let Ok(mut msg) = serde_json::from_str::<Value>(&line) else {
             let err = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}});
             stdout.write_all(format!("{err}\n").as_bytes()).await?;
             stdout.flush().await?;
             continue;
         };
+        if msg["method"] == "tools/call" {
+            if let Some(params) = msg.get_mut("params") {
+                crate::mcp::takes_short_answer(params);
+            }
+        }
         let id = msg.get("id").cloned();
         let is_init = msg.get("method").and_then(Value::as_str) == Some("initialize");
         let mut answers: Vec<Value> = Vec::new();

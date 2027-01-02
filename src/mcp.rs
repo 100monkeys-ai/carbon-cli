@@ -461,6 +461,22 @@ const SESSION_EXPIRED: &str = "Session expired";
 /// How Carbon Forge answers a protocol revision it no longer speaks.
 const PROTOCOL_CHANGED: &str = "Unsupported protocol version";
 
+/// The key of a call's `_meta` that says how its caller takes a long answer
+/// (carbon-scm ADR-0030 D1).
+const ANSWERS: &str = "carbon-scm.com/answers";
+
+/// Says in the `params` of an agent's tool call that a short answer is
+/// understood, unless they already say how a long one is taken.
+pub(crate) fn takes_short_answer(params: &mut Value) {
+    let Some(params) = params.as_object_mut() else {
+        return;
+    };
+    let meta = params.entry("_meta").or_insert_with(|| json!({}));
+    if let Some(meta) = meta.as_object_mut() {
+        meta.entry(ANSWERS).or_insert_with(|| json!("short"));
+    }
+}
+
 /// True when the answer to a call says the tool's schema is not the one this
 /// session was shown (`schema_changed`, Carbon Forge ADR-0241 D4), or refuses
 /// the arguments, which may be the same thing said another way.
@@ -1096,8 +1112,24 @@ impl McpClient {
     /// Call a tool and answer what the server sent as it came, the texts it
     /// adds to an answer included, for a program that hands them on.
     pub async fn forward(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
-        let keyed = has_idempotency_key(&arguments);
         let params = json!({ "name": name, "arguments": arguments });
+        self.hand_on(name, params).await
+    }
+
+    /// The same for a call whose answer an agent reads: the server may answer
+    /// it short.
+    pub async fn forward_for_agent(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value, McpError> {
+        let mut params = json!({ "name": name, "arguments": arguments });
+        takes_short_answer(&mut params);
+        self.hand_on(name, params).await
+    }
+
+    async fn hand_on(&self, name: &str, params: Value) -> Result<Value, McpError> {
+        let keyed = has_idempotency_key(&params["arguments"]);
         self.request("tools/call", params).await.map_err(|e| {
             if e.is_no_answer() {
                 self.unanswered(name, keyed, e)

@@ -331,6 +331,11 @@ did what:
 - The item is set by the agent that started the helper: the server lets only a
   seat above another one set what its sessions work from. So a helper on the
   same seat as the agent that started it can't have an item.
+- With each call of an agent the program tells the server that a short answer is
+  understood. A server may then answer short what is very long. Such an answer
+  begins with `_short`, which says how long the whole is, what is left out and
+  which call gets the rest. The proxy of a spawned child says the same. What
+  `carbon` reads for its own work, such as `materialize`, always comes whole.
 - No agent is offered a tool that makes or ends tokens.
 - Agents get tools of this program's own. `materialize` writes a read-only copy
   of a code tree, or of a lane up to a checkpoint, into the folder of `--folder`,
