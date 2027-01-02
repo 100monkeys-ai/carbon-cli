@@ -34,6 +34,10 @@ pub struct Marker {
     pub revision_id: Option<serde_json::Value>,
     /// The snapshot or cut read, when one was named.
     pub snapshot: Option<String>,
+    /// The number of the release read, when one was. It names no revision:
+    /// what it holds may be in none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<u32>,
     /// True when a path prefix filtered what was read.
     pub partial: bool,
     pub path_prefix: Option<String>,
@@ -327,6 +331,7 @@ mod tests {
             lane: None,
             revision_id: Some(serde_json::json!(7)),
             snapshot: None,
+            release: None,
             partial,
             path_prefix: prefix.map(str::to_owned),
             perspective: None,

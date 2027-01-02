@@ -298,6 +298,7 @@ Options:
 - `--revision <REVISION>`: This revision of the tree
 - `--cut <CUT>`: The revision this cut's snapshot holds
 - `--snapshot <SNAPSHOT>`: The revision this snapshot holds
+- `--release <NUMBER>`: This release of the tree, or its open candidate, by its number
 - `--prefix <PREFIX>`: Only entries under this prefix
 - `--limit <LIMIT>`: At most this many entries in one answer
 - `--offset <OFFSET>`: Start at this entry (from a previous answer's next_offset)
@@ -347,6 +348,7 @@ Options:
 - `--revision <REVISION>`: This revision of the tree
 - `--cut <CUT>`: The revision this cut's snapshot holds
 - `--snapshot <SNAPSHOT>`: The revision this snapshot holds
+- `--release <NUMBER>`: This release of the tree, or its open candidate, by its number
 - `--replace`: Replace a non-empty directory
 - `--read-only`: Leave files read-only
 - `--recurse`: Also fetch the entries of each submodule link's referenced cut
@@ -414,6 +416,7 @@ Options:
 - `--revision <REVISION>`: This revision of the tree
 - `--cut <CUT>`: The revision this cut's snapshot holds
 - `--snapshot <SNAPSHOT>`: The revision this snapshot holds
+- `--release <NUMBER>`: This release of the tree, or its open candidate, by its number
 - `--replace`: Replace a non-empty directory
 - `--read-only`: Leave files read-only
 - `--recurse`: Also fetch the entries of each submodule link's referenced cut
@@ -930,7 +933,7 @@ carbon archive [OPTIONS] <COMMAND>
 
 ### `carbon archive render`
 
-Render a revision, cut or candidate into the git archive (archives.render)
+Render a revision, cut, candidate or release into the git archive (archives.render)
 
 ```text
 carbon archive render [OPTIONS]
@@ -940,6 +943,7 @@ Options:
 
 - `--cut <CUT>`: Render the revision this cut holds, and tag it nn/<cut>
 - `--revision <REVISION>`: Render this revision of the tree
+- `--release <NUMBER>`: Render this release of the tree, by its number, and tag it
 - `--candidate <SNAPSHOT_ID>`: Render the tree as this open candidate holds it, on the branch carbon/candidates/<name>: main does not move and no tag is written
 - `--pending <PENDING_ID>`: Run this prepared, approved render (`carbon archive prepare render`): what it is bound to renders, once. Required where an `.archive-rules` row matches
 - `--queue`: Queue the render as a job and answer the job: for the first render of a long history, which outlasts one request
@@ -961,6 +965,7 @@ Options:
 - `--expect-remote-main <EXPECT_REMOTE_MAIN>`: With --rewrite-history: the remote's current main (40 hex)
 - `--pending <PENDING_ID>`: Run this prepared, approved push (`carbon archive prepare push`): the refs it is bound to are pushed, once. Required where an `.archive-rules` row matches
 - `--cut <CUT>`: With --wait: the cut to follow; default the newest cut rendered for the tree
+- `--release <NUMBER>`: With --wait: the release of the tree to follow, by its number
 - `--wait`: Follow the cut's Actions runs until they finish; exit 1 if any fails
 - `--timeout <DURATION>` (default `30m`): Give up after this long (90s, 30m, 1h)
 - `--interval <DURATION>` (default `5s`): How often to read the deploy status
@@ -1002,6 +1007,7 @@ Options:
 
 - `--cut <CUT>`: A render: the cut whose revision it renders
 - `--revision <REVISION>`: A render: the revision it renders; default the trunk's latest
+- `--release <NUMBER>`: A render: the release of the tree it renders, by its number
 
 ### `carbon archive approve`
 
@@ -1046,6 +1052,7 @@ Options:
 
 - `--cut <CUT>`: Verify the archive as of this cut
 - `--revision <REVISION>`: Verify the archive as of this revision
+- `--release <NUMBER>`: Verify the render of this release of the tree, by its number
 
 ### `carbon archive deploy-status`
 
@@ -1058,6 +1065,7 @@ carbon archive deploy-status [OPTIONS]
 Options:
 
 - `--cut <CUT>`: The cut; default the newest cut rendered for the tree
+- `--release <NUMBER>`: The release of the tree, by its number, in place of a cut
 - `--wait`: Follow the cut's Actions runs until they finish; exit 1 if any fails
 - `--timeout <DURATION>` (default `30m`): Give up after this long (90s, 30m, 1h)
 - `--interval <DURATION>` (default `5s`): How often to read the deploy status

@@ -738,6 +738,9 @@ pub struct TreeGetArgs {
     pub tree: Option<String>,
     #[command(flatten)]
     pub at: At,
+    /// This release of the tree, or its open candidate, by its number.
+    #[arg(long, value_name = "NUMBER", conflicts_with_all = ["at", "through"])]
+    pub release: Option<u32>,
     /// Only entries under this prefix.
     #[arg(long)]
     pub prefix: Option<String>,
@@ -790,6 +793,9 @@ pub struct MaterializeArgs {
     pub dir: PathBuf,
     #[command(flatten)]
     pub at: At,
+    /// This release of the tree, or its open candidate, by its number.
+    #[arg(long, value_name = "NUMBER", conflicts_with_all = ["at", "through"])]
+    pub release: Option<u32>,
     /// Replace a non-empty directory.
     #[arg(long)]
     pub replace: bool,
@@ -1314,7 +1320,8 @@ pub enum ReleaseCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum ArchiveCmd {
-    /// Render a revision, cut or candidate into the git archive (archives.render).
+    /// Render a revision, cut, candidate or release into the git archive
+    /// (archives.render).
     Render {
         /// Render the revision this cut holds, and tag it nn/<cut>.
         #[arg(long, conflicts_with = "revision")]
@@ -1322,6 +1329,13 @@ pub enum ArchiveCmd {
         /// Render this revision of the tree.
         #[arg(long)]
         revision: Option<u64>,
+        /// Render this release of the tree, by its number, and tag it.
+        #[arg(
+            long,
+            value_name = "NUMBER",
+            conflicts_with_all = ["cut", "revision", "candidate", "pending"]
+        )]
+        release: Option<u32>,
         /// Render the tree as this open candidate holds it, on the branch
         /// carbon/candidates/<name>: main does not move and no tag is written.
         #[arg(
@@ -1367,6 +1381,9 @@ pub enum ArchiveCmd {
         /// With --wait: the cut to follow; default the newest cut rendered for the tree.
         #[arg(long, requires = "wait")]
         cut: Option<String>,
+        /// With --wait: the release of the tree to follow, by its number.
+        #[arg(long, value_name = "NUMBER", requires = "wait", conflicts_with = "cut")]
+        release: Option<u32>,
         #[command(flatten)]
         wait: WaitArgs,
     },
@@ -1399,6 +1416,9 @@ pub enum ArchiveCmd {
         /// A render: the revision it renders; default the trunk's latest.
         #[arg(long)]
         revision: Option<u64>,
+        /// A render: the release of the tree it renders, by its number.
+        #[arg(long, value_name = "NUMBER", conflicts_with_all = ["cut", "revision"])]
+        release: Option<u32>,
     },
     /// Approve or reject a pending render or push (archives.approve): as
     /// yourself, as a gate's execution, or as a check through a token
@@ -1436,6 +1456,9 @@ pub enum ArchiveCmd {
         /// Verify the archive as of this revision.
         #[arg(long)]
         revision: Option<u64>,
+        /// Verify the render of this release of the tree, by its number.
+        #[arg(long, value_name = "NUMBER", conflicts_with_all = ["cut", "revision"])]
+        release: Option<u32>,
     },
     /// The GitHub Actions runs of a pushed cut (archives.deploy_status);
     /// with --wait, until they finish.
@@ -1443,6 +1466,9 @@ pub enum ArchiveCmd {
         /// The cut; default the newest cut rendered for the tree.
         #[arg(long)]
         cut: Option<String>,
+        /// The release of the tree, by its number, in place of a cut.
+        #[arg(long, value_name = "NUMBER", conflicts_with = "cut")]
+        release: Option<u32>,
         #[command(flatten)]
         wait: WaitArgs,
     },
@@ -3498,7 +3524,10 @@ async fn selector(s: &Session, at: &At) -> Result<Selector> {
 async fn tree_get(ctx: &Ctx, a: TreeGetArgs) -> Result<ExitCode> {
     let tree = ctx.tree(a.tree.as_deref())?;
     let s = ctx.session().await?;
-    let sel = selector(&s, &a.at).await?;
+    let sel = match a.release {
+        Some(n) => Selector::Release(n),
+        None => selector(&s, &a.at).await?,
+    };
     let mut offset = a.offset.unwrap_or(0);
     let mut first: Option<Value> = None;
     loop {
@@ -3518,6 +3547,9 @@ async fn tree_get(ctx: &Ctx, a: TreeGetArgs) -> Result<ExitCode> {
             Selector::Snapshot(id) => {
                 args.insert("snapshot_id".into(), json!(id));
             }
+            Selector::Release(n) => {
+                args.insert("release".into(), json!(n));
+            }
         }
         put(
             &mut args,
@@ -3529,6 +3561,7 @@ async fn tree_get(ctx: &Ctx, a: TreeGetArgs) -> Result<ExitCode> {
             args.insert("offset".into(), json!(offset));
         }
         let page = s.call("trees.get", Value::Object(args)).await?;
+        materialize::expect_release("trees.get", &sel, &page)?;
         // A server that does not read through checkpoints answers the whole
         // lane and names none: that is not what was asked for.
         if let Some(t) = &a.through {
@@ -3561,10 +3594,19 @@ async fn tree_get(ctx: &Ctx, a: TreeGetArgs) -> Result<ExitCode> {
     }
     let v = first.unwrap_or(Value::Null);
     emit(ctx.json, &v, |v| {
+        let state = match v.pointer("/release/number") {
+            Some(n) => {
+                let mut words = format!("release {n} ({})", field(&v["release"], "status"));
+                if let Some(r) = v.get("base_revision_id").filter(|r| !r.is_null()) {
+                    words.push_str(&format!(" over revision {r}"));
+                }
+                words
+            }
+            None => format!("revision {}", field(v, "revision_id")),
+        };
         let mut out = format!(
-            "{} revision {} manifest {}\n",
+            "{} {state} manifest {}\n",
             field(v, "path"),
-            field(v, "revision_id"),
             field(v, "manifest_sha256")
         );
         if let Some(t) = v.get("through").filter(|t| !t.is_null()) {
@@ -3605,6 +3647,7 @@ async fn tree_grep(ctx: &Ctx, a: TreeGrepArgs) -> Result<ExitCode> {
         Selector::Snapshot(id) => {
             args.insert("snapshot".into(), json!(id));
         }
+        Selector::Release(_) => bail!("trees.grep searches no release"),
     }
     if !a.globs.is_empty() {
         args.insert("path_glob".into(), json!(a.globs));
@@ -3668,7 +3711,10 @@ async fn tree_grep(ctx: &Ctx, a: TreeGrepArgs) -> Result<ExitCode> {
 async fn materialize_cmd(ctx: &Ctx, a: MaterializeArgs) -> Result<ExitCode> {
     let tree = ctx.tree(None)?;
     let s = ctx.session().await?;
-    let sel = selector(&s, &a.at).await?;
+    let sel = match a.release {
+        Some(n) => Selector::Release(n),
+        None => selector(&s, &a.at).await?,
+    };
     let mut req = materialize::Request::new(tree, sel);
     req.path_prefix = a.path_prefix;
     req.surface = a.surface;
@@ -3701,6 +3747,10 @@ async fn materialize_cmd(ctx: &Ctx, a: MaterializeArgs) -> Result<ExitCode> {
                 "not recomputed (partial)"
             }
         );
+        if let Some(r) = &report.release {
+            let (number, status) = (field(r, "number"), field(r, "status"));
+            out.push_str(&format!("release {number} ({status})\n"));
+        }
         for s in &report.skipped {
             out.push_str(&format!("skipped: {s}\n"));
         }
@@ -6144,6 +6194,7 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
         ArchiveCmd::Render {
             cut,
             revision,
+            release,
             candidate,
             pending,
             queue,
@@ -6153,6 +6204,7 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
         } => {
             put(&mut args, "cut", cut.map(|c| json!(c)));
             put(&mut args, "revision_id", revision.map(|r| json!(r)));
+            put(&mut args, "release", release.map(|n| json!(n)));
             put(&mut args, "candidate", candidate.map(|c| json!(c)));
             put(&mut args, "pending", pending.map(|p| json!(p)));
             if queue || wait {
@@ -6167,10 +6219,12 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
             action,
             cut,
             revision,
+            release,
         } => {
             args.insert("action".into(), json!(action));
             put(&mut args, "cut", cut.map(|c| json!(c)));
             put(&mut args, "revision_id", revision.map(|r| json!(r)));
+            put(&mut args, "release", release.map(|n| json!(n)));
             "archives.prepare"
         }
         ArchiveCmd::Push {
@@ -6178,6 +6232,7 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
             expect_remote_main,
             pending,
             cut,
+            release,
             wait,
         } => {
             put(&mut args, "pending", pending.map(|p| json!(p)));
@@ -6195,19 +6250,25 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
                 return ok();
             }
             eprintln!("{tree}: {}", output::printable(&queued_push(&v)));
-            let (cut, first) = resolve_cut(&s, &tree, cut).await?;
-            return watch_deploys(ctx, &s, vec![Target::new(tree, cut, Some(first))], &wait).await;
+            let (shipped, first) = resolve_shipped(&s, &tree, cut, release).await?;
+            let target = Target::new(tree, shipped, Some(first));
+            return watch_deploys(ctx, &s, vec![target], &wait).await;
         }
-        ArchiveCmd::Verify { cut, revision } => {
+        ArchiveCmd::Verify {
+            cut,
+            revision,
+            release,
+        } => {
             put(&mut args, "cut", cut.map(|c| json!(c)));
             put(&mut args, "revision_id", revision.map(|r| json!(r)));
+            put(&mut args, "release", release.map(|n| json!(n)));
             "archives.verify"
         }
-        ArchiveCmd::DeployStatus { cut, wait } => {
-            let (cut, first) = resolve_cut(&s, &tree, cut).await?;
+        ArchiveCmd::DeployStatus { cut, release, wait } => {
+            let (shipped, first) = resolve_shipped(&s, &tree, cut, release).await?;
             if wait.wait {
-                return watch_deploys(ctx, &s, vec![Target::new(tree, cut, Some(first))], &wait)
-                    .await;
+                let target = Target::new(tree, shipped, Some(first));
+                return watch_deploys(ctx, &s, vec![target], &wait).await;
             }
             emit(ctx.json, &first, |v| deploy::render(&tree, v));
             return ok();
@@ -6223,8 +6284,9 @@ async fn archive_cmd(ctx: &Ctx, cmd: ArchiveCmd) -> Result<ExitCode> {
 
 /// `carbon archive render --wait` (zaru ITEM-782): queue the render, then make
 /// the same call until it answers the render instead of the job. It asks again
-/// by the cut or the revision that was queued, because the trunk may move and
-/// a pending runs once.
+/// by the release, the cut or the revision that was queued, because the trunk
+/// may move and a pending runs once. A release is never asked for by its
+/// revision, which does not hold its fixes.
 async fn wait_render(
     ctx: &Ctx,
     s: &Session,
@@ -6237,7 +6299,10 @@ async fn wait_render(
     let id = |v: &Value| v.get("job_id").and_then(Value::as_str).map(str::to_owned);
     let mut v = s.call("archives.render", json!(args)).await?;
     args.remove("pending");
-    if let Some(cut) = v.get("cut").filter(|c| c.is_string()) {
+    let release = args.get("release").or_else(|| v.get("release"));
+    if let Some(n) = release.filter(|n| n.is_u64()).cloned() {
+        args.insert("release".into(), n);
+    } else if let Some(cut) = v.get("cut").filter(|c| c.is_string()) {
         args.insert("cut".into(), cut.clone());
     } else if let Some(r) = v.get("tree_revision_id") {
         args.insert("revision_id".into(), r.clone());
@@ -6297,19 +6362,57 @@ fn queued_push(push: &Value) -> String {
     format!("{} (job {id})", words.as_deref().unwrap_or("push queued"))
 }
 
-/// `archives.deploy_status` for a tree and cut.
-async fn deploy_status(s: &Session, tree: &str, cut: &str) -> Result<Value> {
-    s.call("archives.deploy_status", json!({"tree": tree, "cut": cut}))
+/// What a deploy is of: a cut by its name, or a release of the tree by its
+/// number (Carbon SCM R7.45).
+#[derive(Debug, Clone)]
+enum Shipped {
+    Cut(String),
+    Release(u32),
+}
+
+impl Shipped {
+    /// It, as `archives.deploy_status` takes and answers it.
+    fn named(&self) -> Value {
+        match self {
+            Shipped::Cut(c) => json!({"cut": c}),
+            Shipped::Release(n) => json!({"release": n}),
+        }
+    }
+
+    fn word(&self) -> &'static str {
+        match self {
+            Shipped::Cut(_) => "cut",
+            Shipped::Release(_) => "release",
+        }
+    }
+}
+
+/// `archives.deploy_status` for a tree and what was shipped of it.
+async fn deploy_of(s: &Session, tree: &str, shipped: &Shipped) -> Result<Value> {
+    let mut args = shipped.named();
+    args["tree"] = json!(tree);
+    s.call("archives.deploy_status", args)
         .await
         .map_err(Into::into)
 }
 
-/// The cut to follow: the one given, or the newest of the workspace's cuts
-/// that is rendered for this tree. Answers the cut and its first status.
-async fn resolve_cut(s: &Session, tree: &str, cut: Option<String>) -> Result<(String, Value)> {
-    if let Some(c) = cut {
-        let v = deploy_status(s, tree, &c).await?;
-        return Ok((c, v));
+/// `archives.deploy_status` for a tree and cut.
+async fn deploy_status(s: &Session, tree: &str, cut: &str) -> Result<Value> {
+    deploy_of(s, tree, &Shipped::Cut(cut.to_owned())).await
+}
+
+/// What to follow: the release or the cut given, or the newest of the
+/// workspace's cuts that is rendered for this tree. Answers it and its first
+/// status.
+async fn resolve_shipped(
+    s: &Session,
+    tree: &str,
+    cut: Option<String>,
+    release: Option<u32>,
+) -> Result<(Shipped, Value)> {
+    if let Some(given) = release.map(Shipped::Release).or(cut.map(Shipped::Cut)) {
+        let v = deploy_of(s, tree, &given).await?;
+        return Ok((given, v));
     }
     let list = s.call("cuts.list", json!({"limit": 25})).await?;
     let names: Vec<String> = list
@@ -6323,7 +6426,7 @@ async fn resolve_cut(s: &Session, tree: &str, cut: Option<String>) -> Result<(St
         .unwrap_or_default();
     for name in names {
         match deploy_status(s, tree, &name).await {
-            Ok(v) => return Ok((name, v)),
+            Ok(v) => return Ok((Shipped::Cut(name), v)),
             Err(e) if format!("{e:#}").to_lowercase().contains("not rendered") => continue,
             Err(e) => return Err(e),
         }
@@ -6334,7 +6437,7 @@ async fn resolve_cut(s: &Session, tree: &str, cut: Option<String>) -> Result<(St
 /// One deploy being followed.
 struct Target {
     tree: String,
-    cut: String,
+    shipped: Shipped,
     last: Option<Value>,
     errors: u32,
     outcome: Option<Outcome>,
@@ -6373,10 +6476,10 @@ impl Outcome {
 }
 
 impl Target {
-    fn new(tree: String, cut: String, first: Option<Value>) -> Self {
+    fn new(tree: String, shipped: Shipped, first: Option<Value>) -> Self {
         Self {
             tree,
-            cut,
+            shipped,
             last: first,
             errors: 0,
             outcome: None,
@@ -6386,7 +6489,10 @@ impl Target {
     }
 
     fn label(&self) -> String {
-        format!("{}@{}", self.tree, self.cut)
+        match &self.shipped {
+            Shipped::Cut(c) => format!("{}@{c}", self.tree),
+            Shipped::Release(n) => format!("{}, release {n}", self.tree),
+        }
     }
 }
 
@@ -6423,7 +6529,7 @@ async fn watch_deploys(
             if t.outcome.is_some() {
                 continue;
             }
-            let v = match deploy_status(s, &t.tree, &t.cut).await {
+            let v = match deploy_of(s, &t.tree, &t.shipped).await {
                 Ok(v) => {
                     t.errors = 0;
                     deploy::without_runs(&v, &t.prior)
@@ -6481,12 +6587,17 @@ async fn watch_deploys(
         let out: Vec<Value> = targets
             .iter()
             .map(|t| {
-                json!({
+                let mut v = json!({
                     "tree": t.tree,
-                    "cut": t.cut,
+                    "cut": null,
                     "outcome": t.outcome.map(Outcome::word),
                     "status": t.last,
-                })
+                });
+                match &t.shipped {
+                    Shipped::Cut(c) => v["cut"] = json!(c),
+                    Shipped::Release(n) => v["release"] = json!(n),
+                }
+                v
             })
             .collect();
         println!(
@@ -6495,7 +6606,8 @@ async fn watch_deploys(
         );
     } else {
         for t in &targets {
-            let empty = json!({"cut": t.cut});
+            let empty = t.shipped.named();
+            let what = t.shipped.word();
             println!(
                 "{}",
                 output::printable(&deploy::render(&t.tree, t.last.as_ref().unwrap_or(&empty)))
@@ -6506,11 +6618,11 @@ async fn watch_deploys(
                     w.no_runs_grace.as_secs()
                 ),
                 Some(Outcome::Incomplete) => println!(
-                    "  a workflow this cut's push should run did not report within {}s of the others ending: nothing says it was deployed",
+                    "  a workflow this {what}'s push should run did not report within {}s of the others ending: nothing says it was deployed",
                     w.no_runs_grace.as_secs()
                 ),
                 Some(Outcome::AlreadyPushed) => println!(
-                    "  this cut renders to a commit the remote already had, so the push started no run and nothing was deployed; its earlier runs are not this push's. A build that reads live data needs its workflow run again"
+                    "  this {what} renders to a commit the remote already had, so the push started no run and nothing was deployed; its earlier runs are not this push's. A build that reads live data needs its workflow run again"
                 ),
                 Some(Outcome::TimedOut) => println!(
                     "  still unfinished after {}s (--timeout)",
@@ -6725,7 +6837,7 @@ async fn publish_cmd(
             .map(|(t, (prior, prior_ok))| Target {
                 prior,
                 prior_ok,
-                ..Target::new(t.clone(), cut.clone(), None)
+                ..Target::new(t.clone(), Shipped::Cut(cut.clone()), None)
             })
             .collect();
         return watch_deploys(ctx, &s, targets, &wait).await;

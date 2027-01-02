@@ -319,9 +319,13 @@ pub fn render(label: &str, status: &Value) -> String {
         // No run yet: the push has not reached the remote, or started none.
         Phase::Waiting => push.as_deref().unwrap_or("no runs"),
     };
+    let cut = status.get("cut").and_then(Value::as_str);
+    let what = match status.get("release").and_then(Value::as_u64) {
+        Some(n) => format!("release {n}"),
+        None => format!("cut {}", cut.unwrap_or("-")),
+    };
     let mut out = format!(
-        "{label}: {head} (cut {}, commit {})\n",
-        status.get("cut").and_then(Value::as_str).unwrap_or("-"),
+        "{label}: {head} ({what}, commit {})\n",
         status
             .get("commit_id")
             .and_then(Value::as_str)

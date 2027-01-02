@@ -181,14 +181,14 @@ pub const OUTPUTS: &[(&str, &str, bool)] = &[
     ("tree grep", "tool:trees.grep", false),
     (
         "tree materialize",
-        "fields:tree_id,path,dir,lane?,through?,composition_hash?,revision_id?,snapshot_id?,manifest_sha256,manifest_verified,partial,files,executables,symlinks,bytes,skipped,notes,marker?,entries",
+        "fields:tree_id,path,dir,lane?,through?,composition_hash?,revision_id?,snapshot_id?,release?,base_revision_id?,manifest_sha256,manifest_verified,partial,files,executables,symlinks,bytes,skipped,notes,marker?,entries",
         false,
     ),
     ("tree fork", "tool:trees.fork", false),
     ("tree sync", "tool:trees.sync_from_upstream", true),
     (
         "materialize",
-        "fields:tree_id,path,dir,lane?,through?,composition_hash?,revision_id?,snapshot_id?,manifest_sha256,manifest_verified,partial,files,executables,symlinks,bytes,skipped,notes,marker?,entries",
+        "fields:tree_id,path,dir,lane?,through?,composition_hash?,revision_id?,snapshot_id?,release?,base_revision_id?,manifest_sha256,manifest_verified,partial,files,executables,symlinks,bytes,skipped,notes,marker?,entries",
         true,
     ),
     (

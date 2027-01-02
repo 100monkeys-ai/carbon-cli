@@ -28,6 +28,9 @@ pub enum Selector {
     Lane(String),
     Revision(u64),
     Snapshot(String),
+    /// A release of the tree, or its open candidate, by its number (Carbon SCM
+    /// R7.45). It holds its base with its fixes, so no one revision names it.
+    Release(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +140,12 @@ pub struct Report {
     pub revision_id: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
+    /// The release read, `{number, status}`, when one was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<Value>,
+    /// The revision a release was made at, which does not hold its fixes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_revision_id: Option<Value>,
     pub manifest_sha256: String,
     /// True when the whole answer was hashed and matched its manifest digest.
     pub manifest_verified: bool,
@@ -294,7 +303,23 @@ fn selector_args(args: &mut Map<String, Value>, sel: &Selector) {
         Selector::Snapshot(s) => {
             args.insert("snapshot_id".into(), json!(s));
         }
+        Selector::Release(n) => {
+            args.insert("release".into(), json!(n));
+        }
     }
+}
+
+/// Refuse an answer that does not name the release asked for: it is of
+/// another state of the tree.
+pub fn expect_release(tool: &str, sel: &Selector, page: &Value) -> Result<()> {
+    let Selector::Release(n) = sel else {
+        return Ok(());
+    };
+    let answered = page.pointer("/release/number").and_then(Value::as_u64);
+    if answered != Some(u64::from(*n)) {
+        bail!("{tool} answered another state of the tree, not release {n}; nothing was taken");
+    }
+    Ok(())
 }
 
 /// Every page of a `trees.materialize` answer: the first page's fields and all entries.
@@ -335,6 +360,7 @@ pub async fn fetch_answer(session: &Session, req: &Request) -> Result<(Value, Ve
                 crate::output::json(c)
             );
         }
+        expect_release("trees.materialize", &req.selector, &page)?;
         // A server that does not read through checkpoints answers the whole
         // lane: that is not the read asked for, so nothing is written.
         if let Some(t) = &req.through {
@@ -655,6 +681,11 @@ pub async fn materialize(
     }
     std::fs::create_dir_all(&staging)?;
 
+    let is_release = matches!(req.selector, Selector::Release(_));
+    let of_release = |key: &str| {
+        let found = head.get(key).filter(|v| is_release && !v.is_null());
+        found.cloned()
+    };
     let mut report = Report {
         tree_id: head
             .get("tree_id")
@@ -671,12 +702,14 @@ pub async fn materialize(
         revision_id: head
             .get("revision_id")
             .or_else(|| head.get("trunk_revision_id"))
-            .filter(|v| !v.is_null())
+            .filter(|v| !is_release && !v.is_null())
             .cloned(),
         snapshot_id: match &req.selector {
             Selector::Snapshot(s) => Some(s.clone()),
             _ => None,
         },
+        release: of_release("release"),
+        base_revision_id: of_release("base_revision_id"),
         manifest_sha256: expected,
         manifest_verified,
         partial,
@@ -788,6 +821,10 @@ fn write_marker(
         },
         revision_id: report.revision_id.clone(),
         snapshot: report.snapshot_id.clone(),
+        release: match &req.selector {
+            Selector::Release(n) => Some(*n),
+            _ => None,
+        },
         partial: report.partial,
         path_prefix: req.path_prefix.clone(),
         perspective: req.perspective.clone(),

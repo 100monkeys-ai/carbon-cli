@@ -4736,6 +4736,217 @@ async fn a_half_named_move_and_a_mixed_candidate_render_are_refused() {
     assert!(mock.tool_calls().is_empty());
 }
 
+/// A command line in its words.
+fn argv(line: &str) -> Vec<&str> {
+    line.split_whitespace().collect()
+}
+
+/// Carbon SCM R7.45: an archive command names a release of the tree by its
+/// number in place of a cut, and sends nothing else that says what to read.
+#[tokio::test]
+async fn archive_names_a_release_in_place_of_a_cut() {
+    let mock = Mock::builder()
+        .tools(&["archives.render", "archives.prepare", "archives.verify"])
+        .start(|_, _| echo())
+        .await;
+    for step in ["render", "prepare render", "verify"] {
+        let line = format!("-w ws-9 -t repos/app archive {step} --release 3");
+        let r = carbon(&mock.url, &argv(&line), &[]).await;
+        assert_eq!(r.code, 0, "{step}: {}", r.stderr);
+    }
+    let with = json!({"workspace": "ws-9", "tree": "repos/app", "release": 3});
+    let mut prepare = with.clone();
+    prepare["action"] = json!("render");
+    let want = [
+        ("archives.render", &with),
+        ("archives.prepare", &prepare),
+        ("archives.verify", &with),
+    ];
+    let calls = mock.tool_calls();
+    let got: Vec<(&str, &Value)> = calls.iter().map(|(t, a)| (t.as_str(), a)).collect();
+    assert_eq!(got, want);
+}
+
+/// A release is the whole of what is read: a second point beside it is
+/// refused before any call, and a push takes one only to follow its runs.
+#[tokio::test]
+async fn a_release_beside_another_point_is_refused() {
+    let mock = echo_server().await;
+    for line in [
+        "archive render --release 3 --cut v2",
+        "archive render --release 3 --revision 4",
+        "archive render --release 3 --candidate c-1",
+        "archive render --release 3 --pending p-1",
+        "archive prepare render --release 3 --cut v2",
+        "archive prepare render --release 3 --revision 4",
+        "archive verify --release 3 --cut v2",
+        "archive verify --release 3 --revision 4",
+        "archive deploy-status --release 3 --cut v2",
+        "archive push --release 3",
+        "archive push --wait --release 3 --cut v2",
+        "materialize out --release 3 --cut v2",
+        "materialize out --release 3 --lane a/b",
+        "materialize out --release 3 --revision 4",
+        "materialize out --release 3 --through red",
+        "tree get --release 3 --snapshot s-1",
+        "tree get --release 3 --through red",
+    ] {
+        let args = [argv("-w ws-9 -t repos/app"), argv(line)].concat();
+        let r = carbon(&mock.url, &args, &[]).await;
+        assert_eq!(r.code, 2, "{line}: {}", r.stderr);
+    }
+    assert!(mock.tool_calls().is_empty());
+}
+
+/// The render of a release is waited for by its number: the revision its
+/// answer names is the one it was made at, not what it holds.
+#[tokio::test]
+async fn render_wait_asks_again_by_the_release() {
+    let mut queued = render_job("j-1", "queued", Value::Null);
+    queued["release"] = json!(3);
+    let done = json!({"tree_revision_id": 41, "release": 3, "commit_sha1": "ab".repeat(20)});
+    let mock = queued_render(vec![queued, done]).await;
+    let args = argv("-w ws -t repos/a archive render --release 3 --wait --interval 10ms");
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    let asked = mock.tool_calls();
+    assert_eq!(asked.len(), 2);
+    let want = json!({"workspace": "ws", "tree": "repos/a", "release": 3, "queue": true});
+    for (_, args) in &asked {
+        assert_eq!(args, &want);
+    }
+}
+
+/// The runs of a release are read and followed by its number, and what is
+/// printed names the release, not a cut.
+#[tokio::test]
+async fn a_release_is_followed_to_the_end_of_its_deploy() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| {
+            handler(|name, args| match name {
+                "archives.push" => Reply::Json(json!({"job_id": "j-1", "queued": true})),
+                "archives.deploy_status" => {
+                    let mut v = deploy_reply("", "success");
+                    v["cut"] = Value::Null;
+                    v["release"] = args["release"].clone();
+                    Reply::Json(v)
+                }
+                other => Reply::Error(format!("unexpected {other}")),
+            })
+        })
+        .await;
+    let on = argv("-w ws -t repos/a archive");
+    for step in [
+        "deploy-status --release 3",
+        "deploy-status --release 3 --wait",
+        "push --wait --release 3",
+    ] {
+        let args = [on.clone(), argv(step)].concat();
+        let r = carbon(&mock.url, &args, &[]).await;
+        assert_eq!(r.code, 0, "{step}: {}\n{}", r.stdout, r.stderr);
+        let head = "repos/a: deployed (release 3, commit ed62d2450a73)";
+        assert!(r.stdout.contains(head), "{step}: {}", r.stdout);
+    }
+    let args = [on, argv("deploy-status --release 3 --wait --json")].concat();
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["deploys"][0]["release"], 3);
+    assert_eq!(v["deploys"][0]["cut"], Value::Null);
+    assert_eq!(v["deploys"][0]["outcome"], "success");
+    let want = json!({"workspace": "ws", "tree": "repos/a", "release": 3});
+    for (tool, args) in mock.tool_calls() {
+        if tool == "archives.deploy_status" {
+            assert_eq!(args, want);
+        }
+    }
+}
+
+/// A copy of a release says so, in its report and in its marker, and names no
+/// revision as what it holds: its fixes may be in none. An answer that names
+/// no release is not what was asked for, and nothing is written.
+#[tokio::test]
+async fn materialize_writes_a_release_and_says_which() {
+    let readme = b"# demo\n".to_vec();
+    let sha = carbon_cli::seal::blob_hash(&readme);
+    let entry =
+        carbon_cli::seal::ManifestEntry::file("README.md", "100644", &sha, readme.len() as u64);
+    let manifest = carbon_cli::seal::manifest_hash(std::slice::from_ref(&entry)).unwrap();
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(move |base, blobs| {
+            let url = common::serve_blob_into(&blobs, &base, &sha, &readme);
+            handler(move |_, args| {
+                let mut e = serde_json::to_value(&entry).unwrap();
+                e["url"] = json!(url);
+                let mut v = json!({"tree_id": "t", "path": "repos/x", "base_revision_id": 41});
+                v["manifest_sha256"] = json!(manifest);
+                v["entries"] = json!([e]);
+                if args["release"] == 3 {
+                    v["release"] = json!({"number": 3, "status": "released"});
+                }
+                Reply::Json(v)
+            })
+        })
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("out");
+    let dir_s = dir.display().to_string();
+    let mut args = argv("-w ws -t repos/x materialize --json --release");
+    args.extend(["3", dir_s.as_str()]);
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["release"], json!({"number": 3, "status": "released"}));
+    assert_eq!(v["base_revision_id"], 41);
+    assert!(v.get("revision_id").is_none(), "{}", r.stdout);
+    let marker = std::fs::read_to_string(dir.join(".carbon/materialized.json")).unwrap();
+    let marker: Value = serde_json::from_str(&marker).unwrap();
+    assert_eq!(marker["release"], 3);
+    assert_eq!(marker["revision_id"], Value::Null);
+    assert_eq!(marker["lane"], Value::Null);
+
+    let other = tmp.path().join("other");
+    let other_s = other.display().to_string();
+    let mut args = argv("-w ws -t repos/x materialize --release");
+    args.extend(["4", other_s.as_str()]);
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 1, "{}", r.stdout);
+    assert!(r.stderr.contains("not release 4"), "{}", r.stderr);
+    assert!(!other.exists());
+}
+
+/// `tree get` reads a release as `materialize` does, and its first line says
+/// which release it is.
+#[tokio::test]
+async fn tree_get_reads_a_release_and_says_which() {
+    let mock = Mock::builder()
+        .tools(CARBON_TOOLS)
+        .start(|_, _| {
+            handler(|_, args| {
+                let mut v = json!({"path": "repos/app", "manifest_sha256": "ab", "entries": []});
+                if args["release"] == 3 {
+                    v["release"] = json!({"number": 3, "status": "released"});
+                    v["base_revision_id"] = json!(41);
+                }
+                Reply::Json(v)
+            })
+        })
+        .await;
+    let args = argv("-w ws tree get repos/app --release 3");
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let head = "repos/app release 3 (released) over revision 41 manifest ab";
+    assert!(r.stdout.starts_with(head), "{}", r.stdout);
+    let want = json!({"workspace": "ws", "path_or_id": "repos/app", "release": 3});
+    assert_eq!(mock.tool_calls()[0].1, want);
+    let args = argv("-w ws tree get repos/app --release 4");
+    let r = carbon(&mock.url, &args, &[]).await;
+    assert_eq!(r.code, 1, "{}", r.stdout);
+    assert!(r.stderr.contains("not release 4"), "{}", r.stderr);
+}
+
 #[tokio::test]
 async fn archive_prepares_approves_lists_and_runs_a_pending() {
     // carbon-scm ADR-0010 D8: a render or push an `.archive-rules` row gates

@@ -57,11 +57,11 @@ carbon lane land fix/typo --intent "fix: a typo"
 | `carbon config profiles list\|create\|activate\|delete` | | the profiles, one per agent |
 | `carbon version [--server]` | `initialize` | this client's version; with `--server`, the server's |
 | `carbon tools` | `tools/list` | every tool the server offers |
-| `carbon tree get [TREE] [--lane\|--revision\|--cut\|--snapshot] [--prefix] [--all]` | `trees.get` | a tree's revision and entries |
+| `carbon tree get [TREE] [--lane\|--revision\|--cut\|--snapshot\|--release] [--prefix] [--all]` | `trees.get` | a tree's revision and entries |
 | `carbon tree grep <literal> \| --regex <re> [--glob] [-C n]` | `trees.grep` | search a tree's text |
 | `carbon tree fork <upstream> [--upstream-workspace <ws>] [--cut <cut>] [--into <path>]` | `trees.fork` | a tree in this workspace from one you read, at its current revision or a cut |
 | `carbon tree sync [TREE] [--cut <cut>] [--label <l>]` | `trees.sync_from_upstream` | an upstream cut into a fork, as a new lane that meets the fork's own changes as conflicts |
-| `carbon materialize <dir> [--lane\|--revision\|--cut\|--snapshot] [--replace]` (also `tree materialize`) | `trees.materialize` | verified, disposable build input |
+| `carbon materialize <dir> [--lane\|--revision\|--cut\|--snapshot\|--release] [--replace]` (also `tree materialize`) | `trees.materialize` | verified, disposable build input |
 | `carbon blob get <sha256> [-o file]` | `blobs.get` | a blob's bytes, verified |
 | `carbon patch --lane <l> --intent <why> [ops] [--dry-run] [--expected-revision n]` | `trees.apply_patch` | change a tree on a lane |
 | `carbon lane list [--status open\|landed\|merged\|abandoned\|all]` | `lanes.list` | the workspace's lanes, newest first |

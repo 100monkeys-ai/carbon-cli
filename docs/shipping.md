@@ -105,6 +105,20 @@ the fixes land on the trunk from the same lane. `carbon release list -t
 repos/app --cuts` shows the tree's releases and the cuts that held it in one
 list. These commands need a server that offers the release tools.
 
+A release is named by its tree and its number wherever a cut is:
+
+```sh
+carbon materialize -t repos/app --release 3 ./build   # what the release holds, its fixes included
+carbon archive render -t repos/app --release 3 --wait # its commit and its tag
+carbon archive verify -t repos/app --release 3
+carbon archive deploy-status -t repos/app --release 3 --wait
+```
+
+`--release` needs a server of Carbon MCP API 5.1.0. `archive publish` takes a
+cut only, because it publishes several trees at one point. To withdraw, pause
+or resume a release is a person's act in the web, so `carbon` has no command
+for it.
+
 ## Reading a deploy later
 
 ```sh

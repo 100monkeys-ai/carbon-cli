@@ -348,6 +348,12 @@
         },
         {
           "multiple": false,
+          "name": "--release",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
           "name": "--prefix",
           "required": false,
           "takes_value": true
@@ -489,6 +495,12 @@
         },
         {
           "multiple": false,
+          "name": "--release",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
           "name": "--replace",
           "required": false,
           "takes_value": false
@@ -552,7 +564,7 @@
         }
       ],
       "command": "carbon tree materialize",
-      "json": "fields:tree_id,path,dir,lane?,through?,composition_hash?,revision_id?,snapshot_id?,manifest_sha256,manifest_verified,partial,files,executables,symlinks,bytes,skipped,notes,marker?,entries",
+      "json": "fields:tree_id,path,dir,lane?,through?,composition_hash?,revision_id?,snapshot_id?,release?,base_revision_id?,manifest_sha256,manifest_verified,partial,files,executables,symlinks,bytes,skipped,notes,marker?,entries",
       "json_checked": false
     },
     {
@@ -657,6 +669,12 @@
         },
         {
           "multiple": false,
+          "name": "--release",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
           "name": "--replace",
           "required": false,
           "takes_value": false
@@ -720,7 +738,7 @@
         }
       ],
       "command": "carbon materialize",
-      "json": "fields:tree_id,path,dir,lane?,through?,composition_hash?,revision_id?,snapshot_id?,manifest_sha256,manifest_verified,partial,files,executables,symlinks,bytes,skipped,notes,marker?,entries",
+      "json": "fields:tree_id,path,dir,lane?,through?,composition_hash?,revision_id?,snapshot_id?,release?,base_revision_id?,manifest_sha256,manifest_verified,partial,files,executables,symlinks,bytes,skipped,notes,marker?,entries",
       "json_checked": true
     },
     {
@@ -1742,6 +1760,12 @@
         },
         {
           "multiple": false,
+          "name": "--release",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
           "name": "--candidate",
           "required": false,
           "takes_value": true
@@ -1810,6 +1834,12 @@
         {
           "multiple": false,
           "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--release",
           "required": false,
           "takes_value": true
         },
@@ -1926,6 +1956,12 @@
           "name": "--revision",
           "required": false,
           "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--release",
+          "required": false,
+          "takes_value": true
         }
       ],
       "command": "carbon archive prepare",
@@ -2001,6 +2037,12 @@
           "name": "--revision",
           "required": false,
           "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--release",
+          "required": false,
+          "takes_value": true
         }
       ],
       "command": "carbon archive verify",
@@ -2012,6 +2054,12 @@
         {
           "multiple": false,
           "name": "--cut",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "multiple": false,
+          "name": "--release",
           "required": false,
           "takes_value": true
         },
