@@ -13,7 +13,7 @@
 #[macro_export]
 macro_rules! mcp_api_version {
     () => {
-        "4.2.0"
+        "5.1.0"
     };
 }
 

@@ -103,7 +103,7 @@ A tree has one candidate at a time. `carbon release abandon <number> --reason
 <why>` gives one up, and the next can be prepared at once. After the release,
 the fixes land on the trunk from the same lane. `carbon release list -t
 repos/app --cuts` shows the tree's releases and the cuts that held it in one
-list. These commands need a server that offers the release tools.
+list. These commands need a server of Carbon MCP API 5.1.0.
 
 A release is named by its tree and its number wherever a cut is:
 

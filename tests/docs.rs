@@ -114,6 +114,10 @@ fn every_trees_materialize_argument_has_a_materialize_flag() {
             "url_ttl_seconds",
             "the client fetches every URL as it answers",
         ),
+        (
+            "trunk_revision_id",
+            "the client refuses pages that are not of one tree",
+        ),
     ];
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root().join("api/catalog.json")).unwrap())
@@ -182,18 +186,25 @@ fn the_catalog_is_exactly_the_scm_tools() {
 
 /// carbon-scm DEC-4 CLAUSE-107 (ADR-0004 D6, Update of 2026-12-20; ADR-0009,
 /// Update of the same date, second; zaru ITEM-1057): the catalog this carbon
-/// carries is the output of carbon-scm.com's `scripts/spec-catalog.mjs` over
-/// the specification, where each SCM tool is stated in a `carbon-tool` block,
-/// never a capture from a server. The generator names itself as the server.
+/// carries states the specification, where each SCM tool is stated in a
+/// `carbon-tool` block, and is never a capture from a server. carbon-scm.com's
+/// `scripts/spec-catalog.mjs` generates it, or it is written from the
+/// specification and compared with it. Its `server` names the specification.
 #[test]
-fn the_catalog_is_the_one_the_specification_generates() {
+fn the_catalog_is_stated_from_the_specification() {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root().join("api/catalog.json")).unwrap())
             .unwrap();
     assert_eq!(v["server"], serde_json::json!({"name": "carbon-scm-spec"}));
 }
 
-/// Carbon MCP API 4.2.0, as the specification states it (`spec/sources`):
+/// Carbon MCP API 5.1.0, as the specification states it (`spec/sources`): a
+/// code tree has releases (carbon-scm ADR-0025), eight `releases.*` tools, and
+/// a release is named by its number where a cut is. On 5.0.0, where a lane
+/// names the items it serves, every write takes `dry_run` and a candidate
+/// moves; on 4.4.0's `log_job` and 4.3.0's `fields`.
+///
+/// Carbon MCP API 4.2.0:
 /// `clearances.request`, `lanes.land` and `trees.set_visibility` take an
 /// optional `explanation` and `advice`, the words a person reads first.
 ///
@@ -219,14 +230,14 @@ fn the_catalog_is_the_one_the_specification_generates() {
 /// cuts, 2.1.0's child seats and 2.0.0's `lanes.resolve`, which requires
 /// `computed_against`.
 #[test]
-fn the_catalog_is_api_4_2_0_where_a_person_accepts_the_seats_agents_make() {
+fn the_catalog_is_api_5_1_0_where_a_code_tree_has_releases() {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root().join("api/catalog.json")).unwrap())
             .unwrap();
-    assert_eq!(v["api_version"], "4.2.0");
+    assert_eq!(v["api_version"], "5.1.0");
     assert_eq!(
         v["catalog_sha256"],
-        "c580e638ec5d94b139693fffb83391300f9535739c4d8016392ea1bda60baa83"
+        "1db761d5f6462ad8d7ae022e2e5754ce8fb31233ef0551002dbc40e772e27d5c"
     );
     let tool = |name: &str| {
         v["tools"]
@@ -247,6 +258,16 @@ fn the_catalog_is_api_4_2_0_where_a_person_accepts_the_seats_agents_make() {
         "archives.prepare",
         "archives.approve",
         "archives.pending",
+        "lanes.link_item",
+        "lanes.unlink_item",
+        "releases.prepare",
+        "releases.make",
+        "releases.abandon",
+        "releases.withdraw",
+        "releases.pause",
+        "releases.resume",
+        "releases.get",
+        "releases.list",
     ] {
         tool(name);
     }
@@ -264,6 +285,22 @@ fn the_catalog_is_api_4_2_0_where_a_person_accepts_the_seats_agents_make() {
         ("trees.set_visibility", "advice"),
         ("trees.materialize", "through"),
         ("tokens.spawn", "brief"),
+        ("lanes.get", "fields"),
+        ("lanes.list", "fields"),
+        ("lanes.conflicts", "fields"),
+        ("archives.deploy_status", "log_job"),
+        ("lanes.create", "items"),
+        ("snapshots.prepare", "from"),
+        ("archives.render", "candidate"),
+        ("archives.render", "queue"),
+        ("trees.put", "dry_run"),
+        ("trees.get", "release"),
+        ("trees.materialize", "release"),
+        ("archives.render", "release"),
+        ("archives.prepare", "release"),
+        ("archives.verify", "release"),
+        ("archives.deploy_status", "release"),
+        ("lanes.drop_patch", "reason"),
     ] {
         assert!(
             tool(name)["inputSchema"]["properties"].get(arg).is_some(),

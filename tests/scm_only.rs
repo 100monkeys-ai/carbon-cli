@@ -1,7 +1,7 @@
 //! carbon-scm ITEM-27, ADR-0009 Update of 2026-12-21 (U1): `carbon` holds
 //! only commands over the SCM tools of the specification's 8.2. No command,
 //! argument or help text names a tool that `api/catalog.json`, the catalog
-//! generated from the specification, does not hold. A vendor's own tools are
+//! stated from the specification, does not hold. A vendor's own tools are
 //! reached with `carbon call` or through an extension (ADR-0009 D5, D6), such
 //! as Carbon Forge's `carbon-forge`.
 

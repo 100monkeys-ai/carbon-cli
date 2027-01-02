@@ -12,11 +12,12 @@ serves, and marks no other tool so (D2). Anything else a server offers is that
 server's own, documented and versioned by it; `carbon call` reaches it, and an
 [extension](extensions.md) may wrap it. `carbon` keeps the API as one
 canonical JSON document, [`api/catalog.json`](https://github.com/100monkeys-ai/carbon-cli/blob/main/api/catalog.json),
-which is not captured from any server: it is the output of carbon-scm.com's
-`scripts/spec-catalog.mjs` over the specification, where each SCM tool is
-stated in a `carbon-tool` block and the API version in a `carbon-api` block
-(carbon-scm ADR-0004 D6 and ADR-0009, Updates of 2026-12-20). carbon-scm.com
-publishes the same catalog at
+which is not captured from any server: it states the specification, where each
+SCM tool is stated in a `carbon-tool` block and the API version in a
+`carbon-api` block (carbon-scm ADR-0004 D6 and ADR-0009, Updates of
+2026-12-20). carbon-scm.com's `scripts/spec-catalog.mjs` generates such a file,
+or it is written from the specification and compared with it, as 5.1.0's was.
+carbon-scm.com publishes the same catalog at
 [`/api/carbon-mcp-api.json`](https://carbon-scm.com/api/carbon-mcp-api.json)
 with a [browsable reference](https://carbon-scm.com/docs/api).
 
@@ -147,6 +148,43 @@ What each Carbon MCP API version changed from the one before it, since 1.17.0,
 the version `carbon` 1.11.0 spoke. Each server's own catalog page keeps the
 whole history.
 
+- **5.1.0** (MINOR, eight tools and optional arguments added). A code tree has
+  releases (carbon-scm ADR-0025): `releases.prepare`, `releases.make`,
+  `releases.abandon`, `releases.get` and `releases.list`, and
+  `releases.withdraw`, `releases.pause` and `releases.resume`, which only a
+  person signed in on the web may call. `trees.get`, `trees.materialize`,
+  `archives.render`, `archives.prepare`, `archives.verify` and
+  `archives.deploy_status` take `release`, a release's number, and the last one
+  takes it in place of `cut`, which its schema no longer requires.
+  `lanes.drop_patch` takes a `reason`, required only on the lane of a released
+  candidate. `hooks.create` takes four `release.*` events, and a lane answers
+  `release`. `carbon release` and `--release` use them; see
+  [A release of one code tree](shipping.md#a-release-of-one-code-tree).
+- **5.0.0** (MAJOR, calls 4.x took are refused). A `patch` that names every
+  line of a file, and a tree resolution that writes a file whole, need
+  `replaces`. `library.put_at_path` that replaces an entry names the revision
+  it read where the workspace requires a seen base. An `override` of
+  `lanes.land` or `snapshots.cut`, and an approval that counts as a person's,
+  are taken only from a person signed in on the web. Added:
+  `lanes.link_item` and `lanes.unlink_item` name the items a lane serves
+  (carbon-scm ADR-0019), with `items` and `owner_seat` on `lanes.create`;
+  `snapshots.prepare` moves an open candidate with `from` and `to`, and
+  `archives.render` takes `candidate` and `queue`; every write takes `dry_run`;
+  `trees.get` and `trees.materialize` take `trunk_revision_id` with `lane`; and
+  a write that changes nothing answers `unchanged` instead of a refusal. No
+  `carbon` carried its catalog; `carbon` 5.8.0 accepts a 5.x server.
+- **4.4.0** (MINOR, an optional argument and two codes added).
+  `archives.deploy_status` names the failed jobs of a failed GitHub run and
+  takes an optional `log_job`, one such job's id, to answer the end of its
+  log. A write refused for its base says so in the error's `data.code`:
+  `stale_base` where what it replaces changed since it was read,
+  `base_required` where it names no version it read. No `carbon` carried it.
+- **4.3.0** (MINOR, optional arguments added and two arguments widened).
+  `seats.get`'s `seat` and `seats.list`'s `parent` also take a seat's
+  reference, `<workspace>/<key>`, in up to 128 characters. `lanes.get`,
+  `lanes.list` and `lanes.conflicts` take an optional `fields`, the names of
+  the fields to answer. Answers that name who made a write may carry
+  `acted_as`, the seat and the session. No `carbon` carried it.
 - **4.2.0** (MINOR, optional arguments added). `clearances.request`,
   `lanes.land` and `trees.set_visibility` take an optional `explanation`
   (`what`, `if_yes`, `if_no`) and `advice` (`answer`, `why`): the plain words a

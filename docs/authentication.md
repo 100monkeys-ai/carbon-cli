@@ -451,9 +451,10 @@ preset both allow it. The Carbon MCP API names the role each tool needs
 | `lane create`, `patch`, `lane abandon`, `clearance request` | lane and tree writes | editor | `scm_agent` |
 | `lane land` | `lanes.land` | editor | `scm_agent` or `scm_release` |
 | `cut`, `cut prepare`, `archive render` | `snapshots.cut`, `snapshots.prepare`, `archives.render` | editor | `scm_agent` or `scm_release` |
-| `release show`, `release list` | `releases.get`, `releases.list` | viewer | `full` |
-| `release prepare`, `release make`, `release abandon` | `releases.prepare`, `releases.make`, `releases.abandon` | editor | `full` |
-| `release fix` | `releases.get`, `trees.apply_patch` | editor | `full` |
+| `release show`, `release list` | `releases.get`, `releases.list` | viewer | `scm_reader` |
+| `release prepare` | `releases.prepare` | editor | `scm_agent` or `scm_release` |
+| `release make`, `release abandon` | `releases.make`, `releases.abandon` | editor | `scm_release` |
+| `release fix` | `releases.get`, `trees.apply_patch` | editor | `scm_agent` |
 | `archive push`, `archive publish` | `archives.push` | admin | `scm_release` |
 | `api catalog`, `api diff` | `tools/list` with every SCM tool | any | `full` (no SCM preset holds them all) |
 

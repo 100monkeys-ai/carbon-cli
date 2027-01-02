@@ -80,6 +80,9 @@ pub const SCM_TOOLS: &[&str] = &[
     // carbon-scm ADR-0010 D8 (Carbon MCP API 4.0.0): a pending's reads and approval.
     "archives.pending",
     "archives.approve",
+    // carbon-scm ADR-0025 (Carbon MCP API 5.1.0): the releases of a code tree.
+    "releases.get",
+    "releases.list",
     "chain.verify",
     "clearances.get",
     "clearances.list",
@@ -108,6 +111,9 @@ pub const SCM_TOOLS: &[&str] = &[
     "lanes.merge",
     "lanes.abandon",
     "lanes.set_owner",
+    // carbon-scm ADR-0019 (Carbon MCP API 5.0.0): the items a lane serves.
+    "lanes.link_item",
+    "lanes.unlink_item",
     "lanes.resolve",
     "lanes.drop_patch",
     "lanes.import_patch",
@@ -122,11 +128,19 @@ pub const SCM_TOOLS: &[&str] = &[
     // lane checkpoints (Carbon MCP API 3.3.0)
     "lanes.set_checkpoint",
     "lanes.unset_checkpoint",
+    // carbon-scm ADR-0025 (Carbon MCP API 5.1.0). Pausing is a person's act.
+    "releases.prepare",
+    "releases.make",
+    "releases.abandon",
+    "releases.pause",
     // admin
     "trees.set_visibility",
     "trees.blame_truncate",
     "snapshots.revert",
     "snapshots.void",
+    // a person's acts as well (Carbon MCP API 5.1.0)
+    "releases.withdraw",
+    "releases.resume",
     "archives.set_remote",
     "archives.push",
     "hooks.create",

@@ -303,18 +303,19 @@ async fn version_not_semver_proceeds() {
     assert_eq!(v, Compat::NotAdvertised { server: None });
 }
 
-/// Every server MAJOR before this carbon's is refused unless
-/// --ignore-version (ADR-0004 D4): the one just before it (2.x for 3.0.0,
-/// carbon-scm ADR-0010 D7, zaru ITEM-901), and 1.x.
+/// Every server MAJOR before the oldest this carbon accepts is refused unless
+/// --ignore-version (ADR-0004 D4, Update of 2026-12-29): the one just before
+/// it, and 1.x.
 #[tokio::test]
-async fn speaks_its_own_major_and_refuses_every_older_one() {
+async fn speaks_its_own_major_and_refuses_every_one_before_the_accepted() {
     let v = verdict_for(Some(carbon_cli::mcp::MCP_API_VERSION), false)
         .await
         .unwrap();
     assert!(matches!(v, Compat::Equal { .. }), "{v:?}");
+    let before = carbon_cli::mcp::MCP_API_MAJORS.iter().min().unwrap() - 1;
     let older = [
-        bump((-1, 0, 0)),
-        bump((-1, 99, 0)),
+        format!("{before}.0.0"),
+        format!("{before}.99.0"),
         "1.17.0".to_string(),
         "1.18.1".to_string(),
     ];

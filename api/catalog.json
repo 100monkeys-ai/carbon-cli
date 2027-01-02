@@ -1,6 +1,6 @@
 {
-  "api_version": "4.2.0",
-  "catalog_sha256": "c580e638ec5d94b139693fffb83391300f9535739c4d8016392ea1bda60baa83",
+  "api_version": "5.1.0",
+  "catalog_sha256": "1db761d5f6462ad8d7ae022e2e5754ce8fb31233ef0551002dbc40e772e27d5c",
   "format": "carbon-mcp-catalog/1",
   "prompts": [],
   "protocol_version": "2025-06-18",
@@ -25,6 +25,10 @@
               "failure"
             ],
             "type": "string"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
@@ -63,12 +67,12 @@
         "idempotentHint": true,
         "readOnlyHint": true
       },
-      "description": "Read the deploy of a pushed cut on its tree's remote: GitHub Actions runs through the archive's App, or GitLab pipelines with a token from the AEGIS vault. Answers commit_id, summary (none, in_progress, success, failure with failed), runs, and push_job, the tree's latest push job as archives.push answers it. Refused with no remote, no credential, a vault refusal, or no rendered cut.",
+      "description": "Read the deploy of a pushed cut on its tree's remote: GitHub Actions runs through the archive's App, or GitLab pipelines with a token from the AEGIS vault. Answers commit_id, summary (none, in_progress, success, failure with failed), runs, and push_job, the tree's latest push job. A failed GitHub run names its failed_jobs with steps and annotations; log_job adds the end of one's log.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "cut": {
-            "description": "The cut whose pushed archive was deployed.",
+            "description": "The cut whose pushed archive was deployed. Name it or `release`.",
             "maxLength": 128,
             "minLength": 1,
             "type": "string"
@@ -78,6 +82,18 @@
             "maxLength": 36,
             "minLength": 3,
             "type": "string"
+          },
+          "log_job": {
+            "description": "A failed job's id, from failed_jobs: also answer the end of its log. GitHub remotes only.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "release": {
+            "description": "One of the tree's releases, by its number, in place of `cut`.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
           },
           "tree": {
             "description": "The code tree: its path or its id.",
@@ -93,8 +109,7 @@
           }
         },
         "required": [
-          "tree",
-          "cut"
+          "tree"
         ],
         "type": "object"
       },
@@ -121,11 +136,13 @@
             "type": "string"
           },
           "limit": {
+            "description": "How many of the newest pendings to read, 1 to 200; 50 by default. `state` and `awaiting` choose among those read.",
             "maximum": 200,
             "minimum": 1,
             "type": "integer"
           },
           "state": {
+            "description": "Only the pendings in this state. Default: every state.",
             "enum": [
               "waiting",
               "rejected",
@@ -173,11 +190,21 @@
             "minLength": 1,
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
             "minLength": 3,
             "type": "string"
+          },
+          "release": {
+            "description": "One of the tree's releases, by its number, in place of `cut`.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
           },
           "revision_id": {
             "description": "One of the tree's revisions. Without it and without `cut`, the current revision.",
@@ -215,6 +242,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "expect_remote_main": {
             "description": "With rewrite_history: the remote's current main (forty zeros when it has none); the job refuses, pushing nothing, when the remote's main is another.",
             "pattern": "^[0-9a-f]{40}$",
@@ -261,15 +292,25 @@
         "idempotentHint": true,
         "laneless": true
       },
-      "description": "Render a code tree's revision into its git archive, derived from the record byte for byte: the commit, tree and parent sha1, and what the caches held. With `cut`, render the revision the cut's snapshot holds, move refs/heads/main to it fast-forward only, and tag it nn/<cut>; a cut behind main or a name git cannot hold is refused. Rendering again changes nothing.",
+      "description": "Render a code tree's revision into its git archive, byte for byte: the commit, tree and parent sha1, and what the caches held. With `cut`, its revision: moves refs/heads/main fast-forward only and tags nn/<cut>; a cut behind main is only tagged; a name git cannot hold is refused. With `candidate`, sets an open cut candidate's branch. Repeating changes nothing. `queue: true` queues it as a job.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "candidate": {
+            "description": "An open cut candidate (snapshots.prepare): the tree as it holds it, on the branch carbon/candidates/<name>. Moves no main and writes no tag.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
           "cut": {
             "description": "A cut: the tree's revision in the snapshot the cut names.",
             "maxLength": 128,
             "minLength": 1,
             "type": "string"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
@@ -282,6 +323,16 @@
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
+          },
+          "queue": {
+            "description": "Default false: render inside the call. True: queue the render as a git.render_tree job and answer job_id, queued and job (its state, as archives.push answers one) in place of the commit; for the first render of a long history, which outlasts a request. Repeat the call without pending, naming the cut or the tree_revision_id answered, until it answers the commit: a repeat answers the unfinished job, and a render the archive already holds is answered at once and needs no approval. last_failure names the job before this one when it failed.",
+            "type": "boolean"
+          },
+          "release": {
+            "description": "One of the tree's releases, by its number, in place of `cut`.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
           },
           "revision_id": {
             "description": "One of the tree's revisions. Without it and without `cut`, the current revision.",
@@ -320,6 +371,10 @@
         "properties": {
           "allow_history_rewrite": {
             "description": "Allow history rewrites on this archive (off by default; needs a remote). A rewrite replaces every commit and tag on the remote. Clones and forks diverge, and anything keyed to an old commit id, such as a CI run or a deploy, breaks. Use it after the archive's identity changed, then turn it off.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
             "type": "boolean"
           },
           "instance": {
@@ -407,6 +462,12 @@
             "minLength": 3,
             "type": "string"
           },
+          "release": {
+            "description": "One of the tree's releases, by its number, in place of `cut`.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
           "revision_id": {
             "description": "One of the tree's revisions. Without it and without `cut`, the current revision.",
             "exclusiveMinimum": 0,
@@ -448,11 +509,13 @@
             "type": "string"
           },
           "length": {
+            "description": "At most this many bytes; 4 MiB by default, which is the most one call reads.",
             "maximum": 4194304,
             "minimum": 1,
             "type": "integer"
           },
           "offset": {
+            "description": "The first byte to read, counted from 0; 0 by default.",
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
@@ -496,6 +559,10 @@
             "maxLength": 4194304,
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -528,9 +595,14 @@
         "additionalProperties": false,
         "properties": {
           "byte_size": {
+            "description": "The size of the whole blob in bytes.",
             "maximum": 41943040000,
             "minimum": 0,
             "type": "integer"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
@@ -567,6 +639,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -574,6 +650,7 @@
             "type": "string"
           },
           "upload_id": {
+            "description": "The upload, as blobs.upload_begin answered it.",
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
@@ -606,6 +683,10 @@
             "maxLength": 5592408,
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -613,11 +694,13 @@
             "type": "string"
           },
           "part_number": {
+            "description": "The part's place in the blob, counted from 1.",
             "maximum": 10000,
             "minimum": 1,
             "type": "integer"
           },
           "upload_id": {
+            "description": "The upload, as blobs.upload_begin answered it.",
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
@@ -659,12 +742,13 @@
             "type": "string"
           },
           "kind": {
-            "description": "What to verify: an entity chain (page, atom, tree) or a changeset link.",
+            "description": "What to verify: an entity chain (page, atom, tree), a changeset link, or a lane's events (its label or id in path_or_id).",
             "enum": [
               "page",
               "atom",
               "tree",
-              "changeset"
+              "changeset",
+              "lane"
             ],
             "type": "string"
           },
@@ -709,6 +793,7 @@
         "additionalProperties": false,
         "properties": {
           "dry_run": {
+            "description": "Predict each target and write nothing. Default false.",
             "type": "boolean"
           },
           "idempotency_key": {
@@ -735,6 +820,7 @@
             "type": "string"
           },
           "targets": {
+            "description": "1 to 200 substitutions, each on one page or atom. They land together, or none does.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -748,7 +834,8 @@
                     {
                       "type": "null"
                     }
-                  ]
+                  ],
+                  "description": "The revision you read: refused when the current revision is another. Null or left out: not checked."
                 },
                 "kind": {
                   "description": "Whether `path_or_id` names a page or an atom.",
@@ -759,9 +846,11 @@
                   "type": "string"
                 },
                 "new_string": {
+                  "description": "What replaces it.",
                   "type": "string"
                 },
                 "old_string": {
+                  "description": "The text (or, with regex, the pattern) replaced; it must match once unless replace_all.",
                   "minLength": 1,
                   "type": "string"
                 },
@@ -772,14 +861,17 @@
                   "type": "string"
                 },
                 "regex": {
+                  "description": "old_string is an RE2 regex (no lookaround or backreferences); default false.",
                   "type": "boolean"
                 },
                 "regex_flags": {
+                  "description": "With regex only: flags over i, m, s and u.",
                   "maxLength": 8,
                   "pattern": "^[imsu]*$",
                   "type": "string"
                 },
                 "replace_all": {
+                  "description": "Replace every match; default false.",
                   "type": "boolean"
                 }
               },
@@ -819,6 +911,7 @@
         "additionalProperties": false,
         "properties": {
           "changeset_id": {
+            "description": "The changeset, by its id.",
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
@@ -852,6 +945,7 @@
         "additionalProperties": false,
         "properties": {
           "changeset_id": {
+            "description": "The changeset, by its id.",
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
@@ -945,6 +1039,10 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "force_latest": {
             "description": "Revert even where an entity has moved on since that changeset wrote it.",
             "type": "boolean"
@@ -994,6 +1092,10 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
             "maxLength": 128,
@@ -1007,6 +1109,7 @@
             "type": "string"
           },
           "intent": {
+            "description": "What the change is for, kept on the patch. Default: \"Apply suggestion <comment id>\". The Suggested-by trailer is added to either.",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
@@ -1035,16 +1138,23 @@
         "additionalProperties": false,
         "properties": {
           "body": {
+            "description": "The comment: Markdown, at most 16384 characters.",
             "maxLength": 16384,
             "minLength": 1,
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "file": {
+            "description": "For a comment on lines: a file of the current approach, as clearances.get names it. Needs from_line and to_line; not with parent.",
             "maxLength": 2048,
             "minLength": 1,
             "type": "string"
           },
           "from_line": {
+            "description": "The first line commented on, counted from 1.",
             "maximum": 9007199254740991,
             "minimum": 1,
             "type": "integer"
@@ -1074,10 +1184,12 @@
             "type": "string"
           },
           "suggestion": {
+            "description": "The text that replaces the lines commented on. Only with file, from_line and to_line.",
             "maxLength": 16384,
             "type": "string"
           },
           "to_line": {
+            "description": "The last line commented on, itself included.",
             "maximum": 9007199254740991,
             "minimum": 1,
             "type": "integer"
@@ -1140,6 +1252,7 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
+            "description": "The next page: `next_cursor` of the answer before, with the same arguments.",
             "maxLength": 2048,
             "minLength": 1,
             "type": "string"
@@ -1151,6 +1264,7 @@
             "type": "string"
           },
           "limit": {
+            "description": "At most this many requests, 1 to 200; 50 by default.",
             "maximum": 200,
             "minimum": 1,
             "type": "integer"
@@ -1219,6 +1333,10 @@
             "description": "Markdown, at most 16384 characters.",
             "maxLength": 16384,
             "type": "string"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "explanation": {
             "additionalProperties": false,
@@ -1308,6 +1426,10 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
             "maxLength": 128,
@@ -1321,6 +1443,7 @@
             "type": "string"
           },
           "resolved": {
+            "description": "true resolves the thread; false opens it again.",
             "type": "boolean"
           },
           "workspace": {
@@ -1347,14 +1470,17 @@
         "additionalProperties": false,
         "properties": {
           "body": {
+            "description": "What the verdict says: Markdown, at most 16384 characters. Required with go_around.",
             "maxLength": 16384,
             "type": "string"
           },
           "comments": {
+            "description": "Comments on lines of the approach, stored with the verdict.",
             "items": {
               "additionalProperties": false,
               "properties": {
                 "body": {
+                  "description": "The comment: Markdown, at most 16384 characters.",
                   "maxLength": 16384,
                   "minLength": 1,
                   "type": "string"
@@ -1366,6 +1492,7 @@
                   "type": "string"
                 },
                 "from_line": {
+                  "description": "The first line commented on, counted from 1.",
                   "maximum": 9007199254740991,
                   "minimum": 1,
                   "type": "integer"
@@ -1376,6 +1503,7 @@
                   "type": "string"
                 },
                 "to_line": {
+                  "description": "The last line commented on, itself included.",
                   "maximum": 9007199254740991,
                   "minimum": 1,
                   "type": "integer"
@@ -1397,6 +1525,10 @@
             "pattern": "^[0-9a-f]{64}$",
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
             "maxLength": 128,
@@ -1416,6 +1548,7 @@
             "type": "string"
           },
           "verdict": {
+            "description": "cleared: approve the lane as it is composed now. go_around: ask for a change; it stands until you clear. comment: neither.",
             "enum": [
               "cleared",
               "go_around",
@@ -1447,6 +1580,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
             "maxLength": 128,
@@ -1460,6 +1597,7 @@
             "type": "string"
           },
           "reason": {
+            "description": "Why the request is withdrawn; kept with it.",
             "maxLength": 1024,
             "minLength": 1,
             "type": "string"
@@ -1499,11 +1637,13 @@
             "type": "string"
           },
           "limit": {
+            "description": "At most this many, 1 to 200; 50 by default.",
             "maximum": 200,
             "minimum": 1,
             "type": "integer"
           },
           "offset": {
+            "description": "Where the page starts: `next_offset` of the page before; 0 by default.",
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
@@ -1540,11 +1680,13 @@
             "type": "string"
           },
           "limit": {
+            "description": "At most this many, 1 to 200; 50 by default.",
             "maximum": 200,
             "minimum": 1,
             "type": "integer"
           },
           "offset": {
+            "description": "Where the page starts: `next_offset` of the page before; 0 by default.",
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
@@ -1593,6 +1735,10 @@
             "maxLength": 512,
             "minLength": 1,
             "type": "string"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "events": {
             "description": "The record events the hook receives.",
@@ -1657,6 +1803,8 @@
                 "lane.checkpoint_set",
                 "lane.checkpoint_unset",
                 "lane.created",
+                "lane.item_linked",
+                "lane.item_unlinked",
                 "lane.owner_set",
                 "lane.patch_dropped",
                 "lane.patch_imported",
@@ -1690,6 +1838,10 @@
                 "page.unarchived",
                 "page.visibility_changed",
                 "perspectives.adopted",
+                "release.abandoned",
+                "release.made",
+                "release.prepared",
+                "release.withdrawn",
                 "revision.checkpoint_set",
                 "revision.checkpoint_unset",
                 "snapshot.approved",
@@ -1756,7 +1908,7 @@
               ],
               "type": "string"
             },
-            "maxItems": 119,
+            "maxItems": 125,
             "minItems": 1,
             "type": "array"
           },
@@ -1818,6 +1970,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "hook_id": {
             "description": "The hook’s id, from hooks.create or hooks.list.",
             "format": "uuid",
@@ -1877,6 +2033,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "hook_id": {
             "description": "The hook’s id, from hooks.create or hooks.list.",
             "format": "uuid",
@@ -1911,6 +2071,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
             "maxLength": 128,
@@ -1975,6 +2139,10 @@
             ],
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -2015,6 +2183,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
             "maxLength": 128,
@@ -2055,6 +2227,24 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "fields": {
+            "description": "Answer only these fields of each conflict, and always moved, stale and its patch's id, sequence, kind and path: conflicts says why, without the texts. Default: every field.",
+            "items": {
+              "enum": [
+                "patch",
+                "conflicts",
+                "trunk_revision_id",
+                "moved",
+                "stale",
+                "text",
+                "substrate"
+              ],
+              "type": "string"
+            },
+            "maxItems": 7,
+            "minItems": 1,
+            "type": "array"
+          },
           "include_moved": {
             "description": "Also present each live patch not in conflict under which the trunk moved since it was taken (moved: true), with the same context: the base, the trunk now, each changeset since and, for a tree, trunk_diff. Default false.",
             "type": "boolean"
@@ -2083,6 +2273,7 @@
             "type": "integer"
           },
           "offset": {
+            "description": "How many to skip; 0 by default. While `has_more` is true, more follow.",
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
@@ -2106,11 +2297,42 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
             "minLength": 3,
             "type": "string"
+          },
+          "items": {
+            "description": "The items the lane serves, at most 20, all assigned to one seat.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "item": {
+                  "description": "The item: a reference the consumer resolves, such as its key (ITEM-12) or its id.",
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "workspace": {
+                  "description": "The workspace the item is in, by UUID, when it is not the lane's.",
+                  "maxLength": 36,
+                  "minLength": 36,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "item"
+              ],
+              "type": "object"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
           },
           "label": {
             "description": "A lane label: segments joined by \"/\", each lowercase letters, digits, \".\", \"_\" and \"-\", starting with a letter or digit, at most 128 characters; the whole label at most 255.",
@@ -2129,6 +2351,12 @@
               }
             ],
             "description": "The user id of the one actor whose writes and landing the lane takes; null clears it."
+          },
+          "owner_seat": {
+            "description": "A seat, by key, label or id, as the lane's own owner. Not with owner.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
           },
           "workspace": {
             "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
@@ -2176,6 +2404,7 @@
             "type": "integer"
           },
           "offset": {
+            "description": "How many to skip; 0 by default. While `has_more` is true, more follow.",
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
@@ -2199,6 +2428,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
             "maxLength": 128,
@@ -2215,6 +2448,12 @@
             "description": "The patch's id, as lanes.conflicts gives it.",
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it is dropped, kept on the row. Required where the lane holds the fixes of a release.",
+            "maxLength": 1024,
+            "minLength": 1,
             "type": "string"
           },
           "workspace": {
@@ -2273,6 +2512,51 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "fields": {
+            "description": "Answer only these fields, and the id and label: composition_hash, status, landable, conflicts, rule_conflicts and landing_rules say where a lane stands without its patch texts. Default: every field.",
+            "items": {
+              "enum": [
+                "lane_id",
+                "label",
+                "status",
+                "created_by",
+                "created_at",
+                "items",
+                "owner",
+                "owner_id",
+                "lacks",
+                "landed_at",
+                "landed_changeset_id",
+                "merged_into",
+                "merged_into_label",
+                "merged_at",
+                "abandoned_at",
+                "abandon_reason",
+                "release",
+                "patch_count",
+                "acted_as",
+                "landed_as",
+                "landable",
+                "moved_count",
+                "composition_hash",
+                "lane_mark",
+                "patches",
+                "history",
+                "conflicts",
+                "rule_conflicts",
+                "rule_warnings",
+                "next_keys",
+                "replacements",
+                "checkpoints",
+                "approvals",
+                "landing_rules"
+              ],
+              "type": "string"
+            },
+            "maxItems": 34,
+            "minItems": 1,
+            "type": "array"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -2322,6 +2606,10 @@
           "diff": {
             "description": "A unified diff of at most 4 MiB, in the form lanes.export answers.",
             "type": "string"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
@@ -2388,6 +2676,7 @@
             "type": "object"
           },
           "dry_run": {
+            "description": "Answer what the landing would do and write nothing. Default false.",
             "type": "boolean"
           },
           "expected_composition_hash": {
@@ -2508,6 +2797,57 @@
     },
     {
       "annotations": {
+        "destructiveHint": false
+      },
+      "description": "Name an item an open lane serves. A lane with no owner of its own is owned by the seat its items are assigned to, and they all belong to one. At most 20 a lane. By id or label. Details: https://carbon-scm.com/docs/api/lanes",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "item": {
+            "description": "The item: a reference the consumer resolves, such as its key (ITEM-12) or its id.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "item_workspace": {
+            "description": "The workspace the item is in, by UUID, when it is not the lane's.",
+            "maxLength": 36,
+            "minLength": 36,
+            "type": "string"
+          },
+          "lane": {
+            "description": "The lane's id or label; an open lane.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "lane",
+          "item"
+        ],
+        "type": "object"
+      },
+      "name": "lanes.link_item"
+    },
+    {
+      "annotations": {
         "readOnlyHint": true
       },
       "description": "List the workspace's lanes, newest first, with each one's status, owner and patch count: the open lanes by default, or those of one `status`, or `all`. `actor` or `execution` keeps the lanes that user or AEGIS execution opened; each row has `execution_id`. Details: https://carbon-scm.com/docs/api/lanes",
@@ -2526,10 +2866,59 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
+          "fields": {
+            "description": "Answer only these fields of each lane, and its id and label. Default: every field.",
+            "items": {
+              "enum": [
+                "lane_id",
+                "label",
+                "status",
+                "created_by",
+                "created_at",
+                "items",
+                "owner",
+                "owner_id",
+                "lacks",
+                "landed_at",
+                "landed_changeset_id",
+                "merged_into",
+                "merged_into_label",
+                "merged_at",
+                "abandoned_at",
+                "abandon_reason",
+                "release",
+                "patch_count",
+                "acted_as",
+                "execution_id"
+              ],
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
             "minLength": 3,
+            "type": "string"
+          },
+          "item": {
+            "description": "Only the lanes that name this item, by key or id.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "owner": {
+            "description": "Only the lanes this user owns; `none` for the lanes with no owner.",
+            "maxLength": 36,
+            "minLength": 4,
+            "type": "string"
+          },
+          "owner_seat": {
+            "description": "Only the lanes this seat owns, by key, label or id.",
+            "maxLength": 128,
+            "minLength": 1,
             "type": "string"
           },
           "status": {
@@ -2562,6 +2951,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "from": {
             "description": "A lane's id, or the label of an open lane.",
             "maxLength": 255,
@@ -2650,6 +3043,10 @@
             "minItems": 1,
             "type": "array"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
             "maxLength": 128,
@@ -2663,6 +3060,7 @@
             "type": "string"
           },
           "media_type": {
+            "description": "A library resolution: the blob's type/subtype; default from the path's extension, else application/octet-stream.",
             "maxLength": 255,
             "minLength": 3,
             "type": "string"
@@ -2694,27 +3092,42 @@
               "additionalProperties": false,
               "properties": {
                 "entry_path": {
+                  "description": "The text file in the tree to change.",
                   "maxLength": 1024,
                   "minLength": 1,
                   "type": "string"
                 },
                 "new_string": {
+                  "description": "What replaces it.",
                   "type": "string"
                 },
                 "old_string": {
+                  "description": "The text (or, with regex, the pattern) replaced; it must match once unless replace_all.",
                   "minLength": 1,
                   "type": "string"
                 },
                 "regex": {
+                  "description": "old_string is an RE2 regex (no lookaround or backreferences); default false.",
                   "type": "boolean"
                 },
                 "regex_flags": {
+                  "description": "With regex only: flags over i, m, s and u.",
                   "maxLength": 8,
                   "pattern": "^[imsu]*$",
                   "type": "string"
                 },
                 "replace_all": {
+                  "description": "Replace every match; default false.",
                   "type": "boolean"
+                },
+                "replaces": {
+                  "description": "Required when it replaces an existing text file whole, as on trees.apply_patch; an entry the resolved patch had already replaced keeps its reason without one.",
+                  "enum": [
+                    "generated",
+                    "vendored",
+                    "rewrite"
+                  ],
+                  "type": "string"
                 }
               },
               "required": [
@@ -2729,9 +3142,11 @@
             "type": "array"
           },
           "regex": {
+            "description": "A page or atom resolution: old_string is an RE2 regex (no lookaround or backreferences); default false.",
             "type": "boolean"
           },
           "regex_flags": {
+            "description": "With regex only: flags over i, m, s and u.",
             "maxLength": 8,
             "pattern": "^[imsu]*$",
             "type": "string"
@@ -2747,6 +3162,7 @@
             "type": "array"
           },
           "replace_all": {
+            "description": "A page or atom resolution: replace every match; default false.",
             "type": "boolean"
           },
           "sha256": {
@@ -2780,11 +3196,13 @@
               "additionalProperties": false,
               "properties": {
                 "commit": {
+                  "description": "A submodule link's commit id (40 or 64 hex characters); only with mode 160000.",
                   "maxLength": 64,
                   "minLength": 40,
                   "type": "string"
                 },
                 "mode": {
+                  "description": "Git mode: 100644 file (default), 100755 executable, 120000 symlink, 160000 submodule link.",
                   "enum": [
                     "100644",
                     "100755",
@@ -2794,6 +3212,7 @@
                   "type": "string"
                 },
                 "path": {
+                  "description": "The entry's path in the tree.",
                   "maxLength": 1024,
                   "minLength": 1,
                   "type": "string"
@@ -2804,7 +3223,17 @@
                   "minLength": 1,
                   "type": "string"
                 },
+                "replaces": {
+                  "description": "Required when it replaces an existing text file whole, as on trees.apply_patch; an entry the resolved patch had already replaced keeps its reason without one.",
+                  "enum": [
+                    "generated",
+                    "vendored",
+                    "rewrite"
+                  ],
+                  "type": "string"
+                },
                 "sha256": {
+                  "description": "The entry's blob, by its SHA-256: a file's bytes, or a symlink's target. Left out for a submodule link.",
                   "maxLength": 64,
                   "minLength": 64,
                   "type": "string"
@@ -2842,6 +3271,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -2888,6 +3321,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -2918,6 +3355,59 @@
             ],
             "description": "The user id of the one actor whose writes and landing the lane takes; null clears it."
           },
+          "owner_seat": {
+            "description": "A seat, by key, label or id, as the lane's own owner. Not with owner.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "lanes.set_owner"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false
+      },
+      "description": "Unname an item an open lane serves. By id or label. Details: https://carbon-scm.com/docs/api/lanes",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "item": {
+            "description": "The item: a reference the consumer resolves, such as its key (ITEM-12) or its id.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "item_workspace": {
+            "description": "The workspace the item is in, by UUID, when it is not the lane's.",
+            "maxLength": 36,
+            "minLength": 36,
+            "type": "string"
+          },
+          "lane": {
+            "description": "The lane's id or label; an open lane.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
           "workspace": {
             "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
             "maxLength": 36,
@@ -2926,11 +3416,12 @@
           }
         },
         "required": [
-          "owner"
+          "lane",
+          "item"
         ],
         "type": "object"
       },
-      "name": "lanes.set_owner"
+      "name": "lanes.unlink_item"
     },
     {
       "annotations": {
@@ -2941,6 +3432,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -2988,16 +3483,19 @@
             "type": "string"
           },
           "limit": {
+            "description": "At most this many entries, 1 to 200; 50 by default.",
             "maximum": 200,
             "minimum": 1,
             "type": "integer"
           },
           "offset": {
+            "description": "Where the page starts: `next_offset` of the page before; 0 by default.",
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
           },
           "path_prefix": {
+            "description": "Only the entry at this path and those under it, e.g. \"images\", with no slash at the end. Default: every entry.",
             "maxLength": 1024,
             "type": "string"
           },
@@ -3016,7 +3514,7 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Put a stored blob (blobs.*) at a logical path in the media library, e.g. images/logo.png, as a new revision of the entry there, in one changeset. The binary shows in the media library like any upload. `metadata` replaces the entry's bag (its `surface`). Refused when the path already holds the same bytes and type, and without `lane` on a protected trunk.",
+      "description": "Put a stored blob (blobs.*) at a logical path in the media library, e.g. images/logo.png, as a new revision of the entry there, in one changeset. The binary shows in the media library like any upload. `metadata` replaces the entry's bag (its `surface`). Answers `unchanged` when nothing changes. A protected trunk needs `lane`.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -3024,6 +3522,10 @@
             "description": "With `lane`: name the row this call stores as a checkpoint, in the same transaction; refused as lanes.set_checkpoint is.",
             "maxLength": 256,
             "type": "string"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "expected_revision_id": {
             "anyOf": [
@@ -3035,7 +3537,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "The revision you read: `revision_id` of library.read_path, or with `lane` its `trunk_revision_id`. Left out where the call replaces an entry the trunk holds, it is refused (base_required) unless the workspace turned the check off; a newer revision refuses it (stale_base)."
           },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
@@ -3128,6 +3631,7 @@
             "type": "string"
           },
           "revision_id": {
+            "description": "One of the entry's revisions; default the current one. Not with snapshot_id or lane.",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
@@ -3173,11 +3677,13 @@
             "type": "string"
           },
           "limit": {
+            "description": "At most this many revisions, 1 to 200; 50 by default.",
             "maximum": 200,
             "minimum": 1,
             "type": "integer"
           },
           "offset": {
+            "description": "Where the page starts: `next_offset` of the page before; 0 by default.",
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
@@ -3204,6 +3710,391 @@
     },
     {
       "annotations": {
+        "destructiveHint": true
+      },
+      "description": "Abandon a code tree's open release candidate, with a reason: it is never released, and its number is not used again. Its lane becomes an ordinary one, so its fixes can still land; with no fix it closes. Editor.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "number": {
+            "description": "The release's number in its tree; its candidate had the same one.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Why, kept with the candidate.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "tree": {
+            "description": "The code tree, by its path or its id.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "tree",
+          "number",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "name": "releases.abandon"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Read a code tree's release, or its open candidate: status, standing and what it waits for, its point of the trunk, content hash, lane, fixes, CI run, approvals, and what landed on the tree since.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "notes": {
+            "description": "true: also its notes, the tree's changesets since the release before it and its fixes.",
+            "type": "boolean"
+          },
+          "number": {
+            "description": "Which release, by its number. Default: the open candidate, else the latest release.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "tree": {
+            "description": "The code tree, by its path or its id.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "tree"
+        ],
+        "type": "object"
+      },
+      "name": "releases.get"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List releases and candidates, newest first, of one code tree or of every listed one, each as releases.get answers it; and under `trees` each tree .release-rules lists, with its row, what holds its one place and how it stands.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cuts": {
+            "description": "true: with `tree` only, also every cut that held the tree, in the same list; each entry then has `kind`, release or cut.",
+            "type": "boolean"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "limit": {
+            "description": "At most this many, 1 to 200; 50 by default.",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "Where the page starts: `next_offset` of the page before; 0 by default.",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "description": "Only those of one status. Default: all.",
+            "enum": [
+              "candidate",
+              "released",
+              "abandoned",
+              "all"
+            ],
+            "type": "string"
+          },
+          "tree": {
+            "description": "Only this code tree, by path or id. Default: every listed tree.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "releases.list"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false
+      },
+      "description": "Release a code tree's open candidate once its pipeline passed on exactly its content, with every tree its row names in `with`: all or none. The release is sealed. Its fixes then land on the trunk by themselves; on a conflict `landing` says so and the lane stays open. Answers `releases`, one for each tree. Editor, in the workspace of each.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
+          "expected_content_hash": {
+            "description": "The content hash you read on the candidate: refused when it was changed after that.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "tree": {
+            "description": "The code tree, by its path or its id.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "tree"
+        ],
+        "type": "object"
+      },
+      "name": "releases.make"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false
+      },
+      "description": "Pause a workspace's releases, with a reason: until they are resumed nothing is prepared, released or pushed. A candidate can still be fixed and abandoned. Only an editor signed in to Carbon Forge: a token or an execution is refused.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why, shown until they are resumed.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "name": "releases.pause"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false
+      },
+      "description": "Prepare a release candidate of a code tree .release-rules lists: the trunk's current revision, with a lane of its own, releases/<tree>/<number>. Fixes are patches on that lane; what lands on the trunk does not reach it. Its CI runs now and after each fix. One at a time for each tree. Editor.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "tree": {
+            "description": "The code tree, by its path or its id.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "tree"
+        ],
+        "type": "object"
+      },
+      "name": "releases.prepare"
+    },
+    {
+      "annotations": {},
+      "description": "Resume a workspace's paused releases. Only a workspace admin signed in to Carbon Forge: a token or an execution is refused.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "releases.resume"
+    },
+    {
+      "annotations": {},
+      "description": "Withdraw a release, with a reason: it stays sealed, reads withdrawn and is not pushed; what was pushed or deployed stays so. Only a workspace admin signed in to Carbon Forge: a token or an execution is refused.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
+          "idempotency_key": {
+            "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          },
+          "number": {
+            "description": "The release's number in its tree; its candidate had the same one.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Why, kept beside the release.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "tree": {
+            "description": "The code tree, by its path or its id.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
+            "maxLength": 36,
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "tree",
+          "number",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "name": "releases.withdraw"
+    },
+    {
+      "annotations": {
         "readOnlyHint": true
       },
       "description": "Read one seat by key, label or id, retired or not: its label, its parent and the chain of superiors up to a person, its caps, its brief, and the sessions that hold it now.",
@@ -3217,8 +4108,8 @@
             "type": "string"
           },
           "seat": {
-            "description": "The seat: its label (worker-1), its key (SEAT-3) or its UUID in this workspace.",
-            "maxLength": 64,
+            "description": "The seat: its reference (council/SEAT-3 or council/worker-1), its UUID, or its key or label alone where that names one seat you see.",
+            "maxLength": 128,
             "minLength": 1,
             "type": "string"
           },
@@ -3259,8 +4150,8 @@
             "type": "string"
           },
           "parent": {
-            "description": "Only the seats directly under this seat, by key, label or id. Not with children.",
-            "maxLength": 64,
+            "description": "Only the seats directly under this seat, by reference, key, label or id. Not with children.",
+            "maxLength": 128,
             "minLength": 1,
             "type": "string"
           },
@@ -3296,6 +4187,10 @@
             "pattern": "^[A-Z]{3}$",
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "fields": {
             "additionalProperties": {
               "anyOf": [
@@ -3323,6 +4218,7 @@
             "type": "object"
           },
           "idempotency_key": {
+            "description": "A retry by the same session with the same key counts the report once.",
             "maxLength": 128,
             "minLength": 1,
             "type": "string"
@@ -3410,6 +4306,10 @@
             ],
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -3449,6 +4349,10 @@
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
@@ -3588,11 +4492,13 @@
             "type": "string"
           },
           "limit": {
+            "description": "At most this many, 1 to 200; 50 by default.",
             "maximum": 200,
             "minimum": 1,
             "type": "integer"
           },
           "offset": {
+            "description": "Where the page starts: `next_offset` of the page before; 0 by default.",
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
@@ -3651,11 +4557,13 @@
             "type": "string"
           },
           "limit": {
+            "description": "At most this many entries, 1 to 1000; 200 by default.",
             "maximum": 1000,
             "minimum": 1,
             "type": "integer"
           },
           "offset": {
+            "description": "Where the page starts: `next_offset` of the page before; 0 by default.",
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
@@ -3701,10 +4609,20 @@
       "annotations": {
         "laneless": true
       },
-      "description": "Prepare a candidate for a cut name: record the workspace's state exactly as snapshots.cut does, as a sealed snapshot chained to the previous one, without naming it. Answers the candidate and each .cut-rules row matching the name with what it still needs. A later candidate for the same name, or a write that moves the trunk, supersedes it.",
+      "description": "Prepare a candidate for a cut name: the state snapshots.cut would record, sealed and chained but unnamed. Answers it and what each matching .cut-rules row still needs. It stays open as the trunk moves, until a later one for the name. `from` and `to` move an open candidate to another trunk point as a new one that needs its approvals again; `dry_run` previews the move.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: write nothing. With from and to, answers what the move would bring in or leave out; without them, `arguments` as normalized, with `would` (the answer) or `refusal` (the error).",
+            "type": "boolean"
+          },
+          "from": {
+            "description": "An open candidate for the same name, to move to the point in to. The new candidate supersedes it.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -3715,6 +4633,18 @@
             "description": "The cut name the candidate is prepared for.",
             "maxLength": 128,
             "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why, one line, kept with the move. Required when the move goes to an earlier point.",
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "to": {
+            "description": "With from: a changeset on the trunk. The candidate will hold the trunk as it stood right after it, which need not be the newest.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
           "workspace": {
@@ -3742,6 +4672,10 @@
             "maxLength": 128,
             "minLength": 1,
             "type": "string"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
@@ -3776,6 +4710,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -3819,6 +4757,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "token_id": {
             "description": "The child token: this token, or a child spawned under its seat grant.",
             "format": "uuid",
@@ -3848,6 +4790,10 @@
             "maxLength": 100,
             "minLength": 1,
             "type": "string"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "grant": {
             "description": "The seat grant to mint under: one of yours, made on the web.",
@@ -3893,21 +4839,25 @@
         "destructiveHint": false,
         "idempotentHint": false
       },
-      "description": "Mint a child of this token for one execution: one workspace, tree path and lane (or one candidate it only approves), tools and at most a day's life, within this token's own. Only a child minted with an `attestation` its workspace's linked issuer signed can satisfy a gate. A child never mints. Answers the secret once. Details: https://carbon-scm.com/docs/api/tokens",
+      "description": "Mint a child of this token for one execution, within this token's reach: one workspace, and a tree path and lane, a candidate it only approves, or neither (it then writes no code), for at most a day. Only a child minted with an `attestation` its workspace's linked issuer signed can satisfy a gate. A child never mints. Answers the secret once. Details: https://carbon-scm.com/docs/api/tokens",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "attestation": {
-            "description": "The JWS the workspace's linked execution issuer signed for this run: its execution, workflow id and version, tenant, and the tree path, lane and composition hash (or the candidate). Only an approval through a token minted with one can satisfy a gate.",
+            "description": "The JWS the workspace's linked execution issuer signed for this run: its execution, workflow id and version, tenant, and the tree path, lane and composition hash (or the candidate, or none of them for a child minted without). A run that read no lane leaves out the composition hash, and its child approves nothing. Only an approval through a token minted with one can satisfy a gate.",
             "maxLength": 8192,
             "minLength": 1,
             "type": "string"
           },
           "candidate": {
-            "description": "A prepared candidate (snapshots.prepare) the child exists to check: it writes nothing and approves only this candidate. In place of tree_path and lane_label.",
+            "description": "A prepared candidate (snapshots.prepare) the child exists to check: it writes nothing and approves only this candidate. In place of tree_path and lane_label. A child minted without all three writes no code and approves nothing.",
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "execution_id": {
             "description": "The AEGIS execution the token acts for.",
@@ -3922,7 +4872,7 @@
             "type": "string"
           },
           "lane_label": {
-            "description": "The one lane the child writes to. With tree_path; not with candidate.",
+            "description": "The one lane the child writes to. With tree_path; not with candidate. A child minted without all three writes no code and approves nothing.",
             "maxLength": 255,
             "minLength": 1,
             "type": "string"
@@ -3953,7 +4903,7 @@
             "type": "array"
           },
           "tree_path": {
-            "description": "The file path the child writes at or under, e.g. \"apps/web\". With lane_label; not with candidate.",
+            "description": "The file path the child writes at or under, e.g. \"apps/web\". With lane_label; not with candidate. A child minted without all three writes no code and approves nothing.",
             "maxLength": 1024,
             "minLength": 1,
             "type": "string"
@@ -3985,7 +4935,12 @@
       "description": "Renew this child's own token for the same child seat and session: its reach, tools and role as its seat grant holds them now, for the grant's token life, never past the grant. The old token is revoked; presenting it again ends the child. A refusal names its reason in fields.renew. Answers the secret once. Details: https://carbon-scm.com/docs/api/tokens",
       "inputSchema": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          }
+        },
         "type": "object"
       },
       "name": "tokens.renew"
@@ -4000,6 +4955,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "token_id": {
             "description": "The execution token to revoke: this token, or a child it minted.",
             "format": "uuid",
@@ -4052,6 +5011,7 @@
                 "description": "The workspace the brief is in, when it is not the seat's own.",
                 "properties": {
                   "instance": {
+                    "description": "Its instance's slug or UUID. Default: this workspace's instance.",
                     "maxLength": 64,
                     "minLength": 1,
                     "type": "string"
@@ -4080,6 +5040,10 @@
             "maxLength": 100,
             "minLength": 1,
             "type": "string"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "harness": {
             "description": "The harness the child runs in.",
@@ -4177,7 +5141,7 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Change entries of a code tree in one changeset without resending its manifest: patch a file's text as pages.apply_patch does, upsert a new file from content_text or a blob (replacing a text file whole needs `replaces`), remove or move one. In order; one refusal refuses all. dry_run predicts each. `lane` stores one lane patch, answering rule_conflicts; else refused on a protected trunk.",
+      "description": "Change entries of a code tree in one changeset without resending its manifest: patch a file's text as pages.apply_patch does, upsert a new file from content_text or a blob (replacing a text file whole needs `replaces`), remove or move one. In order; a refusal names every failure. dry_run predicts each. `lane` stores one lane patch, answering rule_conflicts; else refused on a protected trunk.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -4197,7 +5161,7 @@
                 "null"
               ]
             },
-            "description": "The base you read: entry path to the SHA-256 (64 hex) of the bytes trees.get or carbon materialize answered, or null for 'absent when I read', at most 10,000 paths. Required for every whole entry the call replaces, removes or moves that the view holds, unless expected_revision_id names the trunk revision you read (on a lane, for entries the lane has not changed) or a person turned the workspace's requireSeenBase off: without it the call is refused, code validation, fields `expected_entries.<path>: required`. Each is compared with the view this call writes to (the lane's composed view with `lane`, else the trunk); any difference refuses the whole call, code conflict, fields `expected_entries.<path>: stale`, `current_entries.<path>` (the hash it holds now, or absent) and `trunk_revision_id`. Substitutions and new entries need none. carbon patch sends these from a materialized copy.",
+            "description": "The base you read: entry path to the SHA-256 (64 hex) of the bytes trees.get or carbon materialize answered, or null for 'absent when I read', at most 10,000 paths. Required for every whole entry the call replaces, removes or moves that the view holds, unless expected_revision_id names the trunk revision you read (on a lane, for entries the lane has not changed) or a person turned the workspace's requireSeenBase off: without it the call is refused, code base_required, fields `expected_entries.<path>: required`. Each is compared with the view this call writes to (the lane's composed view with `lane`, else the trunk); any difference refuses the whole call, code stale_base, fields `expected_entries.<path>: stale`, `current_entries.<path>` (the hash it holds now, or absent) and `trunk_revision_id`. Substitutions and new entries need none. carbon patch sends these from a materialized copy.",
             "propertyNames": {
               "maxLength": 1024,
               "minLength": 1,
@@ -4250,7 +5214,7 @@
             "type": "object"
           },
           "operations": {
-            "description": "1 to 200 operations, applied in order; several on one entry each see the text the earlier ones left.",
+            "description": "1 to 200 operations, applied in order; several on one entry each see the text the earlier ones left. A refusal has a field `operations.<index>` for each that failed, and `not_checked` for each on a file an earlier one failed on. When the result is what the tree holds already, the call answers `unchanged: true` and writes nothing.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -4320,7 +5284,7 @@
                   "type": "boolean"
                 },
                 "replaces": {
-                  "description": "upsert only, and required when it replaces an existing text file whole: generated (a tool's output), vendored (a copy of a file kept elsewhere) or rewrite (keeps under half the old lines). Change a file with op patch instead; a workspace's .replace-rules page says where a replacement is admitted.",
+                  "description": "upsert or patch, and required when the call replaces an existing text file whole, whatever operations did it: an upsert over it, a patch whose old_string names every line of a file of 20 or more, a removal and a new file at its path. generated (a tool's output), vendored (a copy of a file kept elsewhere) or rewrite (keeps under half the old lines). Send only the lines that change instead; a workspace's .replace-rules page says where a replacement is admitted.",
                   "enum": [
                     "generated",
                     "vendored",
@@ -4441,6 +5405,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "instance": {
             "description": "Instance (slug or UUID) to resolve a `workspace` slug within. Only meaningful for apex tokens, which have no home instance; instance-locked tokens always resolve within their own.",
             "maxLength": 36,
@@ -4498,11 +5466,13 @@
             "type": "string"
           },
           "limit": {
+            "description": "At most this many entries, 1 to 1000; 200 by default.",
             "maximum": 1000,
             "minimum": 1,
             "type": "integer"
           },
           "offset": {
+            "description": "Where the page starts: `next_offset` of the page before; 0 by default.",
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
@@ -4514,6 +5484,7 @@
             "type": "string"
           },
           "path_prefix": {
+            "description": "Only the entry at this path of the tree and those under it, e.g. \"src\", with no slash at the end. Default: every entry.",
             "maxLength": 1024,
             "type": "string"
           },
@@ -4563,6 +5534,10 @@
             "minLength": 1,
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
             "maxLength": 128,
@@ -4576,6 +5551,7 @@
             "type": "string"
           },
           "intent": {
+            "description": "What the fork is for: the message of its changeset. Default: names the upstream and the cut or revision. The Forked-from trailer is added to either.",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
@@ -4633,11 +5609,13 @@
             "type": "string"
           },
           "limit": {
+            "description": "At most this many entries, 1 to 1000; 200 by default.",
             "maximum": 1000,
             "minimum": 1,
             "type": "integer"
           },
           "offset": {
+            "description": "Where the page starts: `next_offset` of the page before; 0 by default.",
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
@@ -4649,10 +5627,18 @@
             "type": "string"
           },
           "path_prefix": {
+            "description": "Only the entry at this path of the tree and those under it, e.g. \"src\", with no slash at the end. Default: every entry.",
             "maxLength": 1024,
             "type": "string"
           },
+          "release": {
+            "description": "One of the tree's releases, by its number: the tree as the release holds it, its fixes included, or an open candidate as its lane composes it. Not with lane, snapshot_id or revision_id.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
           "revision_id": {
+            "description": "One of the tree's revisions; default the current one. Not with snapshot_id or lane.",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
@@ -4667,6 +5653,19 @@
             "description": "With `lane`: read the lane through this checkpoint, as though it ended there; answers `through` and that read's `composition_hash`.",
             "maxLength": 256,
             "type": "string"
+          },
+          "trunk_revision_id": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `lane`: read the lane over this revision of the tree's trunk, not the current one, so that every page is of one tree; null is a trunk that held no such tree. A revision that is not the tree's, or is no longer kept, is refused."
           },
           "workspace": {
             "description": "Workspace (slug or UUID) this call acts in. Overrides the per-token current-workspace pointer for this call only — read-only, it never moves the pointer. Omit to use the pointer set by `me.set_current_workspace`.",
@@ -4806,11 +5805,13 @@
             "type": "string"
           },
           "limit": {
+            "description": "At most this many entries, 1 to 1000; 200 by default.",
             "maximum": 1000,
             "minimum": 1,
             "type": "integer"
           },
           "offset": {
+            "description": "Where the page starts: `next_offset` of the page before; 0 by default.",
             "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
@@ -4822,6 +5823,7 @@
             "type": "string"
           },
           "path_prefix": {
+            "description": "Only the entry at this path of the tree and those under it, e.g. \"src\", with no slash at the end. Default: every entry.",
             "maxLength": 1024,
             "type": "string"
           },
@@ -4835,7 +5837,14 @@
             "description": "Also answer each referenced cut's entries under its link's path, marked `within` it; default false. Not with lane.",
             "type": "boolean"
           },
+          "release": {
+            "description": "One of the tree's releases, by its number: the tree as the release holds it, its fixes included, or an open candidate as its lane composes it. Not with lane, snapshot_id or revision_id.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
           "revision_id": {
+            "description": "One of the tree's revisions; default the current one. Not with snapshot_id or lane.",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
@@ -4861,6 +5870,19 @@
             "maxLength": 256,
             "type": "string"
           },
+          "trunk_revision_id": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `lane`: read the lane over this revision of the tree's trunk, not the current one, so that every page is of one tree; null is a trunk that held no such tree. A revision that is not the tree's, or is no longer kept, is refused."
+          },
           "url_ttl_seconds": {
             "description": "Lifetime of each signed URL in seconds (60 to 3600, default 900).",
             "maximum": 3600,
@@ -4885,7 +5907,7 @@
       "annotations": {
         "destructiveHint": false
       },
-      "description": "Write a code tree at a path as one changeset: its entries, each a path, a git mode and a blob SHA-256 (from blobs.*). A symlink (120000) is its target's blob; a submodule link (160000) gives its `commit` or a `ref`, tree:<workspace>/<path>@<cut>. `metadata` replaces the tree's bag, on a lane too. Refused when nothing changes, and without `lane` on a protected trunk. Up to 50,000 entries.",
+      "description": "Write a code tree at a path as one changeset: its entries, each a path, a git mode and a blob SHA-256 (from blobs.*). A symlink (120000) is its target's blob; a submodule link (160000) gives its `commit` or a `ref`, tree:<workspace>/<path>@<cut>. `metadata` replaces the tree's bag, on a lane too. Answers `unchanged` when nothing changes. A protected trunk needs `lane`. Up to 50,000 entries.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -4894,7 +5916,12 @@
             "maxLength": 256,
             "type": "string"
           },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
+          },
           "entries": {
+            "description": "Every entry the tree holds after the write, at most 50,000: one that is left out is removed.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -4948,7 +5975,7 @@
                 "null"
               ]
             },
-            "description": "The base you read: entry path to the SHA-256 (64 hex) of the bytes trees.get or carbon materialize answered, or null for 'absent when I read', at most 10,000 paths. Required for every whole entry the call replaces, removes or moves that the view holds, unless expected_revision_id names the trunk revision you read (on a lane, for entries the lane has not changed) or a person turned the workspace's requireSeenBase off: without it the call is refused, code validation, fields `expected_entries.<path>: required`. Each is compared with the view this call writes to (the lane's composed view with `lane`, else the trunk); any difference refuses the whole call, code conflict, fields `expected_entries.<path>: stale`, `current_entries.<path>` (the hash it holds now, or absent) and `trunk_revision_id`. Substitutions and new entries need none. carbon patch sends these from a materialized copy.",
+            "description": "The base you read: entry path to the SHA-256 (64 hex) of the bytes trees.get or carbon materialize answered, or null for 'absent when I read', at most 10,000 paths. Required for every whole entry the call replaces, removes or moves that the view holds, unless expected_revision_id names the trunk revision you read (on a lane, for entries the lane has not changed) or a person turned the workspace's requireSeenBase off: without it the call is refused, code base_required, fields `expected_entries.<path>: required`. Each is compared with the view this call writes to (the lane's composed view with `lane`, else the trunk); any difference refuses the whole call, code stale_base, fields `expected_entries.<path>: stale`, `current_entries.<path>` (the hash it holds now, or absent) and `trunk_revision_id`. Substitutions and new entries need none. carbon patch sends these from a materialized copy.",
             "propertyNames": {
               "maxLength": 1024,
               "minLength": 1,
@@ -4966,7 +5993,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "The tree revision you read: refused when the tree's current revision is another. Null or left out: not checked."
           },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
@@ -5053,6 +6081,7 @@
             "type": "integer"
           },
           "max_changes_per_file": {
+            "description": "At most this many node changes for each file, 1 to 1000; 100 by default. A file with more says `truncated`.",
             "maximum": 1000,
             "minimum": 1,
             "type": "integer"
@@ -5064,6 +6093,7 @@
             "type": "integer"
           },
           "path_prefix": {
+            "description": "Only the changed file at this path of the tree and those under it, e.g. \"src\", with no slash at the end. Default: every changed file.",
             "maxLength": 1024,
             "type": "string"
           },
@@ -5117,6 +6147,10 @@
               }
             },
             "type": "object"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "explanation": {
             "additionalProperties": false,
@@ -5184,6 +6218,10 @@
             "maxLength": 255,
             "minLength": 1,
             "type": "string"
+          },
+          "dry_run": {
+            "description": "true: run the call and roll it back. Answers `arguments` as normalized, with `would` (the answer) or `refusal` (the error). Nothing is written.",
+            "type": "boolean"
           },
           "idempotency_key": {
             "description": "Optional, 1 to 128 characters. A repeat by the same actor in the same workspace within 24 hours, with this key and the same arguments, answers the first call's result and writes nothing; other arguments are refused (payload_mismatch), and a repeat while the first call runs is refused (in_flight). Retry a timed-out write with its key.",
