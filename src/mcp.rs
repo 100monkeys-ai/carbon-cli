@@ -1118,11 +1118,7 @@ impl McpClient {
 
     /// The same for a call whose answer an agent reads: the server may answer
     /// it short.
-    pub async fn forward_for_agent(
-        &self,
-        name: &str,
-        arguments: Value,
-    ) -> Result<Value, McpError> {
+    pub async fn forward_for_agent(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
         let mut params = json!({ "name": name, "arguments": arguments });
         takes_short_answer(&mut params);
         self.hand_on(name, params).await
